@@ -1,0 +1,95 @@
+// Package elftest builds tiny static x86-64 Linux executables for tests, so they
+// need no C compiler. It is only for tests.
+package elftest
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+const (
+	loadAddr = 0x400000
+	hdrSize  = 64 + 56 // ELF header plus one program header
+)
+
+// Static writes a statically linked executable under a fresh directory and returns
+// its path. It has no interpreter, so the dynamic loader never runs for it, which
+// makes it a stand-in for a static launcher.
+//
+// With execPath == "" the program just exits with status 0. Otherwise it execs
+// execPath with the arguments and the environment it was started with (so
+// LD_PRELOAD and friends pass straight through), which is what a Python .pex
+// launcher does to its interpreter; the exit status is 127 if the exec fails.
+//
+// The test is skipped on anything but linux/amd64, whose machine code this is.
+func Static(t testing.TB, execPath string) string {
+	t.Helper()
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("elftest builds linux/amd64 executables")
+	}
+
+	var code []byte
+	if execPath == "" {
+		code = []byte{
+			0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60  (exit)
+			0x31, 0xff, // xor edi, edi
+			0x0f, 0x05, // syscall
+		}
+	} else {
+		// At entry: [rsp] = argc, then argv[0..argc-1], NULL, then envp.
+		code = []byte{
+			0x59,             // pop rcx           ; argc
+			0x48, 0x89, 0xe6, // mov rsi, rsp      ; argv
+			0x48, 0x8d, 0x54, 0xce, 0x08, // lea rdx,[rsi+rcx*8+8] ; envp = argv + argc + 1
+			0x48, 0x8d, 0x3d, 0x13, 0x00, 0x00, 0x00, // lea rdi,[rip+19] ; the path below
+			0xb8, 0x3b, 0x00, 0x00, 0x00, // mov eax, 59  (execve)
+			0x0f, 0x05, // syscall
+			0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60  (exit)
+			0xbf, 0x7f, 0x00, 0x00, 0x00, // mov edi, 127
+			0x0f, 0x05, // syscall
+		}
+		// The lea displacement above (19) is the distance from the end of that
+		// instruction to the path, which follows the code immediately.
+		if len(code) != 35 {
+			t.Fatalf("elftest: launcher code is %d bytes, the displacement assumes 35", len(code))
+		}
+		code = append(code, append([]byte(execPath), 0)...)
+	}
+
+	total := uint64(hdrSize + len(code))
+	var b bytes.Buffer
+	w := func(v any) { binary.Write(&b, binary.LittleEndian, v) } //nolint:errcheck // a bytes.Buffer cannot fail
+	b.Write([]byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	w(uint16(2))                  // e_type: ET_EXEC
+	w(uint16(62))                 // e_machine: x86-64
+	w(uint32(1))                  // e_version
+	w(uint64(loadAddr + hdrSize)) // e_entry
+	w(uint64(64))                 // e_phoff
+	w(uint64(0))                  // e_shoff
+	w(uint32(0))                  // e_flags
+	w(uint16(64))                 // e_ehsize
+	w(uint16(56))                 // e_phentsize
+	w(uint16(1))                  // e_phnum
+	w(uint16(64))                 // e_shentsize
+	w(uint16(0))                  // e_shnum
+	w(uint16(0))                  // e_shstrndx
+	w(uint32(1))                  // p_type: PT_LOAD
+	w(uint32(5))                  // p_flags: R+X
+	w(uint64(0))                  // p_offset
+	w(uint64(loadAddr))           // p_vaddr
+	w(uint64(loadAddr))           // p_paddr
+	w(total)                      // p_filesz
+	w(total)                      // p_memsz
+	w(uint64(0x1000))             // p_align
+	b.Write(code)
+
+	path := filepath.Join(t.TempDir(), "static")
+	if err := os.WriteFile(path, b.Bytes(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}

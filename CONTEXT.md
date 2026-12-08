@@ -38,8 +38,10 @@ election) and 31 (validating webhook) are not implemented; see `TODO.md` and `FU
   falls back to its last good snapshot, absolute `CLOCK_REALTIME` deadlines are translated
   (frozen: waits as long in real time), `Handle.InUse` keeps `Session.Prune` from closing a
   clock descendants still use, `preload.CheckStrict`.
-- **`pkg/faketime`**: `WithAutoMode` (preload only where it surely works, ptrace otherwise
-  and for `Attach`), `WithModeFilter`, `StartMode`; the `ChildTracker` sweeps `/proc` for
+- **`pkg/faketime`**: `WithAutoMode` / `WithAutoModeLenient` (preload where it surely works / unless it is known not to, ptrace otherwise
+  and for `Attach`), `ModePreloadEnv` (static launchers that exec a dynamic program), `WithPreloadDir`,
+  one shared preload clock per session, `Pdeathsig` honoured for ptrace starts (`Tracer.CloseWhenGone`), error
+  messages that name the pid and program; `WithModeFilter`, `StartMode`; the `ChildTracker` sweeps `/proc` for
   children forked from threads it is not attached to (`strays.go`).
 - **Tests**: `e2e/` covers set, update, delete, TTL expiry, an agent SIGKILL (take-over) and a
   graceful agent restart on a real cluster. CI runs with `-race`; actions are pinned to SHAs;

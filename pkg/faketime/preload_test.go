@@ -12,10 +12,10 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/bkaznowski/epochd/pkg/internal/elftest"
 	"github.com/bkaznowski/epochd/pkg/preload"
 )
 
@@ -348,64 +348,6 @@ func TestDefaultModeIsVDSO(t *testing.T) {
 	}
 }
 
-// The leader exiting does not end a preload clock: a descendant it left behind
-// is still reading it, may still exec programs that load the library by path,
-// and is only reachable through this handle. Prune must leave it alone until
-// the last such process is gone.
-func TestSessionPreloadPruneKeepsHandleWhileDescendantsRun(t *testing.T) {
-	needTool(t, "sh", "sleep")
-	s := NewSession(time.Now().Add(time.Hour), WithMode(ModePreload))
-	t.Cleanup(func() { s.Close() }) //nolint:errcheck
-
-	// The shell backgrounds a sleep (detached from our pipe so Wait returns) and exits.
-	cmd := exec.Command("sh", "-c", "sleep 60 >/dev/null 2>&1 </dev/null & echo $!")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := s.Start(cmd); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if _, err := s.WaitPID(cmd.Process.Pid); err != nil {
-		t.Fatalf("WaitPID: %v", err)
-	}
-	orphan, err := strconv.Atoi(strings.TrimSpace(out.String()))
-	if err != nil {
-		t.Fatalf("could not read the orphan's pid from %q: %v", out.String(), err)
-	}
-	t.Cleanup(func() { syscall.Kill(orphan, syscall.SIGKILL) }) //nolint:errcheck
-
-	// Let the orphan finish loading before asking whether it is in use.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if n, _ := s.handles[0].PreloadAttached(); n >= 2 { // sh and sleep
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	if n := s.Prune(); n != 0 {
-		t.Errorf("Prune() = %d while a descendant still runs on the clock, want 0", n)
-	}
-	if s.Len() != 1 {
-		t.Fatalf("Len = %d, the handle must stay while its clock is in use", s.Len())
-	}
-	// The clock must still be controllable, and its library must still exist.
-	if err := s.SetTime(time.Now().Add(2 * time.Hour)); err != nil {
-		t.Errorf("SetTime on the kept handle: %v", err)
-	}
-
-	syscall.Kill(orphan, syscall.SIGKILL) //nolint:errcheck
-	deadline = time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && syscall.Kill(orphan, 0) == nil {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if n := s.Prune(); n != 1 {
-		t.Errorf("Prune() = %d once the descendant exited, want 1", n)
-	}
-	if s.Len() != 0 {
-		t.Errorf("Len = %d after the last user of the clock exited, want 0", s.Len())
-	}
-}
-
 func TestPreloadAttachedExposedOnHandles(t *testing.T) {
 	needTool(t, "date")
 	cmd := exec.Command("date")
@@ -435,6 +377,7 @@ func TestPickModePrecedence(t *testing.T) {
 		return p
 	}
 	self, _ := os.Executable() // a Go binary
+	static := elftest.Static(t, "")
 
 	cases := []struct {
 		name     string
@@ -443,21 +386,31 @@ func TestPickModePrecedence(t *testing.T) {
 		explicit *Mode
 		def      Mode
 		filter   ModeFilter
-		auto     bool
+		auto     autoPolicy
 		want     Mode
 	}{
-		{"default", "date", false, nil, ModeVDSO, nil, false, ModeVDSO},
-		{"WithMode default", "date", false, nil, ModePreload, nil, false, ModePreload},
-		{"auto: dynamic C binary gets preload", "date", false, nil, ModeVDSO, nil, true, ModePreload},
-		{"auto: Go binary gets vdso", self, false, nil, ModeVDSO, nil, true, ModeVDSO},
-		{"auto: script gets vdso", script(t), false, nil, ModeVDSO, nil, true, ModeVDSO},
-		{"auto: unreadable path gets vdso", "/nonexistent/x", false, nil, ModeVDSO, nil, true, ModeVDSO},
-		{"auto overrides WithMode(preload) for a Go binary", self, false, nil, ModePreload, nil, true, ModeVDSO},
-		{"auto: attach is always vdso", "date", true, nil, ModeVDSO, nil, true, ModeVDSO},
-		{"filter beats auto", self, false, nil, ModeVDSO, always(pre), true, ModePreload},
-		{"explicit beats filter", "date", false, &vdso, ModeVDSO, always(pre), true, ModeVDSO},
-		{"explicit beats auto", "date", false, &vdso, ModeVDSO, nil, true, ModeVDSO},
-		{"explicit preload beats auto", self, false, &pre, ModeVDSO, nil, true, ModePreload},
+		{"default", "date", false, nil, ModeVDSO, nil, autoOff, ModeVDSO},
+		{"WithMode default", "date", false, nil, ModePreload, nil, autoOff, ModePreload},
+
+		{"strict: dynamic C binary gets preload", "date", false, nil, ModeVDSO, nil, autoStrict, ModePreload},
+		{"strict: Go binary gets vdso", self, false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
+		{"strict: script gets vdso", script(t), false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
+		{"strict: static binary gets vdso", static, false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
+		{"strict: unreadable path gets vdso", "/nonexistent/x", false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
+		{"strict overrides WithMode(preload) for a Go binary", self, false, nil, ModePreload, nil, autoStrict, ModeVDSO},
+		{"strict: attach is always vdso", "date", true, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
+
+		{"lenient: dynamic C binary gets preload", "date", false, nil, ModeVDSO, nil, autoLenient, ModePreload},
+		{"lenient: script gets preload", script(t), false, nil, ModeVDSO, nil, autoLenient, ModePreload},
+		{"lenient: static binary gets preload-env", static, false, nil, ModeVDSO, nil, autoLenient, ModePreloadEnv},
+		{"lenient: Go binary still gets vdso", self, false, nil, ModeVDSO, nil, autoLenient, ModeVDSO},
+		{"lenient: unreadable path gets vdso", "/nonexistent/x", false, nil, ModeVDSO, nil, autoLenient, ModeVDSO},
+		{"lenient: attach is always vdso", "date", true, nil, ModeVDSO, nil, autoLenient, ModeVDSO},
+
+		{"filter beats auto", self, false, nil, ModeVDSO, always(pre), autoStrict, ModePreload},
+		{"explicit beats filter", "date", false, &vdso, ModeVDSO, always(pre), autoStrict, ModeVDSO},
+		{"explicit beats auto", "date", false, &vdso, ModeVDSO, nil, autoLenient, ModeVDSO},
+		{"explicit preload beats auto", self, false, &pre, ModeVDSO, nil, autoStrict, ModePreload},
 	}
 	for _, c := range cases {
 		if got := pickMode(c.path, c.attach, c.explicit, c.def, c.filter, c.auto); got != c.want {

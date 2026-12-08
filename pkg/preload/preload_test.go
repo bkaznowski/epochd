@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/bkaznowski/epochd/pkg/internal/elftest"
 	"github.com/bkaznowski/epochd/pkg/trampoline"
 )
 
@@ -623,4 +624,110 @@ func TestCheckStrict(t *testing.T) {
 	t.Run("missing file is refused", func(t *testing.T) {
 		is(t, CheckStrict(filepath.Join(t.TempDir(), "nope")), "no such file")
 	})
+}
+
+func TestNewInUsesTheGivenDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "does", "not", "exist", "yet")
+	h, err := NewIn(dir, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("NewIn: %v", err)
+	}
+	if filepath.Dir(h.dir) != dir {
+		t.Errorf("clock directory %s is not directly under %s", h.dir, dir)
+	}
+	for _, p := range []string{h.libPath, h.statePath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%v", err)
+		}
+	}
+	if env := strings.Join(h.Env([]string{}), "\n"); !strings.Contains(env, "LD_PRELOAD="+h.libPath) {
+		t.Errorf("Env does not point at the library in %s:\n%s", dir, env)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(h.dir); !os.IsNotExist(err) {
+		t.Errorf("Close left %s behind", h.dir)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("Close should remove only its own directory, not the parent: %v", err)
+	}
+
+	f, err := NewFrozenIn(dir, time.Now())
+	if err != nil {
+		t.Fatalf("NewFrozenIn: %v", err)
+	}
+	defer f.Close()
+	if filepath.Dir(f.dir) != dir {
+		t.Errorf("frozen clock directory %s is not under %s", f.dir, dir)
+	}
+}
+
+func TestClassify(t *testing.T) {
+	requireTool(t, "date")
+	self, _ := os.Executable()
+	script := filepath.Join(t.TempDir(), "s.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ntrue\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		path string
+		want Kind
+	}{
+		{"dynamic C program", "date", KindDynamic},
+		{"Go binary", self, KindGo},
+		{"script", script, KindScript},
+		{"static binary", elftest.Static(t, ""), KindStatic},
+		{"missing file", filepath.Join(t.TempDir(), "nope"), KindUnknown},
+	}
+	for _, c := range cases {
+		if got := Classify(c.path); got != c.want {
+			t.Errorf("%s: Classify = %v, want %v", c.name, got, c.want)
+		}
+		// CheckStrict accepts exactly the dynamic ones.
+		if err := CheckStrict(c.path); (err == nil) != (c.want == KindDynamic) {
+			t.Errorf("%s: CheckStrict = %v, but the kind is %v", c.name, err, c.want)
+		}
+	}
+	for k, want := range map[Kind]string{KindDynamic: "dynamic", KindScript: "script", KindStatic: "static", KindGo: "go", KindSecureExec: "secure-exec", KindUnknown: "unknown"} {
+		if k.String() != want {
+			t.Errorf("Kind(%d).String() = %q, want %q", int(k), k.String(), want)
+		}
+	}
+}
+
+// A static launcher that execs a dynamic program: Start refuses it, StartUnchecked
+// runs it, and the program it execs loads the library.
+func TestStartUncheckedLetsALauncherExecADynamicProgram(t *testing.T) {
+	requireTool(t, "date")
+	date, _ := exec.LookPath("date")
+	launcher := elftest.Static(t, date)
+	target := time.Now().Add(36 * time.Hour)
+
+	h, err := New(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	if err := h.Start(exec.Command(launcher, "-u", "+%s")); !errors.Is(err, ErrNotInterposable) {
+		t.Fatalf("Start on a static launcher = %v, want ErrNotInterposable", err)
+	}
+
+	cmd := exec.Command(launcher, "-u", "+%s")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := h.StartUnchecked(cmd); err != nil {
+		t.Fatalf("StartUnchecked: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("the launcher failed: %v", err)
+	}
+	if got := epochOf(t, out.Bytes()); !within(got, target.Unix()) {
+		t.Errorf("the exec'd date printed %d, want ~%d", got, target.Unix())
+	}
+	if n := h.Attached(); n != 1 {
+		t.Errorf("Attached() = %d, want 1 (only the exec'd program loaded the library)", n)
+	}
 }

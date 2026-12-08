@@ -432,6 +432,26 @@ timeouts and the monotonic clocks need nothing and behave normally.
 The same choice is available from Go, per process, in one `faketime.Session`:
 `WithMode`, `WithModeFilter` and `Session.StartMode`. `WithAutoMode()` makes the common choice for you: preload for a binary that is positively a dynamically linked, non-Go ELF (`preload.CheckStrict`), ptrace for everything else (scripts, Go, static, setuid) and for `Attach`.
 
+`WithAutoModeLenient()` is the opposite default: preload unless it is known not to work. A
+dynamic binary or a script gets preload, a static non-Go binary gets `ModePreloadEnv`, and a Go
+or setuid binary (and `Attach`) gets ptrace. `ModePreloadEnv` only puts the library in the
+environment without checking the launcher, which is what a statically linked Python `.pex`
+needs: the launcher ignores the library, the interpreter it execs loads it. The cost of the
+lenient policy is that a script which execs a Go binary, or a static program that never execs,
+stays on real time without a word; `Handle.PreloadAttached()` says whether anything loaded
+the library.
+
+A session's preload processes share one clock and one library copy (a single temporary
+directory, not one per process). `WithPreloadDir(dir)` puts it somewhere other than `$TMPDIR`:
+useful when `$TMPDIR` is a private mount or `noexec`, or when an endpoint-protection agent
+kills processes that load a library from `/tmp` (seen with a database started under
+preload; the same library under `/var/tmp` or `/dev/shm` was left alone).
+
+`SysProcAttr.Pdeathsig` on a process started with the vDSO mode is honoured; the thread that
+forked the child is kept for its lifetime, because the signal fires when that thread exits.
+`Session.SetTime` and friends skip a process that has exited (even one not yet waited for), so
+calling `Prune` first is not needed.
+
 With `--track`, a child forked from a thread that was created after injection produces no
 ptrace event; the tracker finds it by sweeping `/proc` every 100 ms and gives it the
 clock's current state. A child like that that goes on to `exec` reads real time until the

@@ -98,16 +98,39 @@ type Handle struct {
 // New creates a clock that advances from target: a process asked for the time
 // right now sees target, and one asked a second later sees target plus a second.
 func New(target time.Time) (*Handle, error) {
-	return newHandle(func(h *Handle) error { return h.SetTime(target) })
+	return NewIn("", target)
 }
 
 // NewFrozen creates a clock stopped at target.
 func NewFrozen(target time.Time) (*Handle, error) {
-	return newHandle(func(h *Handle) error { return h.Freeze(target) })
+	return NewFrozenIn("", target)
 }
 
-func newHandle(init func(*Handle) error) (h *Handle, err error) {
-	dir, err := os.MkdirTemp("", "epochd-preload-*")
+// NewIn is New with the library and state extracted under dir instead of the
+// system temporary directory. A directory is created inside it for this clock,
+// and dir itself is created if it does not exist. An empty dir means os.TempDir().
+//
+// Choose it when the default is unsuitable: $TMPDIR is a private mount that not
+// every process shares, it is mounted noexec (the loader maps the library
+// executable), or a security product treats a library under /tmp as suspicious.
+// Setting TMPDIR instead would work for this process but is inherited by every
+// child, which then also puts its own temporary files there.
+func NewIn(dir string, target time.Time) (*Handle, error) {
+	return newHandle(dir, func(h *Handle) error { return h.SetTime(target) })
+}
+
+// NewFrozenIn is NewFrozen with the extraction directory of NewIn.
+func NewFrozenIn(dir string, target time.Time) (*Handle, error) {
+	return newHandle(dir, func(h *Handle) error { return h.Freeze(target) })
+}
+
+func newHandle(parent string, init func(*Handle) error) (h *Handle, err error) {
+	if parent != "" {
+		if err := os.MkdirAll(parent, 0o755); err != nil {
+			return nil, fmt.Errorf("preload: %w", err)
+		}
+	}
+	dir, err := os.MkdirTemp(parent, "epochd-preload-*")
 	if err != nil {
 		return nil, fmt.Errorf("preload: %w", err)
 	}
@@ -286,6 +309,17 @@ func (h *Handle) Start(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
 
+// StartUnchecked is Start without the check of cmd's own binary: it only puts
+// the library in the environment and starts the command. Use it for a launcher
+// that cannot load the library itself but execs a program that can, such as a
+// statically linked Python .pex that execs a dynamic interpreter, which Start
+// would refuse. Nothing is promised about the launcher; whether anything loaded
+// the library is what Attached reports once the command has run.
+func (h *Handle) StartUnchecked(cmd *exec.Cmd) error {
+	cmd.Env = h.Env(cmd.Env)
+	return cmd.Start()
+}
+
 // Close unmaps the state and removes the temporary directory. Call it only
 // after every process started through the Handle has exited: children that
 // exec later load the library by path.
@@ -330,43 +364,101 @@ func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 	return h, nil
 }
 
-// CheckStrict is CheckInterposable for a caller that must be sure, because the
-// alternative to preload is a mode that always works and a wrong "yes" leaves the
-// process on real time without a word. It returns nil only for a binary that is
-// positively a dynamically linked, non-Go ELF file the loader will honour
-// LD_PRELOAD for. Everything CheckInterposable lets through as "cannot tell" is
-// refused here:
-//
-//   - a shell script or other non-ELF file: it may go on to exec a Go or static
-//     binary, which would stay on real time;
-//   - a setuid or setgid file, or one with file capabilities: the loader runs
-//     such programs in secure-execution mode and ignores LD_PRELOAD;
-//   - a path that cannot be read.
-//
-// Errors wrap ErrNotInterposable. The check still sees only the binary itself:
-// a dynamic C program that later execs a Go child passes.
-func CheckStrict(path string) error {
+// Kind says what sort of program a path is, as far as LD_PRELOAD is concerned. It
+// is what CheckStrict and the faketime auto modes decide from, exported so a
+// caller can write a policy of its own.
+type Kind int
+
+const (
+	// KindUnknown: the path cannot be read (missing, no permission).
+	KindUnknown Kind = iota
+	// KindDynamic is a dynamically linked, non-Go ELF binary: the loader runs, so
+	// the library loads.
+	KindDynamic
+	// KindScript is a file that is not an ELF binary, usually an interpreter script.
+	// What it does is up to what it execs: the interpreter and any program it goes
+	// on to run are loaded dynamically and see the library, unless one of them is
+	// a Go or static binary.
+	KindScript
+	// KindStatic is a statically linked non-Go ELF binary. The library cannot load
+	// into it, but it may be a launcher that execs a dynamic program, which then
+	// does load it (a Python .pex is the common case).
+	KindStatic
+	// KindGo is a Go binary, whose runtime reads the vDSO directly.
+	KindGo
+	// KindSecureExec is a setuid or setgid file, or one with file capabilities. The
+	// loader runs such a program in secure-execution mode and ignores LD_PRELOAD.
+	KindSecureExec
+)
+
+func (k Kind) String() string {
+	switch k {
+	case KindDynamic:
+		return "dynamic"
+	case KindScript:
+		return "script"
+	case KindStatic:
+		return "static"
+	case KindGo:
+		return "go"
+	case KindSecureExec:
+		return "secure-exec"
+	}
+	return "unknown"
+}
+
+// Classify reports the Kind of the program at path (looked up on $PATH if it is
+// not a path). It inspects only that file, not what it goes on to execute.
+func Classify(path string) Kind {
+	k, _ := classify(path)
+	return k
+}
+
+// classify returns the Kind and, for every Kind except KindDynamic, an error that
+// wraps ErrNotInterposable and says why.
+func classify(path string) (Kind, error) {
 	if resolved, err := exec.LookPath(path); err == nil {
 		path = resolved
 	}
 	fi, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrNotInterposable, err)
+		return KindUnknown, fmt.Errorf("%w: %v", ErrNotInterposable, err)
 	}
 	if fi.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
-		return fmt.Errorf("%w: %s is setuid/setgid, so the loader ignores LD_PRELOAD for it", ErrNotInterposable, path)
+		return KindSecureExec, fmt.Errorf("%w: %s is setuid/setgid, so the loader ignores LD_PRELOAD for it", ErrNotInterposable, path)
 	}
 	if sz, err := unix.Getxattr(path, "security.capability", nil); err == nil && sz > 0 {
-		return fmt.Errorf("%w: %s has file capabilities, so the loader ignores LD_PRELOAD for it", ErrNotInterposable, path)
+		return KindSecureExec, fmt.Errorf("%w: %s has file capabilities, so the loader ignores LD_PRELOAD for it", ErrNotInterposable, path)
 	}
-	if err := CheckInterposable(path); err != nil {
-		return err
+	if _, err := buildinfo.ReadFile(path); err == nil {
+		return KindGo, fmt.Errorf("%w: %s is a Go binary, whose runtime reads the vDSO directly", ErrNotInterposable, path)
 	}
 	f, err := elf.Open(path)
 	if err != nil {
-		return fmt.Errorf("%w: %s is not an ELF binary (a script may exec something LD_PRELOAD cannot affect)", ErrNotInterposable, path)
+		return KindScript, fmt.Errorf("%w: %s is not an ELF binary (a script may exec something LD_PRELOAD cannot affect)", ErrNotInterposable, path)
 	}
-	return f.Close()
+	defer f.Close()
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			return KindDynamic, nil
+		}
+	}
+	return KindStatic, fmt.Errorf("%w: %s is statically linked", ErrNotInterposable, path)
+}
+
+// CheckStrict is CheckInterposable for a caller that must be sure, because the
+// alternative to preload is a mode that always works and a wrong "yes" leaves the
+// process on real time without a word. It returns nil only for a KindDynamic
+// binary. Everything CheckInterposable lets through as "cannot tell" is refused
+// here: a shell script or other non-ELF file (it may exec a Go or static binary),
+// a setuid or setgid file or one with file capabilities (the loader ignores
+// LD_PRELOAD for it), and a path that cannot be read.
+//
+// Errors wrap ErrNotInterposable. The check still sees only the binary itself:
+// a dynamic C program that later execs a Go child passes.
+func CheckStrict(path string) error {
+	_, err := classify(path)
+	return err
 }
 
 // CheckInterposable reports whether LD_PRELOAD can affect the binary at path,

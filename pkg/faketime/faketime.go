@@ -31,7 +31,15 @@ type Handle struct {
 	h   *inject.Handle  // vDSO backend; nil for preload handles
 	pre *preload.Handle // preload backend; nil for vDSO handles
 	pid int             // preload handles only: inject.Handle carries its own PID
-	mu  sync.Mutex
+
+	// shared marks a preload clock owned by a Session and used by all its preload
+	// processes; Close leaves it to the session.
+	shared bool
+	// path is the executable the session was asked to start, for error messages
+	// (what /proc/<pid>/exe shows after an exec is a different program).
+	path string
+
+	mu sync.Mutex
 	// For advancing mode: fake_time = time.Now() + offset.
 	// For frozen mode: fake_time = frozenAt (constant).
 	offset   time.Duration
@@ -87,9 +95,11 @@ func (h *Handle) IsFrozen() bool {
 	return h.frozen
 }
 
-// IsAlive reports whether the process is still running. It sends signal 0,
-// which checks for the process's existence without delivering a signal.
-func (h *Handle) IsAlive() bool { return syscall.Kill(h.PID(), 0) == nil }
+// IsAlive reports whether the process is still running. A process that has
+// exited but not yet been waited for (a zombie) is not: nothing can be written
+// to it and it will never read the clock again. It sends signal 0 and reads the
+// process state.
+func (h *Handle) IsAlive() bool { return processRunning(h.PID()) }
 
 // EffectiveTime returns the fake time the process currently sees. For advancing
 // mode this is time.Now() plus the stored offset; for frozen mode it is the
@@ -178,6 +188,55 @@ func startPreload(cmd *exec.Cmd, target time.Time, frozen bool) (*Handle, error)
 	return newPreloadHandle(pre, cmd.Process.Pid, target, frozen), nil
 }
 
+// sharedPreload returns the session's one preload clock, creating it (and so the
+// temporary directory that holds the library and the state) on first use. Every
+// process the session starts in a preload mode shares it, rather than each
+// getting a directory and a library copy of its own: a session that starts sixty
+// processes makes one directory, not sixty. Its state is kept current by
+// applyAll, so it follows SetTime, Freeze, Advance and Reset whether or not any
+// process handle is left.
+func (s *Session) sharedPreload() (*preload.Handle, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pre != nil {
+		return s.pre, nil
+	}
+	var (
+		p   *preload.Handle
+		err error
+	)
+	if s.frozen {
+		p, err = preload.NewFrozenIn(s.preloadDir, s.effectiveTarget())
+	} else {
+		p, err = preload.NewIn(s.preloadDir, s.effectiveTarget())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("faketime: preload: %w", err)
+	}
+	s.pre = p
+	return p, nil
+}
+
+// startSessionPreload starts cmd on the session's shared preload clock.
+// unchecked skips the check of cmd's own binary (ModePreloadEnv).
+func (s *Session) startSessionPreload(cmd *exec.Cmd, target time.Time, frozen, unchecked bool) (*Handle, error) {
+	pre, err := s.sharedPreload()
+	if err != nil {
+		return nil, err
+	}
+	if unchecked {
+		err = pre.StartUnchecked(cmd)
+	} else {
+		err = pre.Start(cmd)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("faketime: preload: %w", err)
+	}
+	h := newPreloadHandle(pre, cmd.Process.Pid, target, frozen)
+	h.shared = true
+	return h, nil
+}
+
 // Attach injects fake time into an already-running process.
 // Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope ≤ 1.
 func Attach(pid int, target time.Time) (*Handle, error) {
@@ -201,9 +260,11 @@ func AttachFrozen(pid int, target time.Time) (*Handle, error) {
 // Close releases the resources behind a preload Handle (its shared state and
 // the temporary copy of the library). Call it only after the process and all
 // its descendants have exited: children that exec later load the library by
-// path. It is a no-op for vDSO handles, which hold nothing to release.
+// path. It is a no-op for vDSO handles, which hold nothing to release, and for
+// a handle that belongs to a Session, whose clock the session releases in
+// Session.Close.
 func (h *Handle) Close() error {
-	if h.pre == nil {
+	if h.pre == nil || h.shared {
 		return nil
 	}
 	return h.pre.Close()
@@ -309,23 +370,43 @@ const (
 	// Session.Attach returns an error. Call Session.Close after the processes
 	// have exited to release the shared state and temporary files.
 	ModePreload
+
+	// ModePreloadEnv is ModePreload without the check of the launched binary: it
+	// only puts the preload library in the command's environment and starts it.
+	// It is for a launcher that cannot load the library itself but execs a program
+	// that can, the usual case being a statically linked Python .pex that execs a
+	// dynamic interpreter: ModePreload refuses the launcher, and ModeVDSO loses
+	// its patch at the exec unless WithTracking follows it. The clock is shared
+	// with the session's other preload processes like theirs is.
+	//
+	// Nothing is promised about the launcher itself. If it is a plain static
+	// program that never execs, it stays on real time and nothing says so except
+	// Handle.PreloadAttached, which counts the processes that loaded the library:
+	// check it (or the time the process reports) once such a process has started.
+	// Like ModePreload it cannot Attach.
+	ModePreloadEnv
 )
 
-// String returns the mode's name ("vdso" or "preload").
+// String returns the mode's name ("vdso", "preload" or "preload-env").
 func (m Mode) String() string {
 	switch m {
 	case ModeVDSO:
 		return "vdso"
 	case ModePreload:
 		return "preload"
+	case ModePreloadEnv:
+		return "preload-env"
 	}
 	return fmt.Sprintf("Mode(%d)", int(m))
 }
 
-// checkMode returns an error for a Mode value that is neither defined constant,
+// usesPreload reports whether the mode fakes the clock with the preload library.
+func (m Mode) usesPreload() bool { return m == ModePreload || m == ModePreloadEnv }
+
+// checkMode returns an error for a Mode value that is not a defined constant,
 // so a typo or a zero-value mix-up fails loudly instead of silently picking one.
 func checkMode(m Mode) error {
-	if m != ModeVDSO && m != ModePreload {
+	if m != ModeVDSO && !m.usesPreload() {
 		return fmt.Errorf("faketime: unknown %v", m)
 	}
 	return nil
@@ -358,6 +439,15 @@ func WithMode(m Mode) SessionOption {
 //	})
 type ModeFilter func(path string) Mode
 
+// autoPolicy is how WithAutoMode and WithAutoModeLenient choose.
+type autoPolicy int
+
+const (
+	autoOff autoPolicy = iota
+	autoStrict
+	autoLenient
+)
+
 // WithAutoMode picks the mode per process by what the binary is: Session.Start
 // uses ModePreload for a binary that is positively a dynamically linked, non-Go
 // ELF file the loader will honour LD_PRELOAD for (preload.CheckStrict), and
@@ -372,27 +462,83 @@ type ModeFilter func(path string) Mode
 // child: that child stays on real time. If the process tree is known to do that,
 // start it with Session.StartMode(cmd, ModeVDSO).
 //
+// This is the cautious policy: it never leaves a process on real time because
+// of a guess, and pays for that with ptrace on every script. If most of your
+// launchers are scripts that exec ordinary dynamic programs, see
+// WithAutoModeLenient.
+//
 // It replaces WithMode as the default. A WithModeFilter, if also given, decides
 // first, and an explicit Session.StartMode decides over both.
 func WithAutoMode() SessionOption {
-	return func(s *Session) { s.autoMode = true }
+	return func(s *Session) { s.auto = autoStrict }
+}
+
+// WithAutoModeLenient is WithAutoMode with the opposite default for what it cannot
+// be sure of: it uses the preload library "unless it is known not to work", and
+// ptrace only where preload cannot work. For Session.Start, by preload.Classify:
+//
+//	KindDynamic   ModePreload
+//	KindScript    ModePreload     the interpreter and what the script execs load the library
+//	KindStatic    ModePreloadEnv  assumed to be a launcher that execs a dynamic program
+//	KindGo        ModeVDSO        the Go runtime reads the vDSO directly
+//	KindSecureExec ModeVDSO       the loader ignores LD_PRELOAD
+//	KindUnknown   ModeVDSO
+//
+// and Session.Attach is always ModeVDSO.
+//
+// The trade is explicit. A script that execs a Go or static binary, a static
+// program that never execs, and a dynamic program that execs a Go child all stay
+// on real time under this policy, silently; ptrace (with WithTracking) would
+// have caught the first and third. In exchange there is no ptrace, no
+// WaitPID-instead-of-cmd.Wait requirement and no tracer thread per process, which
+// is what matters for a large number of processes. Handle.PreloadAttached tells
+// whether anything loaded the library, and is worth checking in a test's setup.
+// Use Session.StartMode(cmd, ModeVDSO) for a process known to need ptrace.
+func WithAutoModeLenient() SessionOption {
+	return func(s *Session) { s.auto = autoLenient }
 }
 
 // pickMode applies the precedence between the ways a mode can be chosen:
 // an explicit StartMode, then the filter, then auto mode, then the default.
-func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto bool) Mode {
+func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) Mode {
 	switch {
 	case explicit != nil:
 		return *explicit
 	case filter != nil:
 		return filter(path)
-	case auto:
-		if !attach && preload.CheckStrict(path) == nil {
+	case auto != autoOff:
+		if attach {
+			return ModeVDSO
+		}
+		kind := preload.Classify(path)
+		switch {
+		case kind == preload.KindDynamic:
 			return ModePreload
+		case auto == autoLenient && kind == preload.KindScript:
+			return ModePreload
+		case auto == autoLenient && kind == preload.KindStatic:
+			return ModePreloadEnv
 		}
 		return ModeVDSO
 	}
 	return def
+}
+
+// WithPreloadDir makes the session extract its preload library and state under
+// dir instead of the system temporary directory (os.TempDir, so $TMPDIR). The
+// session still makes one directory of its own inside it, shared by every preload
+// process it starts, and creates dir if it does not exist.
+//
+// Use it when the default is unsuitable: $TMPDIR is a private mount that not every
+// process shares, it is mounted noexec (the loader maps the library executable),
+// or a security product kills processes that load a library from /tmp. That last
+// one has been seen with endpoint-protection agents, which signalled the whole
+// process tree of a database started under preload from there, with nothing in
+// any log of the victim; a directory under the user's home, /var/tmp or /dev/shm
+// avoided it. Setting TMPDIR instead is not equivalent: it is inherited by every
+// child, which then puts its own temporary files there too.
+func WithPreloadDir(dir string) SessionOption {
+	return func(s *Session) { s.preloadDir = dir }
 }
 
 // WithModeFilter makes the mode a per-process decision: filter is consulted on
@@ -497,7 +643,9 @@ type Session struct {
 	fakeTimeFilter FakeTimeFilter
 	mode           Mode
 	modeFilter     ModeFilter
-	autoMode       bool
+	auto           autoPolicy
+	preloadDir     string          // WithPreloadDir
+	pre            *preload.Handle // the one preload clock all of the session's preload processes share
 	trackers       []*ChildTracker
 	cmdWaiters     map[int]*cmdWaiter // lazily populated by WaitPID, keyed by pid
 }
@@ -544,6 +692,16 @@ func (s *Session) effectiveTarget() time.Time {
 // callers don't need to know or care which applies; see WaitPID's doc
 // comment for why calling cmd.Wait() directly should be avoided.
 //
+// WaitPID is only required for a process the session tracks (WithTracking),
+// because the tracker also waits on it. For any other process, including every
+// process in a preload mode, calling cmd.Wait yourself is safe; just do not call
+// both Wait and WaitPID for the same cmd.
+//
+// A SysProcAttr.Pdeathsig on cmd is honoured in every mode. In a ptrace mode the
+// child is forked on a tracer thread that would normally end once the injection
+// is done, and the kernel sends the death signal when the thread that created a
+// child exits; that thread is kept until the child has exited instead.
+//
 // The Mode that fakes cmd's clock is the one WithModeFilter returns for
 // cmd.Path if a filter was given, otherwise WithAutoMode's choice if enabled,
 // otherwise the session default from WithMode (ModeVDSO unless set). Use
@@ -573,7 +731,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 	fakeTimeFilter := s.fakeTimeFilter
 	mode := s.mode
 	modeFilter := s.modeFilter
-	autoMode := s.autoMode
+	auto := s.auto
 	s.mu.Unlock()
 
 	if fakeTimeFilter != nil && !fakeTimeFilter(cmd.Path) {
@@ -586,18 +744,19 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 		return nil
 	}
 
-	mode = pickMode(cmd.Path, false, explicit, mode, modeFilter, autoMode)
+	mode = pickMode(cmd.Path, false, explicit, mode, modeFilter, auto)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Start: %w", err)
 	}
 
 	// Preload mode needs no tracer: descendants inherit the clock through the
 	// environment, so the tracking switch and filter are irrelevant here.
-	if mode == ModePreload {
-		h, err := startPreload(cmd, target, frozen)
+	if mode.usesPreload() {
+		h, err := s.startSessionPreload(cmd, target, frozen, mode == ModePreloadEnv)
 		if err != nil {
 			return err
 		}
+		h.path = cmd.Path
 		s.mu.Lock()
 		s.handles = append(s.handles, h)
 		s.cmds = append(s.cmds, cmd)
@@ -621,6 +780,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 			return err
 		}
 		s.mu.Lock()
+		ct.Handle.path = cmd.Path
 		s.handles = append(s.handles, ct.Handle)
 		s.trackers = append(s.trackers, ct)
 		s.cmds = append(s.cmds, cmd)
@@ -639,6 +799,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 		return err
 	}
 	s.mu.Lock()
+	h.path = cmd.Path
 	s.handles = append(s.handles, h)
 	s.cmds = append(s.cmds, cmd)
 	s.mu.Unlock()
@@ -662,7 +823,7 @@ func (s *Session) Attach(pid int) error {
 	fakeTimeFilter := s.fakeTimeFilter
 	mode := s.mode
 	modeFilter := s.modeFilter
-	autoMode := s.autoMode
+	auto := s.auto
 	s.mu.Unlock()
 
 	var path string
@@ -674,7 +835,7 @@ func (s *Session) Attach(pid int) error {
 		return nil
 	}
 
-	mode = pickMode(path, true, nil, mode, modeFilter, autoMode)
+	mode = pickMode(path, true, nil, mode, modeFilter, auto)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Attach pid %d: %w", pid, err)
 	}
@@ -682,8 +843,8 @@ func (s *Session) Attach(pid int) error {
 	// LD_PRELOAD is read by the dynamic loader at exec, so a process that is
 	// already running cannot be given the library. In a mixed session use
 	// WithAutoMode, which always picks ModeVDSO here, or a filter that does.
-	if mode == ModePreload {
-		return fmt.Errorf("faketime: Session.Attach pid %d: ModePreload cannot attach to a running process; use ModeVDSO (WithModeFilter can pick it per process)", pid)
+	if mode.usesPreload() {
+		return fmt.Errorf("faketime: Session.Attach pid %d: %s cannot attach to a running process; use ModeVDSO (WithModeFilter can pick it per process)", pid, mode.constName())
 	}
 
 	if trackingFilter != nil {
@@ -702,6 +863,7 @@ func (s *Session) Attach(pid int) error {
 			return err
 		}
 		s.mu.Lock()
+		ct.Handle.path = readBinaryPath(pid)
 		s.handles = append(s.handles, ct.Handle)
 		s.trackers = append(s.trackers, ct)
 		s.mu.Unlock()
@@ -719,6 +881,7 @@ func (s *Session) Attach(pid int) error {
 		return err
 	}
 	s.mu.Lock()
+	h.path = readBinaryPath(pid)
 	s.handles = append(s.handles, h)
 	s.mu.Unlock()
 	return nil
@@ -728,7 +891,7 @@ func (s *Session) Attach(pid int) error {
 // Per-process errors are collected and returned joined; a partial failure leaves
 // successful handles at the new target.
 func (s *Session) SetTime(target time.Time) error {
-	return s.applyAll(func(h *Handle) error { return h.SetTime(target) }, func() {
+	return s.applyAll(func(h *Handle) error { return h.SetTime(target) }, func(p *preload.Handle) error { return p.SetTime(target) }, func() {
 		s.offset = time.Until(target)
 		s.frozenAt = time.Time{}
 		s.frozen = false
@@ -737,7 +900,7 @@ func (s *Session) SetTime(target time.Time) error {
 
 // Freeze freezes the clock at target for all processes in the session concurrently.
 func (s *Session) Freeze(target time.Time) error {
-	return s.applyAll(func(h *Handle) error { return h.Freeze(target) }, func() {
+	return s.applyAll(func(h *Handle) error { return h.Freeze(target) }, func(p *preload.Handle) error { return p.Freeze(target) }, func() {
 		s.frozenAt = target
 		s.offset = 0
 		s.frozen = true
@@ -794,26 +957,22 @@ func (s *Session) Len() int {
 // sessions it is a no-op. The parent processes continue running after Close —
 // call Reset before Close if you want to snap them back to the real clock.
 //
-// For a session created with WithMode(ModePreload) it also releases each
-// process's shared clock state and temporary library copy, and is required for
-// that reason. Call it after the processes (and their descendants) have exited;
-// the fake clock is gone once it returns, so call Reset first if you still want
-// the processes on real time.
+// If the session started any process in a preload mode it also releases the
+// session's preload clock, the shared state and the temporary copy of the
+// library, and is required for that reason. Call it after the processes (and
+// their descendants) have exited; the fake clock is gone once it returns, so
+// call Reset first if you still want the processes on real time.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	trackers := make([]*ChildTracker, len(s.trackers))
 	copy(trackers, s.trackers)
-	var preloaded []*Handle
-	for _, h := range s.handles {
-		if h.pre != nil {
-			preloaded = append(preloaded, h)
-		}
-	}
+	pre := s.pre
+	s.pre = nil
 	s.mu.Unlock()
 
 	var preErrs []error
-	for _, h := range preloaded {
-		preErrs = append(preErrs, h.Close())
+	if pre != nil {
+		preErrs = append(preErrs, pre.Close())
 	}
 	if len(trackers) == 0 {
 		return errors.Join(preErrs...)
@@ -1400,11 +1559,16 @@ func (c *ChildTracker) cleanup() {
 	c.tracer.Close()
 }
 
-// applyAll calls fn on every handle concurrently and then, if no errors
-// occurred, calls updateState under the session lock to commit the new state.
-// Handles whose process has exited (ESRCH) are silently removed from the
-// session; all other per-handle errors are joined and returned.
-func (s *Session) applyAll(fn func(*Handle) error, updateState func()) error {
+// applyAll calls fn on every handle concurrently, writes the session's shared
+// preload clock with clock if there is one, and then, if no errors occurred,
+// calls updateState under the session lock to commit the new state.
+//
+// A process that has gone is not an error: its handle is dropped and the update
+// goes on without it. That is decided by looking at the process, not only at the
+// error, because what a write to a dead process reports depends on whether it is
+// a zombie waiting to be reaped, a recycled pid or already gone. Every other
+// per-handle error is joined and returned, naming the pid and the program.
+func (s *Session) applyAll(fn func(*Handle) error, clock func(*preload.Handle) error, updateState func()) error {
 	s.mu.Lock()
 	primary := make([]*Handle, len(s.handles))
 	copy(primary, s.handles)
@@ -1412,6 +1576,7 @@ func (s *Session) applyAll(fn func(*Handle) error, updateState func()) error {
 	for _, ct := range s.trackers {
 		extra = append(extra, ct.Children()...)
 	}
+	pre := s.pre
 	s.mu.Unlock()
 
 	all := append(primary, extra...)
@@ -1435,20 +1600,27 @@ func (s *Session) applyAll(fn func(*Handle) error, updateState func()) error {
 	}
 	wg.Wait()
 
-	// Collect dead primary handles (ESRCH) and remove them. Tracker children
-	// are managed by the watchLoop; just clear their ESRCH errors.
+	// Collect dead primary handles and remove them. Tracker children are managed
+	// by the watchLoop; just clear their ESRCH errors.
 	var dead []*Handle
 	for i, h := range primary {
-		if errors.Is(errs[i], unix.ESRCH) {
+		if errs[i] == nil {
+			continue
+		}
+		if errors.Is(errs[i], unix.ESRCH) || !h.IsAlive() {
 			dead = append(dead, h)
 			errs[i] = nil
+			continue
 		}
+		errs[i] = fmt.Errorf("pid %d (%s): %w", h.PID(), h.describe(), errs[i])
 	}
-	for i := range extra {
+	for i, h := range extra {
 		// A tracker child that has gone, or a stray that exec'd and lost its
 		// hooks, is for the tracker to deal with (see sweepStrays), not an error.
 		if e := errs[len(primary)+i]; errors.Is(e, unix.ESRCH) || errors.Is(e, inject.ErrHooksLost) {
 			errs[len(primary)+i] = nil
+		} else if e != nil {
+			errs[len(primary)+i] = fmt.Errorf("pid %d (%s): %w", h.PID(), h.describe(), e)
 		}
 	}
 	if len(dead) > 0 {
@@ -1470,6 +1642,15 @@ func (s *Session) applyAll(fn func(*Handle) error, updateState func()) error {
 		s.mu.Unlock()
 	}
 
+	// The preload clock belongs to the session, not to any one process: write it
+	// even when every process that used it has gone, since descendants of those
+	// processes still read it.
+	if pre != nil && clock != nil {
+		if err := clock(pre); err != nil {
+			errs = append(errs, fmt.Errorf("preload clock: %w", err))
+		}
+	}
+
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("faketime: applyAll: %w", err)
 	}
@@ -1479,11 +1660,23 @@ func (s *Session) applyAll(fn func(*Handle) error, updateState func()) error {
 	return nil
 }
 
+// describe names the program behind h for an error message: the path it was
+// started with if known, otherwise what the process is running now.
+func (h *Handle) describe() string {
+	if h.path != "" {
+		return h.path
+	}
+	if p := readBinaryPath(h.PID()); p != "" {
+		return p
+	}
+	return "unknown program"
+}
+
 // Prune removes handles for processes that are no longer alive and returns the
 // number of handles removed. For sessions created with WithTracking, trackers
 // whose parent process has exited are also closed and removed. A preload handle
-// whose process has exited is kept while any descendant still has its library
-// mapped, since that descendant is still on the handle's clock.
+// process that has exited is dropped like any other: the clock belongs to the
+// session, so descendants it left behind stay on it and still follow SetTime.
 func (s *Session) Prune() int {
 	// Determine which trackers are dead outside the lock (IsAlive is cheap).
 	s.mu.Lock()
@@ -1509,7 +1702,6 @@ func (s *Session) Prune() int {
 	}
 
 	n := len(deadTrackers)
-	var deadPreload []*Handle // leader gone; descendants may still run on its clock
 	live := make([]*Handle, 0, len(s.handles))
 	for _, h := range s.handles {
 		switch {
@@ -1519,37 +1711,12 @@ func (s *Session) Prune() int {
 			live = append(live, h) // alive tracker parent, keep
 		case h.IsAlive():
 			live = append(live, h)
-		case h.pre != nil:
-			deadPreload = append(deadPreload, h) // decided below, outside the lock
 		default:
 			n++ // dead standalone handle
 		}
 	}
 	s.handles = live
 	s.mu.Unlock()
-
-	// A preload handle's clock outlives the process it was started for: a
-	// daemonised child, or a worker the leader left behind, keeps reading it and
-	// may still exec programs that load the library by path. Pruning such a
-	// handle would delete the library under them and drop the only way to move
-	// their clock, so it stays until nothing is using it. Scanning /proc is done
-	// without the session lock held.
-	var inUse []*Handle
-	for _, h := range deadPreload {
-		if h.pre.InUse() {
-			inUse = append(inUse, h)
-			continue
-		}
-		n++
-		// Otherwise the temp dir would leak until process exit, since
-		// Session.Close only sees handles still in the session.
-		h.Close() //nolint:errcheck
-	}
-	if len(inUse) > 0 {
-		s.mu.Lock()
-		s.handles = append(s.handles, inUse...)
-		s.mu.Unlock()
-	}
 
 	// Close dead trackers outside the lock — Close waits for the watchLoop goroutine.
 	for _, ct := range deadTrackers {
@@ -1635,4 +1802,18 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 		cw.ws = unix.WaitStatus(sysWS)
 	})
 	return cw.ws, cw.err
+}
+
+// constName is the Go name of the mode's constant, for error messages a caller
+// will search the documentation for.
+func (m Mode) constName() string {
+	switch m {
+	case ModeVDSO:
+		return "ModeVDSO"
+	case ModePreload:
+		return "ModePreload"
+	case ModePreloadEnv:
+		return "ModePreloadEnv"
+	}
+	return m.String()
 }
