@@ -338,9 +338,20 @@ func (h *Handle) Uninstall() error {
 }
 
 // injectFollowChild is the FollowChild variant of the core inject path.
-func injectFollowChild(cmd *exec.Cmd, sec, nsec int64, mask uint64) (*Handle, error) {
+func injectFollowChild(cmd *exec.Cmd, sec, nsec int64, mask uint64) (h *Handle, err error) {
 	tr := procmem.NewTracer()
-	defer tr.Close()
+	// The child was forked on the Tracer's pinned thread, and a death signal
+	// (SysProcAttr.Pdeathsig) fires when that thread exits, not when the process
+	// does. Closing the Tracer ends the thread, so a child that asked for one
+	// would be signalled right after its injection. Keep the thread for the
+	// child's lifetime in that case, and only then: it costs a blocked OS thread.
+	defer func() {
+		if err == nil && cmd.Process != nil && cmd.SysProcAttr != nil && cmd.SysProcAttr.Pdeathsig != 0 {
+			tr.CloseWhenGone(cmd.Process.Pid)
+			return
+		}
+		tr.Close()
+	}()
 	// Wait for the child's exec-entry SIGTRAP before reading maps. There is a
 	// race between cmd.Start() returning and the child completing execve; reading
 	// /proc/<pid>/maps before the exec-stop may catch the address space mid-

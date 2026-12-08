@@ -44,6 +44,10 @@ type Tracer struct {
 	once sync.Once
 	pid  int
 
+	// hold, if set before quit is closed, keeps the pinned thread alive until
+	// that process has exited (see CloseWhenGone).
+	hold int
+
 	// tgid is the thread-group leader that threads and held belong to. They are
 	// only meaningful while pid == tgid: SetTracee can point pid at another
 	// process (a child that just exec'd), whose threads are not these.
@@ -77,6 +81,9 @@ func (t *Tracer) loop() {
 			// Returning while locked terminates the thread, which is the point:
 			// it must not be handed back to the scheduler still bound to ptrace
 			// relationships it no longer serves.
+			if t.hold != 0 {
+				waitGone(t.hold)
+			}
 			return
 		}
 	}
@@ -88,6 +95,60 @@ func (t *Tracer) loop() {
 // returns ErrTracerClosed. Close is safe to call more than once.
 func (t *Tracer) Close() {
 	t.once.Do(func() { close(t.quit) })
+}
+
+// CloseWhenGone is Close for a Tracer whose pinned thread forked a child that
+// must outlive the Tracer: the Tracer is closed at once (every method returns
+// ErrTracerClosed), but its OS thread is kept until process pid has exited.
+//
+// That matters for PR_SET_PDEATHSIG. The signal is sent when the *thread* that
+// created the child exits, not when the process does, and a child started with
+// StartAndFollowChild was created on this Tracer's thread. Closing the Tracer
+// normally ends that thread and so delivers the death signal to a child that
+// the caller expects to keep running, right after its injection. The cost of
+// holding the thread is one blocked OS thread for the child's lifetime, so use
+// this only for a child that asked for a death signal.
+func (t *Tracer) CloseWhenGone(pid int) {
+	t.once.Do(func() {
+		t.hold = pid
+		close(t.quit)
+	})
+}
+
+// waitGone blocks until process pid has terminated (a zombie counts as
+// terminated). It uses a pidfd where the kernel has them (5.3+), and polls
+// otherwise.
+func waitGone(pid int) {
+	if fd, err := unix.PidfdOpen(pid, 0); err == nil {
+		defer unix.Close(fd)
+		for {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}} //nolint:gosec // an fd fits in int32
+			if _, err := unix.Poll(fds, -1); err != unix.EINTR {
+				return
+			}
+		}
+	}
+	for processRunning(pid) {
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// processRunning reports whether pid exists and is not a zombie.
+func processRunning(pid int) bool {
+	if unix.Kill(pid, 0) != nil {
+		return false
+	}
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// "pid (comm) S ...": comm may hold spaces and parentheses, so look after the last ')'.
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] == ')' {
+			return i+2 < len(b) && b[i+2] != 'Z' && b[i+2] != 'X'
+		}
+	}
+	return false
 }
 
 // run sends fn to the pinned OS thread and blocks until it returns. It reports
@@ -824,4 +885,16 @@ func WriteMem(pid int, addr uintptr, buf []byte) (int, error) {
 		return n, fmt.Errorf("procmem: process_vm_writev pid %d at 0x%x: %w", pid, addr, err)
 	}
 	return n, nil
+}
+
+// TID returns the kernel thread id of the Tracer's pinned OS thread, the thread
+// that is the parent of anything started with StartAndFollowChild and that every
+// ptrace request is issued from.
+func (t *Tracer) TID() (int, error) {
+	var tid int
+	err := t.do(func() error {
+		tid = unix.Gettid()
+		return nil
+	})
+	return tid, err
 }
