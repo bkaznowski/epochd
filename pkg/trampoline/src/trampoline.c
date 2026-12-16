@@ -28,7 +28,17 @@
  *                             frozen:    the absolute tv_nsec to return
  *   +16  uint64 enabled_mask  bit 0 = interception enabled
  *                             bit 1 = freeze mode (no real read at all)
- *   +24  uint32 generation    bumped on every SetTime/Freeze, for observability
+ *   +24  uint32 seq           seqlock sequence, written by the Go layer: even = the
+ *                             fields above are stable, odd = an update is in
+ *                             progress. A reader takes a snapshot only while it
+ *                             is even and unchanged across the read (see
+ *                             read_state), so it can never combine the fields of
+ *                             two different updates (a torn read), such as the
+ *                             seconds of one clock and the nanoseconds of
+ *                             another, or the mask of one with the offset of
+ *                             the other. The writer is process_vm_writev, which
+ *                             cannot write 32 bytes atomically, so it writes seq
+ *                             odd, then the fields, then seq even.
  *   +28  uint32 _pad
  *
  * Error handling: a hooked function returns what the real vDSO function
@@ -66,7 +76,7 @@ struct state {
     int64_t  offset_sec;
     int64_t  offset_nsec;
     uint64_t enabled_mask;
-    uint32_t generation;
+    uint32_t seq;
     uint32_t _pad;
 };
 
@@ -98,6 +108,39 @@ static inline long raw_syscall2(long nr, long a1, long a2)
     return ret;
 }
 
+/* How long a reader waits for a writer to finish before it gives up and uses what
+ * it last read. A live writer holds seq odd for the length of two syscalls, but it
+ * can be preempted in that window; one that died inside it leaves seq odd for
+ * good, and a process must not hang on that. */
+#define SEQ_SPINS 4096
+
+/* A consistent copy of the state. */
+struct snap {
+    int64_t  sec;
+    int64_t  nsec;
+    uint64_t mask;
+};
+
+/* Seqlock reader: copy the fields, and accept the copy only if seq was even before
+ * and unchanged after. Always inlined: the hooks are copied into the target as flat
+ * code, so a call to a helper in another section would not survive. If the writer
+ * never finishes, the last copy is returned (best effort; it may be mixed). */
+static inline __attribute__((always_inline)) struct snap read_state(void)
+{
+    struct snap s = {0, 0, 0};
+    for (int i = 0; i < SEQ_SPINS; i++) {
+        uint32_t before = __atomic_load_n(&g_state.seq, __ATOMIC_ACQUIRE);
+        s.sec  = g_state.offset_sec;
+        s.nsec = g_state.offset_nsec;
+        s.mask = g_state.enabled_mask;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!(before & 1u) && __atomic_load_n(&g_state.seq, __ATOMIC_RELAXED) == before)
+            break;
+        __builtin_ia32_pause();
+    }
+    return s;
+}
+
 /* One correction step is enough: the Go layer keeps offset_nsec in
  * (-1e9, 1e9), so adding it to a normalised fraction overshoots by at most
  * one unit. */
@@ -126,21 +169,21 @@ int clock_gettime_entry(int clk_id, struct timespec *tp)
     if (clk_id != CLOCK_REALTIME && clk_id != CLOCK_REALTIME_COARSE)
         return (int)raw_syscall2(SYS_clock_gettime, clk_id, (long)tp);
 
-    uint64_t mask = g_state.enabled_mask;
-    if (!(mask & MASK_ENABLED))
+    struct snap st = read_state();
+    if (!(st.mask & MASK_ENABLED))
         return (int)raw_syscall2(SYS_clock_gettime, clk_id, (long)tp);
 
-    if (mask & MASK_FROZEN) {
-        tp->tv_sec  = g_state.offset_sec;
-        tp->tv_nsec = g_state.offset_nsec;
+    if (st.mask & MASK_FROZEN) {
+        tp->tv_sec  = st.sec;
+        tp->tv_nsec = st.nsec;
         return 0;
     }
 
     long rc = raw_syscall2(SYS_clock_gettime, clk_id, (long)tp);
     if (rc)
         return (int)rc;
-    int64_t sec  = tp->tv_sec + g_state.offset_sec;
-    int64_t nsec = tp->tv_nsec + g_state.offset_nsec;
+    int64_t sec  = tp->tv_sec + st.sec;
+    int64_t nsec = tp->tv_nsec + st.nsec;
     normalize(&sec, &nsec, NS_PER_SEC);
     tp->tv_sec  = sec;
     tp->tv_nsec = nsec;
@@ -159,14 +202,14 @@ int clock_gettime_entry(int clk_id, struct timespec *tp)
 __attribute__((section(".tramp_text.gettimeofday"), used))
 int gettimeofday_entry(struct timeval *tv, void *tz)
 {
-    uint64_t mask = g_state.enabled_mask;
-    if (!(mask & MASK_ENABLED))
+    struct snap st = read_state();
+    if (!(st.mask & MASK_ENABLED))
         return (int)raw_syscall2(SYS_gettimeofday, (long)tv, (long)tz);
 
-    if (mask & MASK_FROZEN) {
+    if (st.mask & MASK_FROZEN) {
         if (tv) {
-            tv->tv_sec  = g_state.offset_sec;
-            tv->tv_usec = g_state.offset_nsec / 1000;
+            tv->tv_sec  = st.sec;
+            tv->tv_usec = st.nsec / 1000;
         }
         return 0;
     }
@@ -174,8 +217,8 @@ int gettimeofday_entry(struct timeval *tv, void *tz)
     long rc = raw_syscall2(SYS_gettimeofday, (long)tv, (long)tz);
     if (rc || !tv)
         return (int)rc;
-    int64_t sec  = tv->tv_sec + g_state.offset_sec;
-    int64_t usec = tv->tv_usec + g_state.offset_nsec / 1000; /* truncates toward zero */
+    int64_t sec  = tv->tv_sec + st.sec;
+    int64_t usec = tv->tv_usec + st.nsec / 1000; /* truncates toward zero */
     normalize(&sec, &usec, US_PER_SEC);
     tv->tv_sec  = sec;
     tv->tv_usec = usec;
@@ -197,19 +240,19 @@ int gettimeofday_entry(struct timeval *tv, void *tz)
 __attribute__((section(".tramp_text.time"), used))
 long time_entry(long *tloc)
 {
-    uint64_t mask = g_state.enabled_mask;
-    if (!(mask & MASK_ENABLED))
+    struct snap st = read_state();
+    if (!(st.mask & MASK_ENABLED))
         return raw_syscall1(SYS_time, (long)tloc);
 
     long result;
-    if (mask & MASK_FROZEN) {
-        result = g_state.offset_sec;
+    if (st.mask & MASK_FROZEN) {
+        result = st.sec;
     } else {
         struct timespec ts;
         if (raw_syscall2(SYS_clock_gettime, CLOCK_REALTIME, (long)&ts))
             return raw_syscall1(SYS_time, (long)tloc);
-        int64_t sec  = ts.tv_sec + g_state.offset_sec;
-        int64_t nsec = ts.tv_nsec + g_state.offset_nsec;
+        int64_t sec  = ts.tv_sec + st.sec;
+        int64_t nsec = ts.tv_nsec + st.nsec;
         normalize(&sec, &nsec, NS_PER_SEC); /* only the carry into sec matters */
         result = sec;
     }

@@ -590,7 +590,7 @@ func reuseTrampoline(pid int, info *vdso.VDSOInfo, page uintptr, sec, nsec int64
 	if err != nil {
 		return nil, err
 	}
-	if _, err := procmem.WriteMem(pid, h.StateAddr, trampoline.EncodeState(sec, nsec, mask, 0)); err != nil {
+	if err := writeSeqlocked(pid, h.StateAddr, trampoline.EncodeState(sec, nsec, mask, 0)); err != nil {
 		return nil, fmt.Errorf("inject: rewriting the existing trampoline's state: %w", err)
 	}
 	return h, nil
@@ -625,12 +625,47 @@ func (h *Handle) writeState(sec, nsec int64, mask uint64) error {
 		return err
 	}
 	h.gen++
-	encoded := trampoline.EncodeState(sec, nsec, mask, h.gen)
-	if _, err := procmem.WriteMem(h.PID, h.StateAddr, encoded); err != nil {
+	if err := writeSeqlocked(h.PID, h.StateAddr, trampoline.EncodeState(sec, nsec, mask, 0)); err != nil {
 		h.gen-- // revert so the next call retries with the same generation
 		return fmt.Errorf("inject: writeState: %w", err)
 	}
 	return nil
+}
+
+// writeSeqlocked replaces the 24 bytes of clock state (offset_sec, offset_nsec, mask)
+// in the target so that a reader never sees a mix of the old and the new.
+//
+// process_vm_writev cannot store 24 bytes atomically, and the hooks read them from
+// another CPU at any moment, so a bare write could be observed half done: the
+// seconds of one clock with the nanoseconds of another, or a new mask over an old
+// offset (a frozen flag over a small advancing offset reads as 1970). The word after
+// the fields is a sequence number: it is made odd before the write and even after,
+// and the hooks only accept a copy of the fields taken while it is even and
+// unchanged. The current value is read first, rather than counted by the Handle, so
+// the sequence keeps rising whatever the Handle's history (adopted, forked from
+// another).
+func writeSeqlocked(pid int, stateAddr uintptr, state []byte) error {
+	seqAddr := stateAddr + uintptr(trampoline.FieldGeneration-trampoline.StateOffset)
+	var word [4]byte
+	if _, err := procmem.ReadMem(pid, seqAddr, word[:]); err != nil {
+		return err
+	}
+	base := binary.LittleEndian.Uint32(word[:]) &^ 1 // also repairs a writer that died mid-update
+	put := func(addr uintptr, b []byte) error {
+		_, err := procmem.WriteMem(pid, addr, b)
+		return err
+	}
+	binary.LittleEndian.PutUint32(word[:], base+1) // odd: an update is in progress
+	if err := put(seqAddr, word[:]); err != nil {
+		return err
+	}
+	if err := put(stateAddr, state[:trampoline.FieldGeneration-trampoline.FieldOffsetSec]); err != nil {
+		binary.LittleEndian.PutUint32(word[:], base+2)
+		_ = put(seqAddr, word[:]) // nothing changed: leave the old state readable
+		return err
+	}
+	binary.LittleEndian.PutUint32(word[:], base+2) // even: stable again
+	return put(seqAddr, word[:])
 }
 
 // verifyTrampoline checks that this build's trampoline code is still at the

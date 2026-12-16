@@ -1855,6 +1855,15 @@ func (s *Session) PIDs() []int {
 // Either way, callers should use WaitPID instead of calling cmd.Wait()
 // directly on a cmd added to this Session via Start.
 //
+// One resource note for tracked processes. Go keeps a process descriptor (a pidfd)
+// for every command it starts, and releases it in cmd.Wait. A tracked process is
+// reaped by its tracker and never goes through cmd.Wait, so its descriptor is held
+// until the garbage collector finalises the os.Process. That is bounded, not a
+// leak, but a program that starts thousands of tracked processes without allocating
+// much can run into its descriptor limit; calling cmd.Process.Release() after
+// WaitPID returns gives the descriptor back at once (and, as Release always does,
+// sets cmd.Process.Pid to -1).
+//
 // Returns an error if pid was never added to this session via Start (or was,
 // but its cmd/tracker can no longer be found — e.g. after Prune).
 func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {

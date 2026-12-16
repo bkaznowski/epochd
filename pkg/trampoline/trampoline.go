@@ -31,7 +31,7 @@ const (
 	FieldOffsetSec   = StateOffset + 0  // int64
 	FieldOffsetNsec  = StateOffset + 8  // int64
 	FieldEnabledMask = StateOffset + 16 // uint64, bit 0 = CLOCK_REALTIME, bit 1 = freeze
-	FieldGeneration  = StateOffset + 24 // uint32
+	FieldGeneration  = StateOffset + 24 // uint32: the seqlock sequence (even = stable, odd = being written); see inject.writeSeqlocked
 )
 
 // Mask values for the enabledMask field.
@@ -50,6 +50,11 @@ const StateSize = 32 // 8+8+8+4+4
 // injected trampoline reads from the state struct.  Pass the result to
 // procmem.WriteMem at the handle's StateAddr to update the fake time without
 // stopping the target process.
+//
+// generation is stored in the sequence word, which the hooks treat as a seqlock
+// (even = the fields are stable). Do not write the result to a live process in one
+// piece: that is a torn read waiting to happen. inject.writeSeqlocked is how a live
+// update is made; this is for building the initial payload and for tests.
 func EncodeState(offsetSec, offsetNsec int64, mask uint64, generation uint32) []byte {
 	b := make([]byte, StateSize)
 	binary.LittleEndian.PutUint64(b[0:], uint64(offsetSec))

@@ -228,8 +228,13 @@ func TestInjectMechanics(t *testing.T) {
 	if gotNsec2 != newNsec {
 		t.Errorf("after writeState: offsetNsec = %d, want %d", gotNsec2, newNsec)
 	}
-	if gotGen2 != 1 {
-		t.Errorf("after writeState: generation = %d, want 1", gotGen2)
+	// The word after the fields is a seqlock sequence: odd while an update is being
+	// written, even and two higher once it is done. One write from 0 leaves it at 2.
+	if gotGen2 != 2 {
+		t.Errorf("after writeState: sequence = %d, want 2 (even: stable, one update)", gotGen2)
+	}
+	if h.Generation() != 1 {
+		t.Errorf("Handle.Generation = %d, want 1 (it still counts writes)", h.Generation())
 	}
 
 	// 4 — Detach and confirm child is still alive.
@@ -360,4 +365,49 @@ func firstNonZero(b []byte) int {
 		}
 	}
 	return -1
+}
+
+// writeSeqlocked must leave the sequence even and rising, whatever it started at,
+// and must repair a writer that died inside an update (sequence left odd).
+func TestWriteSeqlockedKeepsTheSequenceEvenAndRising(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	h, err := InjectAtTimeFollowChild(cmd, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Skipf("cannot inject here: %v", err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }() //nolint:errcheck
+
+	seq := func() uint32 {
+		b := make([]byte, trampoline.StateSize)
+		if _, err := procmem.ReadMem(h.PID, h.StateAddr, b); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, s, _ := trampoline.DecodeState(b)
+		return s
+	}
+	last := seq()
+	for i := 0; i < 50; i++ {
+		if err := writeSeqlocked(h.PID, h.StateAddr, trampoline.EncodeState(int64(i), 0, trampoline.MaskEnabled, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if s := seq(); s%2 != 0 || s <= last {
+			t.Fatalf("after write %d the sequence is %d (was %d): want even and rising", i, s, last)
+		}
+		last = seq()
+	}
+
+	// a writer that died between "odd" and "even"
+	odd := make([]byte, 4)
+	odd[0] = byte(last + 1)
+	odd[1], odd[2], odd[3] = byte((last+1)>>8), byte((last+1)>>16), byte((last+1)>>24)
+	if _, err := procmem.WriteMem(h.PID, h.StateAddr+24, odd); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSeqlocked(h.PID, h.StateAddr, trampoline.EncodeState(99, 0, trampoline.MaskEnabled, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if s := seq(); s%2 != 0 || s <= last {
+		t.Errorf("after repairing a dead writer's odd sequence: %d (was %d), want even and higher", s, last)
+	}
 }

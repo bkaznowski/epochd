@@ -224,7 +224,11 @@ shared by all three stubs):
 +0   int64  offsetSec     — added to the real seconds
 +8   int64  offsetNsec    — added to the real nanoseconds (normalised to [0,1e9) by each stub)
 +16  uint64 enabledMask   — bit 0 = interception enabled, bit 1 = freeze mode
-+24  uint32 generation    — bumped on each SetTime call, for observability
++24  uint32 seq           — seqlock sequence: even = the fields are stable, odd = an update is
+                           in progress. The writer sets it odd, writes the fields, sets it even;
+                           every hook takes one snapshot only while it is even and unchanged
+                           (a torn read is impossible; a writer that died mid-update is waited
+                           for a bounded time, then the last copy is used)
 +28  uint32 _pad
 ```
 
@@ -851,32 +855,27 @@ The list below was rewritten after phase 42; items that used to be limitations a
 since been fixed are gone (`Uninstall`, single process per container, no recovery after an
 agent restart).
 
-1. **Torn reads of the clock state**: `SetTime` writes the trampoline's fields with plain
-   stores and the generation counter is for observability only, so a `clock_gettime`
-   concurrent with an update can see a mix of old and new fields (one wrong timestamp).
-   The preload library's state has a real seqlock; the trampoline's does not.
-
-2. **x86-64 only**: the JMP patch and syscall sequence are x86-64. arm64 would need a
+1. **x86-64 only**: the JMP patch and syscall sequence are x86-64. arm64 would need a
    different payload (`LDR x16, [pc+8]; BR x16; .quad addr`, 12 bytes to save). See
    `FUTURE.md`.
 
-3. **Wall clock only**: `CLOCK_REALTIME` / `_COARSE`, `gettimeofday` and `time` are
+2. **Wall clock only**: `CLOCK_REALTIME` / `_COARSE`, `gettimeofday` and `time` are
    intercepted; `CLOCK_MONOTONIC` and friends pass straight through, deliberately, so a
    target's own timeouts and latency measurements keep seeing real elapsed time. Adding
    monotonic interception would need a new bit in the mask — see `FUTURE.md`.
 
-4. **Absolute deadlines in vDSO mode**: a program that hands the kernel an absolute
+3. **Absolute deadlines in vDSO mode**: a program that hands the kernel an absolute
    `CLOCK_REALTIME` deadline computed from the fake clock waits against the real one. Preload
    mode translates these; the vDSO mode cannot, since it only changes what the process reads.
 
-5. **Children forked from late threads**: found by the tracker's `/proc` sweep within
+4. **Children forked from late threads**: found by the tracker's `/proc` sweep within
    100 ms, so one that execs reads real time until then. `PTRACE_O_TRACECLONE` would close
    the gap at the price of a stop per thread creation.
 
-6. **Single controller replica**: state lives in a ConfigMap (1 MiB limit) and the
+5. **Single controller replica**: state lives in a ConfigMap (1 MiB limit) and the
    Deployment uses the `Recreate` strategy; there is no leader election (phase 30).
 
-7. **Agent on AppArmor/SELinux nodes**: untested; may need an unconfined profile or a
+6. **Agent on AppArmor/SELinux nodes**: untested; may need an unconfined profile or a
    permissive SELinux type. See `deploy/README.md`.
 
 ---

@@ -462,7 +462,7 @@ tr:last-child td { border-bottom: none; }
        offsetSec    int64  ← in advancing mode: offset from real time
        offsetNsec   int64     in frozen mode: absolute frozen timestamp
        enabledMask  uint64 (1 = advancing, 3 = frozen)
-       generation   uint32 (bumped on each update)</div>
+       seq          uint32 (seqlock: even = stable, odd = being written)</div>
 
 <p>Updating the fake time requires writing 32 bytes into the shared state struct using <code>process_vm_writev</code>. No ptrace stop. No signal. The target process continues running, and all three functions pick up the new time on their next call.</p>
 
