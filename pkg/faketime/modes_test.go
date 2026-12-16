@@ -5,6 +5,7 @@ package faketime
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -510,4 +511,80 @@ func waitFor(d time.Duration, cond func() bool) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return cond()
+}
+
+// Attaching to a process that already has the preload library loaded would shift
+// its clock twice (the library calls the real clock_gettime, which the vDSO patch
+// shifts again). Refused instead.
+func TestAttachRefusesAProcessThatHasThePreloadLibrary(t *testing.T) {
+	needTool(t, "sleep")
+	pre := NewSession(time.Now().Add(24*time.Hour), WithMode(ModePreload))
+	t.Cleanup(func() { pre.Close() }) //nolint:errcheck
+	cmd := exec.Command("sleep", "30")
+	if err := pre.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	// the loader maps the library before main runs, but give exec a moment
+	waitFor(3*time.Second, func() bool { return checkNotPreloaded(cmd.Process.Pid) != nil })
+
+	for name, attach := range map[string]func() error{
+		"Attach":               func() error { _, err := Attach(cmd.Process.Pid, time.Now()); return err },
+		"AttachFrozen":         func() error { _, err := AttachFrozen(cmd.Process.Pid, time.Now()); return err },
+		"AttachWithTracking":   func() error { _, err := AttachWithTracking(cmd.Process.Pid, time.Now()); return err },
+		"Session.Attach":       func() error { return NewSession(time.Now()).Attach(cmd.Process.Pid) },
+		"AttachFrozenTracking": func() error { _, err := AttachFrozenWithTracking(cmd.Process.Pid, time.Now()); return err },
+	} {
+		if err := attach(); !errors.Is(err, ErrPreloadLoaded) {
+			t.Errorf("%s = %v, want ErrPreloadLoaded", name, err)
+		}
+	}
+
+	// a process without the library is still attachable
+	plain := exec.Command("sleep", "30")
+	plain.Start()                                            //nolint:errcheck
+	t.Cleanup(func() { plain.Process.Kill(); plain.Wait() }) //nolint:errcheck
+	if err := NewSession(time.Now().Add(time.Hour)).Attach(plain.Process.Pid); err != nil {
+		t.Errorf("Attach to an ordinary process: %v", err)
+	}
+}
+
+// A command started in a ptrace mode from a process that is itself under a
+// preload clock must not inherit the library.
+func TestPtraceModeDropsAnInheritedPreloadEnvironment(t *testing.T) {
+	needTool(t, "sh")
+	outer, err := preload.New(time.Now().Add(100 * 24 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outer.Close()
+	cmd := exec.Command("sh", "-c", `printf '%s|%s' "$LD_PRELOAD" "$EPOCHD_STATE_FILE"`)
+	cmd.Env = outer.Env(append(os.Environ(), "LD_PRELOAD=/lib/unrelated.so"))
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	s := NewSession(time.Now().Add(time.Hour)) // ModeVDSO
+	if err := s.Start(cmd); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	cmd.Wait() //nolint:errcheck
+	got := out.String()
+	if strings.Contains(got, "libepochd_preload") || strings.Contains(got, "epochd-preload") {
+		t.Errorf("the command inherited the preload library: %q", got)
+	}
+	if !strings.Contains(got, "/lib/unrelated.so") {
+		t.Errorf("an unrelated LD_PRELOAD entry was lost: %q", got)
+	}
+}
+
+// "operation not permitted" from a failed fork/exec reads like a problem with the
+// program; when it is really ptrace being refused the error says so.
+func TestExplainPtrace(t *testing.T) {
+	err := explainPtrace(fmt.Errorf("fork/exec /usr/bin/sleep: %w", syscall.EPERM))
+	if !strings.Contains(err.Error(), "ptrace") || !errors.Is(err, syscall.EPERM) {
+		t.Errorf("hint missing or the error no longer wraps EPERM: %v", err)
+	}
+	plain := fmt.Errorf("no such file: %w", syscall.ENOENT)
+	if explainPtrace(plain) != plain {
+		t.Errorf("an unrelated error was changed")
+	}
 }

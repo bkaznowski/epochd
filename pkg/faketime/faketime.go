@@ -6,6 +6,8 @@
 package faketime
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -123,13 +125,14 @@ func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Ptrace = true
+	scrubPreloadEnv(cmd)
 	h, err := inject.InjectAtTimeFollowChild(cmd, target)
 	if err != nil {
 		if cmd.Process != nil {
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-		return nil, fmt.Errorf("faketime: inject: %w", err)
+		return nil, fmt.Errorf("faketime: %w", explainPtrace(err))
 	}
 	return newAdvancingHandle(h, target), nil
 }
@@ -143,13 +146,14 @@ func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Ptrace = true
+	scrubPreloadEnv(cmd)
 	h, err := inject.InjectFrozenFollowChild(cmd, target)
 	if err != nil {
 		if cmd.Process != nil {
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-		return nil, fmt.Errorf("faketime: inject frozen: %w", err)
+		return nil, fmt.Errorf("faketime: %w", explainPtrace(err))
 	}
 	return newFrozenHandle(h, target), nil
 }
@@ -241,9 +245,12 @@ func (s *Session) startSessionPreload(cmd *exec.Cmd, target time.Time, frozen, u
 // Attach injects fake time into an already-running process.
 // Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope ≤ 1.
 func Attach(pid int, target time.Time) (*Handle, error) {
+	if err := checkNotPreloaded(pid); err != nil {
+		return nil, err
+	}
 	h, err := inject.InjectAtTime(pid, target)
 	if err != nil {
-		return nil, fmt.Errorf("faketime: Attach pid %d: %w", pid, err)
+		return nil, fmt.Errorf("faketime: Attach pid %d: %w", pid, explainPtrace(err))
 	}
 	return newAdvancingHandle(h, target), nil
 }
@@ -251,9 +258,12 @@ func Attach(pid int, target time.Time) (*Handle, error) {
 // AttachFrozen injects a frozen clock into an already-running process.
 // Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope <= 1.
 func AttachFrozen(pid int, target time.Time) (*Handle, error) {
+	if err := checkNotPreloaded(pid); err != nil {
+		return nil, err
+	}
 	h, err := inject.InjectFrozen(pid, target)
 	if err != nil {
-		return nil, fmt.Errorf("faketime: AttachFrozen pid %d: %w", pid, err)
+		return nil, fmt.Errorf("faketime: AttachFrozen pid %d: %w", pid, explainPtrace(err))
 	}
 	return newFrozenHandle(h, target), nil
 }
@@ -1271,9 +1281,12 @@ func (c *ChildTracker) Close() error {
 // doc comment for why any other wait-family call for pid should be avoided.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
 func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
+	if err := checkNotPreloaded(pid); err != nil {
+		return nil, err
+	}
 	ih, tr, err := inject.InjectAtTimeKeepTracer(pid, target)
 	if err != nil {
-		return nil, fmt.Errorf("faketime: AttachWithTracking pid %d: %w", pid, err)
+		return nil, fmt.Errorf("faketime: AttachWithTracking pid %d: %w", pid, explainPtrace(err))
 	}
 	return newChildTracker(newAdvancingHandle(ih, target), tr, pid), nil
 }
@@ -1284,9 +1297,12 @@ func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 // ChildTracker.Wait's doc comment for why.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
 func AttachFrozenWithTracking(pid int, target time.Time) (*ChildTracker, error) {
+	if err := checkNotPreloaded(pid); err != nil {
+		return nil, err
+	}
 	ih, tr, err := inject.InjectFrozenKeepTracer(pid, target)
 	if err != nil {
-		return nil, fmt.Errorf("faketime: AttachFrozenWithTracking pid %d: %w", pid, err)
+		return nil, fmt.Errorf("faketime: AttachFrozenWithTracking pid %d: %w", pid, explainPtrace(err))
 	}
 	return newChildTracker(newFrozenHandle(ih, target), tr, pid), nil
 }
@@ -1303,13 +1319,14 @@ func StartWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Ptrace = true
+	scrubPreloadEnv(cmd)
 	ih, tr, err := inject.InjectAtTimeFollowChildKeepTracer(cmd, target)
 	if err != nil {
 		if cmd.Process != nil {
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-		return nil, fmt.Errorf("faketime: StartWithTracking: %w", err)
+		return nil, fmt.Errorf("faketime: StartWithTracking: %w", explainPtrace(err))
 	}
 	return newChildTracker(newAdvancingHandle(ih, target), tr, cmd.Process.Pid), nil
 }
@@ -1325,13 +1342,14 @@ func StartFrozenWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, er
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Ptrace = true
+	scrubPreloadEnv(cmd)
 	ih, tr, err := inject.InjectFrozenFollowChildKeepTracer(cmd, target)
 	if err != nil {
 		if cmd.Process != nil {
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-		return nil, fmt.Errorf("faketime: StartFrozenWithTracking: %w", err)
+		return nil, fmt.Errorf("faketime: StartFrozenWithTracking: %w", explainPtrace(err))
 	}
 	return newChildTracker(newFrozenHandle(ih, target), tr, cmd.Process.Pid), nil
 }
@@ -1920,4 +1938,54 @@ func shiftTo(target time.Time) shift {
 // reads now. time.Unix accepts a nanosecond count outside [0, 1e9).
 func (s shift) at(now time.Time) time.Time {
 	return time.Unix(now.Unix()+s.sec, int64(now.Nanosecond())+s.nsec)
+}
+
+// ErrPreloadLoaded is returned (wrapped) by the Attach functions for a process that
+// already has the epochd preload library loaded. Its clock is already faked, and the
+// library calls the real clock_gettime, which a vDSO patch would shift a second time:
+// the process would read the offset twice.
+var ErrPreloadLoaded = errors.New("faketime: the process already has the epochd preload library loaded, so its clock is faked; attaching would shift it twice")
+
+// checkNotPreloaded reports ErrPreloadLoaded if the library is mapped in pid. A
+// process whose maps cannot be read is let through: the attach will fail by itself
+// if the process is not ours to touch.
+func checkNotPreloaded(pid int) error {
+	f, err := os.Open(fmt.Sprintf("/proc/%d/maps", pid))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	needle := []byte("libepochd_preload.so")
+	for sc.Scan() {
+		if bytes.Contains(sc.Bytes(), needle) {
+			return fmt.Errorf("%w (pid %d)", ErrPreloadLoaded, pid)
+		}
+	}
+	return nil
+}
+
+// scrubPreloadEnv removes epochd's preload variables from the environment cmd will
+// run with. A command started in a ptrace mode must not also load the preload
+// library, which it would if the starting process is itself under a preload clock
+// and cmd inherits its environment: the clock would be shifted twice.
+func scrubPreloadEnv(cmd *exec.Cmd) {
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	if out, changed := preload.StripEnv(env); changed {
+		cmd.Env = out
+	}
+}
+
+// explainPtrace adds what to check to an error that looks like ptrace being
+// refused. "operation not permitted" from a fork/exec otherwise reads like a
+// problem with the program being started.
+func explainPtrace(err error) error {
+	if errors.Is(err, syscall.EPERM) {
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child, CAP_SYS_PTRACE or kernel.yama.ptrace_scope of 0 or 1; ModePreload needs none of this)", err)
+	}
+	return err
 }

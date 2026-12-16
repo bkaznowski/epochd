@@ -482,10 +482,22 @@ static struct { timer_t id; int wall; } timers[MAX_TRACKED_TIMERS];
 static unsigned timers_next;
 static char timers_busy;
 
-static void timers_lock(void)
+/* The lock is bounded, and gives up rather than wait. If another thread holds it
+ * at the instant this process forks, the child inherits a lock nobody will ever
+ * release (the library cannot register a pthread_atfork handler: it has no
+ * dependency on libpthread by design). The child must not spin forever in its
+ * first timer call, so after a bounded wait the caller carries on without the
+ * table: a timer it cannot look up is simply not translated, which is the
+ * behaviour of an unfaked process. Returns nonzero if the lock was taken. */
+static int timers_lock(void)
 {
-    while (__atomic_test_and_set(&timers_busy, __ATOMIC_ACQUIRE))
-        sched_yield();
+    for (int i = 0; i < 4096; i++) {
+        if (!__atomic_test_and_set(&timers_busy, __ATOMIC_ACQUIRE))
+            return 1;
+        if (i % 64 == 63)
+            sched_yield();
+    }
+    return 0;
 }
 static void timers_unlock(void) { __atomic_clear(&timers_busy, __ATOMIC_RELEASE); }
 
@@ -529,8 +541,7 @@ int timer_create(clockid_t clk, struct sigevent *sev, timer_t *id)
     NEXT(real, "timer_create");
     if (!real) { errno = ENOSYS; return -1; }
     int rc = real(clk, sev, id);
-    if (rc == 0 && id) {
-        timers_lock();
+    if (rc == 0 && id && timers_lock()) {
         timers[timers_next % MAX_TRACKED_TIMERS].id   = *id;
         timers[timers_next % MAX_TRACKED_TIMERS].wall = is_wall_clock(clk);
         timers_next++;
@@ -547,16 +558,17 @@ int timer_settime(timer_t id, int flags, const struct itimerspec *nw, struct iti
     if (!real) { errno = ENOSYS; return -1; }
     if (flags & TIMER_ABSTIME) {
         int wall = 0;
-        timers_lock();
-        /* newest first: a timer id can be reused after timer_delete */
-        for (unsigned n = 0; n < MAX_TRACKED_TIMERS && n < timers_next; n++) {
-            unsigned i = (timers_next - 1 - n) % MAX_TRACKED_TIMERS;
-            if (timers[i].id == id) {
-                wall = timers[i].wall;
-                break;
+        if (timers_lock()) {
+            /* newest first: a timer id can be reused after timer_delete */
+            for (unsigned n = 0; n < MAX_TRACKED_TIMERS && n < timers_next; n++) {
+                unsigned i = (timers_next - 1 - n) % MAX_TRACKED_TIMERS;
+                if (timers[i].id == id) {
+                    wall = timers[i].wall;
+                    break;
+                }
             }
+            timers_unlock();
         }
-        timers_unlock();
         if (wall)
             nw = xl_itimer(nw, &b);
     }

@@ -731,3 +731,85 @@ func TestStartUncheckedLetsALauncherExecADynamicProgram(t *testing.T) {
 		t.Errorf("Attached() = %d, want 1 (only the exec'd program loaded the library)", n)
 	}
 }
+
+func TestStripEnv(t *testing.T) {
+	lib := "/tmp/epochd-preload-123/libepochd_preload.so"
+	for _, tc := range []struct {
+		name    string
+		in      []string
+		want    []string
+		changed bool
+	}{
+		{"nothing to strip", []string{"A=1", "LD_PRELOAD=/lib/libjemalloc.so"}, []string{"A=1", "LD_PRELOAD=/lib/libjemalloc.so"}, false},
+		{"only ours", []string{"A=1", "LD_PRELOAD=" + lib, "EPOCHD_STATE_FILE=/x"}, []string{"A=1"}, true},
+		{"ours first", []string{"LD_PRELOAD=" + lib + ":/lib/libjemalloc.so"}, []string{"LD_PRELOAD=/lib/libjemalloc.so"}, true},
+		{"ours last, space separated", []string{"LD_PRELOAD=/lib/a.so " + lib}, []string{"LD_PRELOAD=/lib/a.so"}, true},
+		{"two copies", []string{"LD_PRELOAD=" + lib + ":" + lib}, []string{}, true},
+		{"state file without library", []string{"EPOCHD_STATE_FILE=/x", "B=2"}, []string{"B=2"}, true},
+		{"empty", nil, nil, false},
+	} {
+		got, changed := StripEnv(tc.in)
+		if changed != tc.changed || strings.Join(got, "\n") != strings.Join(tc.want, "\n") {
+			t.Errorf("%s: StripEnv = %q, %v; want %q, %v", tc.name, got, changed, tc.want, tc.changed)
+		}
+	}
+}
+
+// A process that is itself under a preload clock and starts another must not end
+// up with two copies of the library: the second reads the same state file and the
+// clock would be shifted twice.
+func TestEnvDoesNotStackAnExistingEpochdLibrary(t *testing.T) {
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	outer := "/tmp/epochd-preload-OLD/libepochd_preload.so"
+	env := h.Env([]string{"LD_PRELOAD=" + outer + ":/lib/libjemalloc.so", "EPOCHD_STATE_FILE=/old", "X=1"})
+
+	var ld, state string
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "LD_PRELOAD="); ok {
+			ld = v
+		}
+		if v, ok := strings.CutPrefix(kv, "EPOCHD_STATE_FILE="); ok {
+			state = v
+		}
+	}
+	if ld != h.libPath+":/lib/libjemalloc.so" {
+		t.Errorf("LD_PRELOAD = %q, want our library then the unrelated one only", ld)
+	}
+	if state != h.statePath {
+		t.Errorf("EPOCHD_STATE_FILE = %q, want this clock's %q", state, h.statePath)
+	}
+	if strings.Count(strings.Join(env, "\n"), "libepochd_preload.so") != 1 {
+		t.Errorf("more than one epochd library in the environment: %q", env)
+	}
+}
+
+// The library is x86-64 only: a 32-bit or non-x86 program would skip it with a
+// one-line warning and run on real time, so it must not be called dynamic.
+func TestClassifyOtherArchitectures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		class    byte
+		machine  uint16
+		wantKind Kind
+	}{
+		{"x86-64", 2, 62, KindDynamic},
+		{"32-bit x86", 1, 3, KindOtherArch},
+		{"aarch64", 2, 183, KindOtherArch},
+	} {
+		p := elftest.Foreign(t, tc.class, tc.machine)
+		if got := Classify(p); got != tc.wantKind {
+			t.Errorf("%s: Classify = %v, want %v", tc.name, got, tc.wantKind)
+		}
+		err := CheckInterposable(p)
+		if (err == nil) != (tc.wantKind == KindDynamic) {
+			t.Errorf("%s: CheckInterposable = %v", tc.name, err)
+		}
+		if tc.wantKind == KindOtherArch && !errors.Is(err, ErrNotInterposable) {
+			t.Errorf("%s: error %v does not wrap ErrNotInterposable", tc.name, err)
+		}
+	}
+}

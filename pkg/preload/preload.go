@@ -276,26 +276,71 @@ func mapsMention(path string, marker []byte) bool {
 }
 
 // Env returns base (os.Environ() when nil) with LD_PRELOAD and EPOCHD_STATE_FILE
-// set for this clock. An existing LD_PRELOAD is kept after ours.
+// set for this clock. An existing LD_PRELOAD is kept after ours, except for any
+// epochd preload library already in it: two copies would stack (the second reads
+// the same EPOCHD_STATE_FILE, which now names this clock) and shift the time
+// twice. That happens when a process that is itself running under a preload clock
+// starts another.
 func (h *Handle) Env(base []string) []string {
 	if base == nil {
 		base = os.Environ()
 	}
+	rest, _ := StripEnv(base)
 	preload := h.libPath
-	out := make([]string, 0, len(base)+2)
-	for _, kv := range base {
+	out := make([]string, 0, len(rest)+2)
+	for _, kv := range rest {
+		if v, ok := strings.CutPrefix(kv, "LD_PRELOAD="); ok && v != "" {
+			preload = h.libPath + ":" + v
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LD_PRELOAD="+preload, "EPOCHD_STATE_FILE="+h.statePath)
+}
+
+// StripEnv returns env without epochd's preload mechanism: the library is
+// removed from LD_PRELOAD (the variable goes entirely if nothing else is left in
+// it) and EPOCHD_STATE_FILE is dropped. changed reports whether anything was
+// removed; if not, env itself is returned.
+//
+// A process that is faked by ptrace and also loads the preload library would have
+// its clock shifted twice: the library calls the real clock_gettime, which the
+// vDSO patch then shifts again. The ptrace modes use this so that a command
+// started from a process that is itself under a preload clock does not inherit it.
+func StripEnv(env []string) (out []string, changed bool) {
+	for _, kv := range env {
 		switch {
-		case strings.HasPrefix(kv, "LD_PRELOAD="):
-			if v := strings.TrimPrefix(kv, "LD_PRELOAD="); v != "" {
-				preload = h.libPath + ":" + v
-			}
 		case strings.HasPrefix(kv, "EPOCHD_STATE_FILE="):
-			// replaced below
+			changed = true
+		case strings.HasPrefix(kv, "LD_PRELOAD="):
+			v := strings.TrimPrefix(kv, "LD_PRELOAD=")
+			kept := stripLibrary(v)
+			if kept != v {
+				changed = true
+			}
+			if kept != "" {
+				out = append(out, "LD_PRELOAD="+kept)
+			}
 		default:
 			out = append(out, kv)
 		}
 	}
-	return append(out, "LD_PRELOAD="+preload, "EPOCHD_STATE_FILE="+h.statePath)
+	if !changed {
+		return env, false
+	}
+	return out, true
+}
+
+// stripLibrary removes every epochd preload library from an LD_PRELOAD value.
+// The dynamic loader accepts both ':' and ' ' as separators.
+func stripLibrary(v string) string {
+	var kept []string
+	for _, p := range strings.FieldsFunc(v, func(r rune) bool { return r == ':' || r == ' ' }) {
+		if filepath.Base(p) != libName {
+			kept = append(kept, p)
+		}
+	}
+	return strings.Join(kept, ":")
 }
 
 // Start starts cmd on this clock. It returns an error wrapping ErrNotInterposable
@@ -389,6 +434,10 @@ const (
 	// KindSecureExec is a setuid or setgid file, or one with file capabilities. The
 	// loader runs such a program in secure-execution mode and ignores LD_PRELOAD.
 	KindSecureExec
+	// KindOtherArch is an ELF binary the x86-64 library cannot be loaded into: a
+	// 32-bit program, or one for another architecture. The loader skips the library
+	// with a one-line warning and the program runs on real time.
+	KindOtherArch
 )
 
 func (k Kind) String() string {
@@ -403,6 +452,8 @@ func (k Kind) String() string {
 		return "go"
 	case KindSecureExec:
 		return "secure-exec"
+	case KindOtherArch:
+		return "other-arch"
 	}
 	return "unknown"
 }
@@ -438,6 +489,9 @@ func classify(path string) (Kind, error) {
 		return KindScript, fmt.Errorf("%w: %s is not an ELF binary (a script may exec something LD_PRELOAD cannot affect)", ErrNotInterposable, path)
 	}
 	defer f.Close()
+	if f.Class != elf.ELFCLASS64 || f.Machine != elf.EM_X86_64 {
+		return KindOtherArch, fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for 64-bit x86", ErrNotInterposable, path, f.Class, f.Machine)
+	}
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_INTERP {
 			return KindDynamic, nil
@@ -479,6 +533,9 @@ func CheckInterposable(path string) error {
 		return nil // not an ELF file (script, ...): cannot tell, let it run
 	}
 	defer f.Close()
+	if f.Class != elf.ELFCLASS64 || f.Machine != elf.EM_X86_64 {
+		return fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for 64-bit x86", ErrNotInterposable, path, f.Class, f.Machine)
+	}
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_INTERP {
 			return nil

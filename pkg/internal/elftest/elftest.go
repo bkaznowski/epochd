@@ -93,3 +93,61 @@ func Static(t testing.TB, execPath string) string {
 	}
 	return path
 }
+
+// Foreign writes a file with a valid ELF header and one PT_INTERP program header
+// (so it parses as a dynamically linked program) for the given class (1 = 32-bit,
+// 2 = 64-bit) and machine (3 = i386, 62 = x86-64, 183 = aarch64). It is not
+// runnable; it exists to be classified, not executed.
+func Foreign(t testing.TB, class byte, machine uint16) string {
+	t.Helper()
+	var b bytes.Buffer
+	w := func(v any) { binary.Write(&b, binary.LittleEndian, v) } //nolint:errcheck // a bytes.Buffer cannot fail
+	b.Write([]byte{0x7f, 'E', 'L', 'F', class, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	w(uint16(2)) // e_type: ET_EXEC
+	w(machine)   // e_machine
+	w(uint32(1)) // e_version
+	if class == 2 {
+		w(uint64(0x400078)) // e_entry
+		w(uint64(64))       // e_phoff
+		w(uint64(0))        // e_shoff
+		w(uint32(0))        // e_flags
+		w(uint16(64))       // e_ehsize
+		w(uint16(56))       // e_phentsize
+		w(uint16(1))        // e_phnum
+		w(uint16(64))       // e_shentsize
+		w(uint16(0))        // e_shnum
+		w(uint16(0))        // e_shstrndx
+		w(uint32(3))        // p_type: PT_INTERP
+		w(uint32(4))        // p_flags
+		w(uint64(0))        // p_offset
+		w(uint64(0x400000)) // p_vaddr
+		w(uint64(0x400000)) // p_paddr
+		w(uint64(120))      // p_filesz
+		w(uint64(120))      // p_memsz
+		w(uint64(1))        // p_align
+	} else {
+		w(uint32(0x08048078)) // e_entry
+		w(uint32(52))         // e_phoff
+		w(uint32(0))          // e_shoff
+		w(uint32(0))          // e_flags
+		w(uint16(52))         // e_ehsize
+		w(uint16(32))         // e_phentsize
+		w(uint16(1))          // e_phnum
+		w(uint16(40))         // e_shentsize
+		w(uint16(0))          // e_shnum
+		w(uint16(0))          // e_shstrndx
+		w(uint32(3))          // p_type: PT_INTERP
+		w(uint32(0))          // p_offset
+		w(uint32(0x08048000)) // p_vaddr
+		w(uint32(0x08048000)) // p_paddr
+		w(uint32(84))         // p_filesz
+		w(uint32(84))         // p_memsz
+		w(uint32(4))          // p_flags
+		w(uint32(1))          // p_align
+	}
+	path := filepath.Join(t.TempDir(), "foreign")
+	if err := os.WriteFile(path, b.Bytes(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
