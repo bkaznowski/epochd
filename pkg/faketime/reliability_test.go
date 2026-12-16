@@ -586,7 +586,14 @@ func TestReliabilityAttachManyThreads(t *testing.T) {
 				s.SetTime(time.Now().Add(time.Duration(2+i%3) * 24 * time.Hour)) //nolint:errcheck
 			}
 			s.SetTime(target) //nolint:errcheck
-			time.Sleep(300 * time.Millisecond)
+			// The threads spin, so on a small machine the thread that prints is starved and
+			// its latest line can be arbitrarily old: wait for two new ones.
+			lr.mu.Lock()
+			n0 := lr.n
+			lr.mu.Unlock()
+			if !waitFor(90*time.Second, func() bool { lr.mu.Lock(); defer lr.mu.Unlock(); return lr.n >= n0+2 }) {
+				t.Fatalf("the process printed nothing new after the clock was set")
+			}
 			if processState(cmd.Process.Pid) == 'Z' || syscall.Kill(cmd.Process.Pid, 0) != nil {
 				t.Fatalf("the target died")
 			}
@@ -1013,4 +1020,172 @@ func cpuSeconds() float64 {
 	ut, _ := strconv.ParseFloat(f[11], 64)
 	st, _ := strconv.ParseFloat(f[12], 64)
 	return (ut + st) / 100
+}
+
+// Trackers come and go while others are running: the SIGCHLD hub is shared and must
+// survive subscribe, cancel and dispatch from many goroutines at once (this is for
+// the race detector as much as for the assertions).
+func TestReliabilitySigchldHubUnderChurn(t *testing.T) {
+	var wg sync.WaitGroup
+	var woke atomic.Int64
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				wake, cancel, ok := hub.subscribe()
+				if !ok {
+					t.Error("SIGCHLD reported as ignored")
+					return
+				}
+				select {
+				case <-wake:
+					woke.Add(1)
+				default:
+				}
+				cancel()
+			}
+		}()
+	}
+	// children coming and going produce real SIGCHLDs while that happens
+	for i := 0; i < 40; i++ {
+		exec.Command("true").Run() //nolint:errcheck
+	}
+	wg.Wait()
+
+	// and the hub still delivers afterwards
+	wake, cancel, _ := hub.subscribe()
+	defer cancel()
+	exec.Command("true").Run() //nolint:errcheck
+	select {
+	case <-wake:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no wake-up after a child exited: the hub stopped delivering after the churn")
+	}
+	hub.mu.Lock()
+	n := len(hub.subs)
+	hub.mu.Unlock()
+	if n != 1 {
+		t.Errorf("%d subscriptions left, want only this test's", n)
+	}
+}
+
+// Closing a session while its tracked processes are busy forking must return, and must
+// leave those processes running (not stopped, not traced).
+func TestReliabilityCloseWithBusyTrackedProcesses(t *testing.T) {
+	needTool(t, "sh", "date")
+	s := NewSession(time.Now().Add(time.Hour), WithTracking())
+	var cmds []*exec.Cmd
+	for i := 0; i < 6; i++ {
+		cmd := exec.Command("sh", "-c", "while true; do /bin/date >/dev/null; done")
+		if err := s.Start(cmd); err != nil {
+			t.Fatal(err)
+		}
+		cmds = append(cmds, cmd)
+	}
+	t.Cleanup(func() {
+		for _, c := range cmds {
+			c.Process.Kill() //nolint:errcheck
+		}
+	})
+	time.Sleep(500 * time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		buf := make([]byte, 1<<20)
+		n := runtime.Stack(buf, true)
+		t.Fatalf("Close hung with busy tracked processes\n%s", buf[:n])
+	}
+
+	// untraced and running: still alive, not in a ptrace stop ('t') or a job-control stop ('T')
+	time.Sleep(300 * time.Millisecond)
+	for i, c := range cmds {
+		st := processState(c.Process.Pid)
+		if st == 't' || st == 'T' || st == 'Z' || st == 0 {
+			t.Errorf("process %d is in state %q after Close, want it running\n%s", i, st, kernelView(c.Process.Pid))
+		}
+		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", c.Process.Pid))
+		if tr := regexpTracerPid(string(b)); tr != "0" {
+			t.Errorf("process %d is still traced by %s after Close\n%s", i, tr, kernelView(c.Process.Pid))
+		}
+	}
+}
+
+func regexpTracerPid(status string) string {
+	for _, l := range strings.Split(status, "\n") {
+		if v, ok := strings.CutPrefix(l, "TracerPid:"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return "?"
+}
+
+// Moving the clock of a few hundred processes must be quick and must reach all of them.
+func TestReliabilitySetTimeAtScale(t *testing.T) {
+	needTool(t, "sleep")
+	for _, mode := range []Mode{ModeVDSO, ModePreload} {
+		mode := mode
+		t.Run(mode.String(), func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), WithMode(mode))
+			t.Cleanup(func() { s.Close() }) //nolint:errcheck
+			const n = 150
+			var cmds []*exec.Cmd
+			for i := 0; i < n; i++ {
+				cmd := exec.Command("sleep", "60")
+				if err := s.Start(cmd); err != nil {
+					t.Fatalf("Start %d: %v", i, err)
+				}
+				cmds = append(cmds, cmd)
+			}
+			t.Cleanup(func() {
+				for _, c := range cmds {
+					c.Process.Kill() //nolint:errcheck
+					c.Wait()         //nolint:errcheck
+				}
+			})
+			target := time.Now().Add(9 * 24 * time.Hour)
+			began := time.Now()
+			if err := s.SetTime(target); err != nil {
+				t.Fatalf("SetTime over %d processes: %v", n, err)
+			}
+			took := time.Since(began)
+			t.Logf("SetTime over %d %v processes took %v", n, mode, took.Round(time.Millisecond))
+			if took > 5*time.Second {
+				t.Errorf("SetTime over %d processes took %v", n, took)
+			}
+			s.mu.Lock()
+			handles := append([]*Handle(nil), s.handles...)
+			s.mu.Unlock()
+			if len(handles) != n {
+				t.Fatalf("%d handles, want %d", len(handles), n)
+			}
+		})
+	}
+}
+
+// kernelView is what the kernel says about pid and its children, for a failure message.
+func kernelView(pid int) string {
+	var b strings.Builder
+	st, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	for _, l := range strings.Split(string(st), "\n") {
+		for _, k := range []string{"State:", "TracerPid:", "SigPnd:", "ShdPnd:", "SigBlk:", "SigIgn:", "Threads:"} {
+			if strings.HasPrefix(l, k) {
+				b.WriteString("    " + l + "\n")
+			}
+		}
+	}
+	tasks, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	for _, tk := range tasks {
+		ch, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/children", pid, tk.Name()))
+		if len(strings.TrimSpace(string(ch))) > 0 {
+			b.WriteString(fmt.Sprintf("    children of task %s: %s\n", tk.Name(), strings.TrimSpace(string(ch))))
+		}
+	}
+	return b.String()
 }

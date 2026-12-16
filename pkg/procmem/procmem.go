@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -268,6 +269,50 @@ func seizeStop(tid int) error {
 	return nil
 }
 
+// seizeStopAll seizes tids and brings them all to a ptrace stop, returning the ones that
+// stopped. Every thread is interrupted before any is waited for, so the wait is for
+// the slowest thread to be scheduled, not for the sum of all of them: seizeStop one
+// at a time took about 10 ms per thread on an idle 24-CPU machine and over a second
+// per thread when the process's threads were spinning on one CPU (a 200-thread attach
+// took two minutes). A thread that exits while this runs is skipped. On error the
+// threads that did stop are still returned, so the caller can release them.
+func seizeStopAll(tids []int) (stopped []int, err error) {
+	var pending []int
+	for _, tid := range tids {
+		if e := unix.PtraceSeize(tid); e != nil {
+			if errors.Is(e, unix.ESRCH) {
+				continue // exited since it was listed
+			}
+			err = fmt.Errorf("procmem: PTRACE_SEIZE pid %d: %w", tid, e)
+			break
+		}
+		if e := unix.PtraceInterrupt(tid); e != nil {
+			unix.PtraceDetach(tid) //nolint:errcheck
+			if errors.Is(e, unix.ESRCH) {
+				continue
+			}
+			err = fmt.Errorf("procmem: PTRACE_INTERRUPT after SEIZE pid %d: %w", tid, e)
+			break
+		}
+		pending = append(pending, tid)
+	}
+	// Whatever happened above, every thread that was interrupted must be waited for:
+	// until it has stopped it cannot be detached.
+	for _, tid := range pending {
+		var ws unix.WaitStatus
+		if _, e := unix.Wait4(tid, &ws, unix.WALL, nil); e != nil {
+			if err == nil && !errors.Is(e, unix.ESRCH) && !errors.Is(e, unix.ECHILD) {
+				err = fmt.Errorf("procmem: wait after SEIZE+INTERRUPT pid %d: %w", tid, e)
+			}
+			continue
+		}
+		if ws.Stopped() {
+			stopped = append(stopped, tid)
+		}
+	}
+	return stopped, err
+}
+
 // listThreads returns the thread ids of the thread group led by pid.
 func listThreads(pid int) ([]int, error) {
 	entries, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/task")
@@ -315,25 +360,22 @@ func (t *Tracer) Seize(pid int) error {
 				unix.PtraceDetach(pid) //nolint:errcheck
 				return fmt.Errorf("procmem: listing threads of %d: %w", pid, err)
 			}
-			fresh := false
+			var fresh []int
 			for _, tid := range tids {
-				if seized[tid] {
-					continue
+				if !seized[tid] {
+					seized[tid] = true
+					fresh = append(fresh, tid)
 				}
-				fresh = true
-				seized[tid] = true
-				if err := seizeStop(tid); err != nil {
-					if errors.Is(err, unix.ESRCH) {
-						continue // the thread exited between the listing and the seize
-					}
-					t.releaseThreadsLocked()
-					unix.PtraceDetach(pid) //nolint:errcheck
-					return err
-				}
-				t.threads = append(t.threads, tid)
 			}
-			if !fresh {
+			if len(fresh) == 0 {
 				return nil
+			}
+			stopped, err := seizeStopAll(fresh)
+			t.threads = append(t.threads, stopped...)
+			if err != nil {
+				t.releaseThreadsLocked()
+				unix.PtraceDetach(pid) //nolint:errcheck
+				return err
 			}
 		}
 	})
@@ -783,73 +825,177 @@ func needsSigstopFallback(err error) bool {
 	return errors.Is(err, unix.EIO)
 }
 
-// stopWait bounds how long InterruptDetach and DetachAll wait for a tracee to
-// report the stop they asked for, so a tracee that never reports it cannot hang
-// the caller. If it elapses they proceed to the detach regardless.
+// stopWait bounds how long stopAndDetach waits for a tracee to reach a stop it can be
+// detached from, so a tracee that never gets there cannot hang the caller.
 const stopWait = 2 * time.Second
 
-// waitForStop reaps the next wait status of pid, giving up after stopWait.
-func waitForStop(pid int) {
-	deadline := time.Now().Add(stopWait)
-	for time.Now().Before(deadline) {
-		var ws unix.WaitStatus
-		p, err := unix.Wait4(pid, &ws, unix.WNOHANG|unix.WALL, nil)
-		if err != nil || p == pid {
-			return
-		}
-		time.Sleep(time.Millisecond)
+// ptraceDetachSig detaches from pid, delivering sig to it as it goes (0 for none).
+func ptraceDetachSig(pid, sig int) error {
+	if _, _, e := unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(pid), 0, uintptr(sig), 0, 0); e != 0 { //nolint:gosec // pid and sig are small non-negative ints
+		return e
 	}
+	return nil
 }
 
-// interruptStop asks pid to stop and waits for it. It reports false when the
-// process is gone, in which case there is nothing to detach.
-func interruptStop(pid int) bool {
-	if e := unix.PtraceInterrupt(pid); e != nil {
-		switch {
-		case needsSigstopFallback(e):
-			// PTRACE_INTERRUPT only works for PTRACE_SEIZE-attached tracees.
-			// Fall back to SIGSTOP for PTRACE_ATTACH / PTRACE_TRACEME.
-			unix.Kill(pid, unix.SIGSTOP) //nolint:errcheck
-		case isNoProcess(e):
-			return false
-		}
-	}
-	waitForStop(pid)
-	return true
+// detachTarget is one tracee being brought to a stop and detached by detachAllOf.
+type detachTarget struct {
+	pid   int
+	asked bool // the request to stop has been sent
+	done  bool
 }
 
-// InterruptDetach stops the current tracee and detaches. For PTRACE_SEIZE-based
-// tracees PTRACE_INTERRUPT is used; for PTRACE_ATTACH or PTRACE_TRACEME tracees
-// (where PTRACE_INTERRUPT returns EIO) we fall back to SIGSTOP.
-func (t *Tracer) InterruptDetach() error {
-	return t.do(func() error {
-		var err error
-		if interruptStop(t.pid) {
-			if e := unix.PtraceDetach(t.pid); e != nil && !isNoProcess(e) {
-				err = fmt.Errorf("procmem: PTRACE_DETACH pid %d: %w", t.pid, e)
+// stepDetach makes one non-blocking attempt to stop and detach t.pid, and reports
+// whether it is finished with (detached, or gone). Any child the tracee forks (already
+// attached to us, and starting stopped) is appended to found.
+//
+// A tracee that is not PTRACE_SEIZEd can only be stopped with a real SIGSTOP, and the
+// detach must be made from the stop that signal causes. But the tracee may have other
+// stops waiting to be collected (a fork event, an exec, another signal), and waiting for
+// "the next stop" then takes the wrong one: the process is detached with our SIGSTOP
+// still pending and the kernel delivers it afterwards, with no tracer to swallow it, so
+// the process stays stopped for good. So each step collects whatever is already pending,
+// resumes what is not ours (forwarding signals, noting children), and asks for the stop
+// only once nothing is pending.
+func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
+	var ws unix.WaitStatus
+	p, werr := unix.Wait4(t.pid, &ws, unix.WNOHANG|unix.WALL, nil)
+	if werr != nil {
+		return true, nil // gone, or not ours to wait for: nothing to detach
+	}
+	if p == t.pid {
+		if ws.Exited() || ws.Signaled() {
+			return true, nil
+		}
+		if ws.Stopped() {
+			sig, event := ws.StopSignal(), int(ws>>16)&0xff
+			dbg(t.pid, "stop: signal %v event %d", sig, event)
+			switch {
+			case event == unix.PTRACE_EVENT_STOP:
+				// PTRACE_SEIZE tracee: the stop we asked for with PTRACE_INTERRUPT, or a
+				// group stop. Either way it is stopped and can be detached.
+				return true, detachErr(ptraceDetachSig(t.pid, 0))
+			case event != 0:
+				// fork, vfork, clone or exec event: not ours. A new child is attached to us
+				// and starts stopped, so it needs detaching as well.
+				if event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK || event == unix.PTRACE_EVENT_CLONE {
+					if msg, e := unix.PtraceGetEventMsg(t.pid); e == nil {
+						*found = append(*found, int(msg)) //nolint:gosec // a pid fits in int
+					}
+				}
+				unix.PtraceCont(t.pid, 0) //nolint:errcheck
+			case sig == unix.SIGSTOP:
+				// The stop we asked for, or the initial stop of a child that was never
+				// handled. Swallow it (detach with no signal) and the process runs on.
+				return true, detachErr(ptraceDetachSig(t.pid, 0))
+			case sig == unix.SIGTRAP:
+				unix.PtraceCont(t.pid, 0) //nolint:errcheck
+			default:
+				// Someone else's signal: pass it on, it is not ours to eat.
+				unix.PtraceCont(t.pid, int(sig)) //nolint:errcheck
+			}
+			return false, nil
+		}
+	}
+	// Nothing is waiting for us: ask the tracee to stop, once.
+	if !t.asked {
+		t.asked = true
+		dbg(t.pid, "asking it to stop (state: %s)", procState(t.pid))
+		if e := unix.PtraceInterrupt(t.pid); e != nil {
+			switch {
+			case needsSigstopFallback(e):
+				// PTRACE_INTERRUPT only works on a PTRACE_SEIZEd tracee.
+				unix.Kill(t.pid, unix.SIGSTOP) //nolint:errcheck
+			case isNoProcess(e):
+				return true, nil
 			}
 		}
+	}
+	return false, nil
+}
+
+func detachErr(e error) error {
+	if e != nil && !isNoProcess(e) {
+		return fmt.Errorf("procmem: PTRACE_DETACH: %w", e)
+	}
+	return nil
+}
+
+// detachAllOf stops and detaches every pid in the list, and every child they fork while
+// that is going on.
+//
+// It advances all of them together, never one at a time. A process can be unable to
+// stop until another one is let go: a vfork parent sleeps uninterruptibly until its
+// child execs, and that child is itself stopped (auto-attached to us) until we detach it.
+// Handling the parent first and waiting for it deadlocks until the timeout, after which
+// the parent is left traced and stopped for good.
+func detachAllOf(pids []int) error {
+	targets := make([]*detachTarget, 0, len(pids))
+	for _, pid := range pids {
+		targets = append(targets, &detachTarget{pid: pid})
+	}
+	deadline := time.Now().Add(stopWait)
+	var err error
+	for {
+		var found []int
+		progress, remaining := false, 0
+		for _, t := range targets {
+			if t.done {
+				continue
+			}
+			finished, e := stepDetach(t, &found)
+			if e != nil {
+				err = errors.Join(err, e)
+			}
+			if finished {
+				t.done = true
+				progress = true
+			} else {
+				remaining++
+			}
+		}
+		for _, pid := range found {
+			targets = append(targets, &detachTarget{pid: pid})
+			remaining++
+			progress = true
+		}
+		if remaining == 0 {
+			return err
+		}
+		if time.Now().After(deadline) {
+			for _, t := range targets {
+				if t.done {
+					continue
+				}
+				dbg(t.pid, "TIMED OUT; state %s", procState(t.pid))
+				// Whatever SIGSTOP of ours is still pending would stop it once detached.
+				unix.Kill(t.pid, unix.SIGCONT) //nolint:errcheck
+				ptraceDetachSig(t.pid, 0)      //nolint:errcheck
+				err = errors.Join(err, fmt.Errorf("procmem: pid %d did not stop within %v; detached it as well as possible", t.pid, stopWait))
+			}
+			return err
+		}
+		if !progress {
+			time.Sleep(200 * time.Microsecond)
+		}
+	}
+}
+
+// InterruptDetach stops the current tracee and detaches, with any child it forks
+// meanwhile. It works for PTRACE_SEIZE tracees (PTRACE_INTERRUPT) and for
+// PTRACE_ATTACH or PTRACE_TRACEME ones (SIGSTOP); see stopAndDetach.
+func (t *Tracer) InterruptDetach() error {
+	return t.do(func() error {
+		err := detachAllOf([]int{t.pid})
 		t.pid = 0
 		return err
 	})
 }
 
-// DetachAll interrupts and detaches from each PID in the list on the pinned
-// OS thread. Errors for processes that no longer exist are silently ignored.
-// Uses the same PTRACE_INTERRUPT → SIGSTOP fallback as InterruptDetach.
+// DetachAll stops and detaches each PID in the list on the pinned OS thread, and any
+// child one of them forks while that happens. Processes that no longer exist are
+// skipped.
 func (t *Tracer) DetachAll(pids []int) error {
-	return t.do(func() error {
-		var err error
-		for _, pid := range pids {
-			if !interruptStop(pid) {
-				continue
-			}
-			if e := unix.PtraceDetach(pid); e != nil && !isNoProcess(e) {
-				err = errors.Join(err, fmt.Errorf("procmem: PTRACE_DETACH pid %d: %w", pid, e))
-			}
-		}
-		return err
-	})
+	return t.do(func() error { return detachAllOf(pids) })
 }
 
 func isNoProcess(err error) bool {
@@ -897,4 +1043,28 @@ func (t *Tracer) TID() (int, error) {
 		return nil
 	})
 	return tid, err
+}
+
+// dbg traces the detach loop to stderr when EPOCHD_PTRACE_DEBUG is set, for chasing
+// ptrace races that cannot be reproduced under a debugger.
+func dbg(pid int, format string, args ...any) {
+	if os.Getenv("EPOCHD_PTRACE_DEBUG") == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "[procmem %s] pid %d: %s\n", time.Now().Format("15:04:05.000000"), pid, fmt.Sprintf(format, args...))
+}
+
+// procState returns the state letter and tracer of pid from /proc, for dbg.
+func procState(pid int) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return err.Error()
+	}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(l, "State:") || strings.HasPrefix(l, "TracerPid:") {
+			out = append(out, strings.Join(strings.Fields(l), " "))
+		}
+	}
+	return strings.Join(out, ", ")
 }
