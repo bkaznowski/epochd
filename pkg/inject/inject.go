@@ -808,13 +808,28 @@ func remoteSyscall(tr *procmem.Tracer, pid int, patchAddr uintptr, nr uint64, ar
 		}
 	}()
 
-	if err := tr.PokeText(patchAddr, []byte{0x0F, 0x05, 0xCC}); err != nil {
+	// The stub loads the syscall number itself:
+	//
+	//	mov eax, nr ; syscall ; int3        (5 + 2 + 1 = patchSpan bytes)
+	//
+	// Setting RAX in the registers instead only works when the tracee is stopped
+	// at the point where it returns to user space anyway (a signal-delivery stop,
+	// such as the SIGTRAP after the initial exec). From a PTRACE_EVENT_EXEC stop
+	// the tracee is still inside execve, and when it resumes the kernel stores
+	// execve's return value (0) into RAX on the way out, overwriting ours: the
+	// stub then ran syscall 0, read(2), with mmap's arguments and failed with
+	// EBADF. The other argument registers are not touched on that path.
+	stub := [patchSpan]byte{0xB8, byte(nr), byte(nr >> 8), byte(nr >> 16), byte(nr >> 24), 0x0F, 0x05, 0xCC}
+	if nr > 0xFFFFFFFF {
+		return 0, fmt.Errorf("remoteSyscall: syscall number %d does not fit mov eax, imm32", nr)
+	}
+	if err := tr.PokeText(patchAddr, stub[:]); err != nil {
 		return 0, fmt.Errorf("remoteSyscall: poke stub: %w", err)
 	}
 
 	regs := *origRegs
 	regs.Rip = uint64(patchAddr)
-	regs.Rax = nr
+	regs.Rax = nr // not relied on, see above; kept so the registers read sensibly
 	regs.Orig_rax = ^uint64(0)
 	argRegs := []*uint64{&regs.Rdi, &regs.Rsi, &regs.Rdx, &regs.R10, &regs.R8, &regs.R9}
 	for i, a := range args {
@@ -851,14 +866,13 @@ func remoteSyscall(tr *procmem.Tracer, pid int, patchAddr uintptr, nr uint64, ar
 // result is errAddrInUse and nothing is disturbed. Pass fixedAddr=0 to let the
 // kernel choose freely (used by tests that don't need proximity to the vDSO).
 //
-// MAP_FIXED, which silently replaces whatever is mapped there, is used in
-// exactly one case: when the kernel rejects MAP_FIXED_NOREPLACE with EBADF —
-// observed on WSL2 for exec-stopped processes, likely a mandatory seccomp
-// restriction that blocks the non-replace variant. That is safe because
-// findNearbyGap just confirmed the address is free and every thread of the
-// stopped process is stopped, so the address space cannot change. EEXIST is
-// never retried that way: it means the page is taken, and replacing it would
-// destroy someone's memory.
+// MAP_FIXED is never used: it silently replaces whatever is mapped there. An
+// earlier version fell back to it when mmap returned EBADF, which was put down to
+// a WSL2 quirk for exec-stopped processes. It was not: from a PTRACE_EVENT_EXEC
+// stop the stub ran read(2) instead of mmap (see remoteSyscall), and the fallback
+// only worked because the retry was made from a different kind of stop. With that
+// fixed, EBADF cannot come from an anonymous mapping, and EEXIST means the page is
+// taken, which is reported as errAddrInUse so that the caller picks another.
 func remoteMmap(tr *procmem.Tracer, pid int, patchAddr, fixedAddr uintptr) (uintptr, error) {
 	prot := uint64(unix.PROT_READ | unix.PROT_WRITE | unix.PROT_EXEC)
 	base := uint64(unix.MAP_PRIVATE | unix.MAP_ANONYMOUS)
@@ -894,15 +908,6 @@ func remoteMmap(tr *procmem.Tracer, pid int, patchAddr, fixedAddr uintptr) (uint
 	switch errno := syscall.Errno(-int64(res)); errno {
 	case syscall.EEXIST:
 		return 0, errAddrInUse
-	case syscall.EBADF:
-		res, err = call(base | uint64(unix.MAP_FIXED))
-		if err != nil {
-			return 0, err
-		}
-		if int64(res) < 0 {
-			return 0, fmt.Errorf("remoteMmap: mmap failed: %w", syscall.Errno(-int64(res)))
-		}
-		return uintptr(res), nil
 	default:
 		return 0, fmt.Errorf("remoteMmap: mmap failed: %w", errno)
 	}
