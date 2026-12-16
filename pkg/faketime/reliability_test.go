@@ -955,3 +955,62 @@ func TestReliabilityAPIFuzz(t *testing.T) {
 	}
 	t.Logf("%d starts, %d start errors", starts.Load(), errs.Load())
 }
+
+// A tracked fork+exec involves three ptrace stops (the fork event, the child's first
+// stop and the exec). When the tracker found them by polling every 5 ms that cost
+// about 18 ms per fork+exec, against 0.1 ms untracked; it now sleeps until the
+// kernel's SIGCHLD says a tracee stopped.
+func TestReliabilityTrackedForkExecIsFast(t *testing.T) {
+	needTool(t, "sh", "date")
+	const n = 60
+	out, el, target := runTrackedScript(t, `for i in $(seq 1 60); do /bin/date -u +%s; done`, 60*time.Second)
+	f, got := countFaked(out, target)
+	if got != n || f != n {
+		t.Fatalf("%d of %d faked (of %d)", f, got, n)
+	}
+	per := el / n
+	t.Logf("%d sequential tracked fork+exec in %v: %v each", n, el.Round(time.Millisecond), per.Round(10*time.Microsecond))
+	if per > 8*time.Millisecond {
+		t.Errorf("a tracked fork+exec took %v on average: the tracker is polling instead of waiting for the kernel's notification", per)
+	}
+}
+
+// An idle tracked process must cost next to nothing. Polling every 5 ms cost about
+// 1.15% of a CPU each (40 of them used half a core while doing nothing).
+func TestReliabilityIdleTrackedProcessesCostLittle(t *testing.T) {
+	needTool(t, "sleep")
+	s := NewSession(time.Now().Add(time.Hour), WithTracking())
+	const n = 20
+	var cmds []*exec.Cmd
+	for i := 0; i < n; i++ {
+		cmd := exec.Command("sleep", "60")
+		if err := s.Start(cmd); err != nil {
+			t.Fatal(err)
+		}
+		cmds = append(cmds, cmd)
+	}
+	t.Cleanup(func() {
+		for _, c := range cmds {
+			c.Process.Kill() //nolint:errcheck
+		}
+		s.Close() //nolint:errcheck
+	})
+	time.Sleep(500 * time.Millisecond)
+	c0, w0 := cpuSeconds(), time.Now()
+	time.Sleep(3 * time.Second)
+	pct := 100 * (cpuSeconds() - c0) / time.Since(w0).Seconds()
+	t.Logf("%d idle tracked processes: %.2f%% of one CPU", n, pct)
+	if pct > 10 { // polling used about 24% here; measured about 4% under -race
+		t.Errorf("%d idle tracked processes use %.1f%% of a CPU; they should be waiting, not polling", n, pct)
+	}
+}
+
+// cpuSeconds is this process's user plus system CPU time so far.
+func cpuSeconds() float64 {
+	b, _ := os.ReadFile("/proc/self/stat")
+	s := string(b)
+	f := strings.Fields(s[strings.LastIndexByte(s, ')')+2:])
+	ut, _ := strconv.ParseFloat(f[11], 64)
+	st, _ := strconv.ParseFloat(f[12], 64)
+	return (ut + st) / 100
+}

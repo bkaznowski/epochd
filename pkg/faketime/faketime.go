@@ -1390,6 +1390,11 @@ func (c *ChildTracker) watchLoop() {
 	defer c.wg.Done()
 	defer c.cleanup()
 
+	// Ring when SIGCHLD says a tracee stopped (see sigchld.go). Subscribed before the
+	// first poll so that nothing that happens from here on is missed.
+	wake, unsubscribe, reliable := hub.subscribe()
+	defer unsubscribe()
+
 	var nextSweep time.Time
 	for {
 		select {
@@ -1456,8 +1461,9 @@ func (c *ChildTracker) watchLoop() {
 		}
 
 		if !found {
-			// No events pending on any tracked pid — avoid busy-spinning.
-			time.Sleep(5 * time.Millisecond)
+			// Nothing pending on any tracked pid: sleep until something stops (or the
+			// next stray sweep is due) instead of polling on a timer.
+			c.idle(wake, reliable, nextSweep)
 		}
 	}
 }

@@ -341,15 +341,3 @@ func TestExploreAdvanceDrift(t *testing.T) {
 }
 
 func binaryWrite(b *bytes.Buffer, v any) { _ = binary.Write(b, binary.LittleEndian, v) }
-
-// ---------------------------------------------------------------------------
-// E8: what do idle tracked processes cost?
-// ---------------------------------------------------------------------------
-func cpuSeconds() float64 {
-	b, _ := os.ReadFile("/proc/self/stat")
-	s := string(b)
-	f := strings.Fields(s[strings.LastIndexByte(s, ')')+2:])
-	ut, _ := strconv.ParseFloat(f[11], 64)
-	st, _ := strconv.ParseFloat(f[12], 64)
-	return (ut + st) / 100
-}

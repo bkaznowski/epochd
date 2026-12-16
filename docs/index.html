@@ -1471,7 +1471,7 @@ if err := cmd.Wait(); err != nil { // fine: this process is not tracked
 <div class="callout info">
   <span class="callout-icon">💡</span>
   <div class="callout-body">
-    <p><code>StartWithTracking</code> keeps ptrace attached to the parent for the duration of tracking. This adds a brief ptrace-stop on each <code>fork</code> call (typically microseconds) while the child is registered. For long-lived child processes this overhead is negligible, but avoid it for processes that fork thousands of times per second.</p>
+    <p><code>StartWithTracking</code> keeps ptrace attached to the parent for the duration of tracking. This adds ptrace stops to each <code>fork</code> and <code>exec</code> while the child is registered. Measured on a shell running <code>date</code> in a loop, a tracked fork+exec takes about 3 ms (about 0.1 ms untracked), and a tracked process that is doing nothing costs about 0.15% of a CPU, because the tracker sleeps until the kernel signals that a tracee stopped. For long-lived children that is negligible; avoid tracking for processes that fork thousands of times per second. A tracked process also holds one OS thread and, until the garbage collector frees it, one file descriptor.</p>
   </div>
 </div>
 
