@@ -1,17 +1,27 @@
-//go:build !linux
+//go:build !(linux && amd64)
 
 // Package faketime injects fake time into local (non-Kubernetes) processes.
-// This stub is compiled on non-Linux platforms; all operations return errors.
+// This stub is compiled everywhere except Linux on amd64 (macOS, Windows, other
+// architectures, where the injection machinery does not exist); it has the same API
+// as the real package so that code that builds on a Linux CI machine also builds on a
+// developer's laptop, and every operation that would start or change a process returns
+// an error saying so. A test in this package checks that the two stay in step.
 package faketime
 
 import (
 	"errors"
 	"os/exec"
+	"syscall"
 	"testing"
 	"time"
 )
 
-var errNotSupported = errors.New("faketime: not supported on this platform (Linux only)")
+var errNotSupported = errors.New("faketime: not supported on this platform (Linux on amd64 only)")
+
+// ErrPreloadLoaded is returned by the Attach functions on Linux for a process that
+// already has the epochd preload library loaded. It exists here so that code that
+// tests for it compiles everywhere.
+var ErrPreloadLoaded = errors.New("faketime: the process already has the epochd preload library loaded, so its clock is faked; attaching would shift it twice")
 
 // Handle holds an active time injection. On non-Linux platforms all operations return errors.
 type Handle struct{}
@@ -31,15 +41,19 @@ const (
 	ModeVDSO Mode = iota
 	// ModePreload fakes the clock with an LD_PRELOAD library.
 	ModePreload
+	// ModePreloadEnv is ModePreload without the check of the launched binary.
+	ModePreloadEnv
 )
 
-// String returns the mode's name ("vdso" or "preload").
+// String returns the mode's name ("vdso", "preload" or "preload-env").
 func (m Mode) String() string {
 	switch m {
 	case ModeVDSO:
 		return "vdso"
 	case ModePreload:
 		return "preload"
+	case ModePreloadEnv:
+		return "preload-env"
 	}
 	return "unknown"
 }
@@ -106,7 +120,7 @@ func (s *Session) Attach(_ int) error                     { return errNotSupport
 func (s *Session) SetTime(_ time.Time) error              { return errNotSupported }
 func (s *Session) Freeze(_ time.Time) error               { return errNotSupported }
 func (s *Session) Reset() error                           { return errNotSupported }
-func (s *Session) Close() error                           { return errNotSupported }
+func (s *Session) Close() error                           { return nil }
 func (s *Session) Prune() int                             { return 0 }
 func (s *Session) IsFrozen() bool                         { return false }
 func (s *Session) EffectiveTime() time.Time               { return time.Time{} }
@@ -178,4 +192,35 @@ func (c *ChildTracker) Freeze(_ time.Time) error      { return errNotSupported }
 func (c *ChildTracker) Advance(_ time.Duration) error { return errNotSupported }
 func (c *ChildTracker) Reset() error                  { return errNotSupported }
 func (c *ChildTracker) Err() error                    { return errNotSupported }
-func (c *ChildTracker) Close() error                  { return errNotSupported }
+func (c *ChildTracker) Close() error                  { return nil }
+
+// WithAutoMode returns a SessionOption that picks the mode per process. On
+// platforms without injection it is accepted but has no effect.
+func WithAutoMode() SessionOption { return func(*Session) {} }
+
+// WithAutoModeLenient is the lenient variant of WithAutoMode. On platforms
+// without injection it is accepted but has no effect.
+func WithAutoModeLenient() SessionOption { return func(*Session) {} }
+
+// WithPreloadDir sets where the preload library is extracted. On platforms
+// without injection it is accepted but has no effect.
+func WithPreloadDir(_ string) SessionOption { return func(*Session) {} }
+
+// Advance shifts the clock. It is not supported on this platform.
+func (h *Handle) Advance(_ time.Duration) error { return errNotSupported }
+
+// PreloadAttached reports how many processes loaded the preload library; on
+// this platform there is no preload clock, so ok is false.
+func (h *Handle) PreloadAttached() (n int, ok bool) { return 0, false }
+
+// Advance shifts the session's clock. It is not supported on this platform.
+func (s *Session) Advance(_ time.Duration) error { return errNotSupported }
+
+// WaitPID waits for a process the session started. It is not supported on this
+// platform. The status type is syscall.WaitStatus here and unix.WaitStatus on
+// Linux; both have the same methods (Exited, ExitStatus, Signaled, ...).
+func (s *Session) WaitPID(_ int) (ws syscall.WaitStatus, err error) { return ws, errNotSupported }
+
+// Wait waits for the tracked process to exit. It is not supported on this
+// platform; see Session.WaitPID for the status type.
+func (c *ChildTracker) Wait() (ws syscall.WaitStatus, err error) { return ws, errNotSupported }

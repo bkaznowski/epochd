@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && amd64
 
 // Package faketime injects fake time into local (non-Kubernetes) processes.
 // It wraps pkg/inject for use in Go tests and CLI tooling without requiring a

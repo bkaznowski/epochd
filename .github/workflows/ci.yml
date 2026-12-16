@@ -39,6 +39,18 @@ jobs:
         working-directory: pkg/faketime
         run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic
 
+      # pkg/faketime has a hand-written stub for every platform but Linux on amd64,
+      # so that code which builds on this runner also builds on a developer's Mac or on
+      # arm64. Vetting it for those targets (and the API parity test, which runs above)
+      # is what keeps that true.
+      - name: Vet pkg/faketime for other platforms
+        working-directory: pkg/faketime
+        run: |
+          for target in darwin/arm64 darwin/amd64 windows/amd64 linux/arm64; do
+            echo "== $target"
+            GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
+          done
+
       - name: Coverage summary
         run: |
           # ---------------------------------------------------------------------------
