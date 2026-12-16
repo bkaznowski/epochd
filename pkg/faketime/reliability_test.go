@@ -1189,3 +1189,67 @@ func kernelView(pid int) string {
 	}
 	return b.String()
 }
+
+// The session used to keep every command it ever started, and a command keeps the
+// process descriptor Go opened for it: a long-lived session starting short tracked
+// processes pinned one descriptor per process until Close, and WaitPID scanned the
+// whole list. A finished process must be let go.
+func TestReliabilitySessionLetsGoOfFinishedCommands(t *testing.T) {
+	needTool(t, "true")
+	for _, tc := range []struct {
+		name string
+		opts []SessionOption
+	}{
+		{"tracked", []SessionOption{WithTracking()}},
+		{"vdso", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), tc.opts...)
+			t.Cleanup(func() { s.Close() }) //nolint:errcheck
+			const n = 400
+			base := fdCount()
+			for i := 0; i < n; i++ {
+				cmd := exec.Command("true")
+				if err := s.Start(cmd); err != nil {
+					t.Fatalf("Start %d: %v", i, err)
+				}
+				if _, err := s.WaitPID(cmd.Process.Pid); err != nil {
+					t.Fatalf("WaitPID %d: %v", i, err)
+				}
+				s.Prune()
+			}
+			if !waitFor(5*time.Second, func() bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return len(s.cmds) == 0
+			}) {
+				t.Errorf("the session still holds %d finished commands", len(s.cmds))
+			}
+			// What is left is for the garbage collector, as documented; nothing in the
+			// session may still point at the commands.
+			var after int
+			for i := 0; i < 5; i++ {
+				runtime.GC()
+				time.Sleep(50 * time.Millisecond)
+			}
+			after = fdCount()
+			if after > base+40 {
+				t.Errorf("%d descriptors open after %d finished commands (%d before): the session still holds them", after, n, base)
+			}
+		})
+	}
+}
+
+// A pid can be reused. The result cached for the earlier process must not be handed to
+// a later one that has the same pid.
+func TestSessionWaitPIDDoesNotReturnAReusedPidsOldResult(t *testing.T) {
+	s := NewSession(time.Now(), WithTracking())
+	s.mu.Lock()
+	s.cmdWaiters = map[int]*cmdWaiter{4242: {}}
+	s.addCmdLocked(&exec.Cmd{Process: &os.Process{Pid: 4242}})
+	_, stale := s.cmdWaiters[4242]
+	s.mu.Unlock()
+	if stale {
+		t.Error("a new command with a pid that already had a cached wait result inherited the result")
+	}
+}

@@ -149,8 +149,10 @@ func WithSession(t *testing.T, target time.Time, setup func(*Session) error, fn 
 			t.Logf("faketime.WithSession: cleanup Close: %v", err)
 		}
 		s.mu.Lock()
-		cmds := make([]*exec.Cmd, len(s.cmds))
-		copy(cmds, s.cmds)
+		cmds := make([]*exec.Cmd, 0, len(s.cmds))
+		for _, c := range s.cmds {
+			cmds = append(cmds, c)
+		}
 		s.mu.Unlock()
 		for _, cmd := range cmds {
 			cmd.Process.Kill() //nolint:errcheck

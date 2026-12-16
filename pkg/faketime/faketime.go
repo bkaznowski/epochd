@@ -643,7 +643,7 @@ func WithFakeTimeFilter(filter FakeTimeFilter) SessionOption {
 type Session struct {
 	mu      sync.Mutex
 	handles []*Handle
-	cmds    []*exec.Cmd // commands added via Start; waited on by testing helpers
+	cmds    map[int]*exec.Cmd // commands added via Start, by pid, until they are waited for; see forgetCmd
 	// For advancing mode: effective target = time.Now() + offset.
 	// For frozen mode: effective target = frozenAt (constant).
 	offset         shift
@@ -761,7 +761,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 			return fmt.Errorf("faketime: Session.Start: %w", err)
 		}
 		s.mu.Lock()
-		s.cmds = append(s.cmds, cmd)
+		s.addCmdLocked(cmd)
 		s.mu.Unlock()
 		return nil
 	}
@@ -781,7 +781,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 		h.path = cmd.Path
 		return s.publish(gen0, cmd.Process.Pid, func() {
 			s.handles = append(s.handles, h)
-			s.cmds = append(s.cmds, cmd)
+			s.addCmdLocked(cmd)
 		}, h.bring)
 	}
 
@@ -801,10 +801,13 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 			return err
 		}
 		ct.Handle.path = cmd.Path
+		// The tracker reaps this process, so nothing will ever call cmd.Wait on it: the
+		// session lets go of the command once the process is gone.
+		go s.forgetCmdWhenGone(ct, cmd.Process.Pid, cmd)
 		return s.publish(gen0, cmd.Process.Pid, func() {
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
-			s.cmds = append(s.cmds, cmd)
+			s.addCmdLocked(cmd)
 		}, ct.bring)
 	}
 
@@ -821,7 +824,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 	h.path = cmd.Path
 	return s.publish(gen0, cmd.Process.Pid, func() {
 		s.handles = append(s.handles, h)
-		s.cmds = append(s.cmds, cmd)
+		s.addCmdLocked(cmd)
 	}, h.bring)
 }
 
@@ -1864,11 +1867,12 @@ func (s *Session) PIDs() []int {
 // One resource note for tracked processes. Go keeps a process descriptor (a pidfd)
 // for every command it starts, and releases it in cmd.Wait. A tracked process is
 // reaped by its tracker and never goes through cmd.Wait, so its descriptor is held
-// until the garbage collector finalises the os.Process. That is bounded, not a
-// leak, but a program that starts thousands of tracked processes without allocating
-// much can run into its descriptor limit; calling cmd.Process.Release() after
-// WaitPID returns gives the descriptor back at once (and, as Release always does,
-// sets cmd.Process.Pid to -1).
+// until the garbage collector finalises the os.Process. The session itself lets go of
+// a command as soon as its process has exited (or WaitPID has returned for it), so the
+// descriptor is bounded by what the caller still references; a program that starts
+// thousands of tracked processes without allocating much can nevertheless run into its
+// descriptor limit, and calling cmd.Process.Release() after WaitPID returns gives the
+// descriptor back at once (and, as Release always does, sets cmd.Process.Pid to -1).
 //
 // Returns an error if pid was never added to this session via Start (or was,
 // but its cmd/tracker can no longer be found — e.g. after Prune).
@@ -1886,22 +1890,18 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 		return ct.Wait()
 	}
 
-	var cmd *exec.Cmd
-	for _, c := range s.cmds {
-		if c.Process != nil && c.Process.Pid == pid {
-			cmd = c
-			break
-		}
-	}
-	if cmd == nil {
-		s.mu.Unlock()
-		return unix.WaitStatus(0), fmt.Errorf("faketime: Session.WaitPID: pid %d not found in this session", pid)
-	}
-	if s.cmdWaiters == nil {
-		s.cmdWaiters = make(map[int]*cmdWaiter)
-	}
+	// A wait already started or finished keeps its result here, after the command itself
+	// has been let go.
 	cw, ok := s.cmdWaiters[pid]
+	cmd := s.cmds[pid]
 	if !ok {
+		if cmd == nil {
+			s.mu.Unlock()
+			return unix.WaitStatus(0), fmt.Errorf("faketime: Session.WaitPID: pid %d not found in this session", pid)
+		}
+		if s.cmdWaiters == nil {
+			s.cmdWaiters = make(map[int]*cmdWaiter)
+		}
 		cw = &cmdWaiter{}
 		s.cmdWaiters[pid] = cw
 	}
@@ -1920,7 +1920,43 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 		}
 		cw.ws = unix.WaitStatus(sysWS)
 	})
+	if cmd != nil {
+		s.forgetCmd(pid, cmd)
+	}
 	return cw.ws, cw.err
+}
+
+// addCmdLocked records a command the session started, by pid. A result cached for an
+// earlier process that had the same pid is dropped: it is not this one's.
+func (s *Session) addCmdLocked(cmd *exec.Cmd) {
+	if s.cmds == nil {
+		s.cmds = make(map[int]*exec.Cmd)
+	}
+	s.cmds[cmd.Process.Pid] = cmd
+	delete(s.cmdWaiters, cmd.Process.Pid)
+}
+
+// forgetCmd stops the session holding cmd. The session keeps every command it starts
+// for WaitPID, and a command holds the process descriptor Go opened for it, so a
+// session that kept them all would pin one descriptor per process it ever started.
+func (s *Session) forgetCmd(pid int, cmd *exec.Cmd) {
+	s.mu.Lock()
+	if s.cmds[pid] == cmd {
+		delete(s.cmds, pid)
+	}
+	s.mu.Unlock()
+}
+
+// forgetCmdWhenGone calls forgetCmd once the tracked process has exited. WaitPID for a
+// tracked process is answered by the tracker, not cmd. If the tracker is closed first the
+// process is still running, detached, and stays on the list so that it can still be
+// found and cleaned up.
+func (s *Session) forgetCmdWhenGone(ct *ChildTracker, pid int, cmd *exec.Cmd) {
+	select {
+	case <-ct.parentExitCh:
+		s.forgetCmd(pid, cmd)
+	case <-ct.done:
+	}
 }
 
 // constName is the Go name of the mode's constant, for error messages a caller
