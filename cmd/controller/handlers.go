@@ -114,6 +114,10 @@ func (c *controller) handleCreateTimeshift(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "time must be RFC3339: "+err.Error())
 		return
 	}
+	if !req.Freeze && !shiftInRange(target) {
+		writeError(w, http.StatusBadRequest, outOfRangeMsg)
+		return
+	}
 	var ttl time.Duration
 	if req.TTL != "" {
 		var err error
@@ -183,6 +187,10 @@ func (c *controller) handleUpdateTimeshift(w http.ResponseWriter, r *http.Reques
 		target, parseErr := time.Parse(time.RFC3339, req.Time)
 		if parseErr != nil {
 			writeError(w, http.StatusBadRequest, "time must be RFC3339: "+parseErr.Error())
+			return
+		}
+		if !req.Freeze && !shiftInRange(target) {
+			writeError(w, http.StatusBadRequest, outOfRangeMsg)
 			return
 		}
 		s, err = c.updateTimeshift(r.Context(), id, target, req.Freeze)
@@ -327,3 +335,20 @@ func isConflict(err error) bool {
 	var ce *conflictError
 	return errors.As(err, &ce)
 }
+
+// maxShift bounds how far from now an advancing timeshift may be. The registry
+// keeps the offset in a time.Duration, which holds about ±292 years and saturates
+// silently, so a time beyond that would be tracked, listed and advanced wrongly
+// while the agents were given the right one. It is refused instead. A frozen
+// timeshift holds an absolute instant and has no such limit.
+const maxShift = 280 * 365 * 24 * time.Hour
+
+// shiftInRange reports whether target is close enough to now to be represented
+// as an advancing offset.
+func shiftInRange(target time.Time) bool {
+	limit := int64(maxShift / time.Second)
+	d := target.Unix() - time.Now().Unix()
+	return d > -limit && d < limit
+}
+
+const outOfRangeMsg = "time is more than 280 years from now, which an advancing timeshift cannot track; set freeze=true to pin the clock at that instant instead"

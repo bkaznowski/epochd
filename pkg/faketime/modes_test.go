@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -284,4 +286,228 @@ func TestStartKeepsChildWithPdeathsigAlive(t *testing.T) {
 	if !h.IsAlive() {
 		t.Fatal("the child was killed by its death signal right after Start")
 	}
+}
+
+// A target far from now used to be squeezed through a time.Duration, which holds
+// about ±292 years and saturates silently: a clock set to the year 9999 read 2319.
+func TestTargetsFarFromNowAreNotClamped(t *testing.T) {
+	needTool(t, "date")
+	cases := []struct {
+		name   string
+		target time.Time
+	}{
+		{"+50y", time.Now().AddDate(50, 0, 0)},
+		{"+400y", time.Now().AddDate(400, 0, 0)},
+		{"year 9999", time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)},
+		{"1946, before the epoch", time.Now().AddDate(-80, 0, 0)},
+		{"-400y", time.Now().AddDate(-400, 0, 0)},
+		{"zero time.Time", time.Time{}},
+	}
+	for _, mode := range []Mode{ModePreload, ModeVDSO} {
+		for _, c := range cases {
+			mode, c := mode, c
+			t.Run(mode.String()+"/"+c.name, func(t *testing.T) {
+				s := NewSession(c.target, WithMode(mode))
+				t.Cleanup(func() { s.Close() }) //nolint:errcheck
+				cmd := exec.Command("date", "-u", "+%s")
+				var out bytes.Buffer
+				cmd.Stdout = &out
+				if err := s.Start(cmd); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				cmd.Wait() //nolint:errcheck
+				got, err := strconv.ParseInt(strings.TrimSpace(out.String()), 10, 64)
+				if err != nil {
+					t.Fatalf("date printed %q", out.String())
+				}
+				if d := got - c.target.Unix(); d < -3 || d > 3 {
+					t.Errorf("date printed %d, want ~%d: off by %d s (%.1f years)", got, c.target.Unix(), d, float64(d)/31556952)
+				}
+				if d := s.EffectiveTime().Sub(c.target).Abs(); c.target.Year() > 1700 && c.target.Year() < 2300 && d > 5*time.Second {
+					t.Errorf("Session.EffectiveTime is %v from the target", d)
+				}
+			})
+		}
+	}
+	// the session's own bookkeeping, with no process involved
+	for _, target := range []time.Time{time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), {}, time.Now().AddDate(-500, 0, 0)} {
+		s := NewSession(target)
+		if d := s.EffectiveTime().Sub(target); d < 0 || d > 2*time.Second {
+			// Sub saturates too, so compare in seconds
+			if diff := s.EffectiveTime().Unix() - target.Unix(); diff < 0 || diff > 2 {
+				t.Errorf("Session.EffectiveTime for target %v is %d s off", target, diff)
+			}
+		}
+	}
+}
+
+// A tracked process that exits on its own is not a failure: Close, Err and Wait
+// must not report one. (Close used to return "parent process N exited
+// unexpectedly" after every normal exit.)
+func TestTrackedProcessExitingIsNotAnError(t *testing.T) {
+	needTool(t, "true")
+	s := NewSession(time.Now().Add(time.Hour), WithTracking())
+	cmd := exec.Command("true")
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.WaitPID(cmd.Process.Pid)
+	if err != nil || !ws.Exited() || ws.ExitStatus() != 0 {
+		t.Fatalf("WaitPID = %v, %v", ws, err)
+	}
+	for _, ct := range s.trackers {
+		if err := ct.Err(); err != nil {
+			t.Errorf("Err after a normal exit: %v", err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("Close after a normal exit: %v", err)
+	}
+}
+
+// Many Advances at once must add up: each reads the clock and writes the shifted
+// one, and two that both started from the same time used to lose one of them.
+func TestConcurrentAdvancesAddUp(t *testing.T) {
+	s := NewSession(time.Now().Add(time.Hour))
+	const goroutines, each = 8, 40
+	base := s.EffectiveTime()
+	began := time.Now()
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				if err := s.Advance(time.Hour); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	want := base.Add(goroutines * each * time.Hour).Add(time.Since(began))
+	if d := s.EffectiveTime().Sub(want); d < -2*time.Second || d > 2*time.Second {
+		t.Errorf("after %d concurrent Advance(1h) the clock is %v from where it should be (an Advance was lost)", goroutines*each, d)
+	}
+}
+
+// A process started while the clock is being moved must end up on the session's
+// clock, not on the one it was started with.
+func TestProcessStartedDuringSetTimeEndsUpOnTheSessionClock(t *testing.T) {
+	needTool(t, "date", "sleep")
+	exe, _ := os.Executable()
+	for _, mode := range []Mode{ModeVDSO, ModePreload} {
+		mode := mode
+		t.Run(mode.String(), func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), WithMode(mode))
+			t.Cleanup(func() { s.Close() }) //nolint:errcheck
+
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; !stop.Load(); i++ {
+					s.SetTime(time.Now().Add(time.Duration(2+i%5) * 24 * time.Hour)) //nolint:errcheck
+				}
+			}()
+			var procs []*exec.Cmd
+			for i := 0; i < 16; i++ {
+				cmd := exec.Command(exe, "-test.run=TestFaketimeHelper$", "-test.v")
+				cmd.Env = append(os.Environ(), helperEnv+"=1")
+				if mode == ModePreload {
+					cmd = exec.Command("sleep", "30")
+				}
+				if err := s.Start(cmd); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				procs = append(procs, cmd)
+			}
+			stop.Store(true)
+			wg.Wait()
+			t.Cleanup(func() {
+				for _, c := range procs {
+					c.Process.Kill() //nolint:errcheck
+					c.Wait()         //nolint:errcheck
+				}
+			})
+			// Every handle must agree with the session. (Reading a process's clock
+			// would need output; the handle records what it was last told.)
+			want := s.EffectiveTime()
+			s.mu.Lock()
+			handles := append([]*Handle(nil), s.handles...)
+			s.mu.Unlock()
+			for i, h := range handles {
+				h.mu.Lock()
+				got := h.effectiveTime()
+				h.mu.Unlock()
+				if d := got.Sub(want); d < -2*time.Second || d > 2*time.Second {
+					t.Errorf("handle %d is %v from the session's clock", i, d)
+				}
+			}
+		})
+	}
+}
+
+// A SetTime that cannot reach every process must still leave the session, the
+// shared preload clock and the processes it did reach on one clock.
+func TestPartialSetTimeFailureKeepsTheSessionConsistent(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	s := NewSession(time.Now().Add(time.Hour), WithModeFilter(func(p string) Mode {
+		if strings.HasSuffix(p, "sleep") && !strings.Contains(p, "sh") {
+			return ModePreload
+		}
+		return ModeVDSO
+	}))
+	t.Cleanup(func() { s.Close() }) //nolint:errcheck
+
+	// ptrace-faked, then execs: it loses its hooks, so it can no longer be reached.
+	lost := exec.Command("sh", "-c", "exec sleep 30")
+	if err := s.StartMode(lost, ModeVDSO); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lost.Process.Kill(); lost.Wait() }) //nolint:errcheck
+	waitFor(5*time.Second, func() bool { return strings.HasSuffix(readBinaryPath(lost.Process.Pid), "sleep") })
+
+	pre := exec.Command("sleep", "30")
+	if err := s.StartMode(pre, ModePreload); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pre.Process.Kill(); pre.Wait() }) //nolint:errcheck
+
+	target := time.Now().Add(5 * 24 * time.Hour)
+	err := s.SetTime(target)
+	if err == nil || !errors.Is(err, inject.ErrHooksLost) {
+		t.Fatalf("SetTime = %v, want an error wrapping ErrHooksLost for the process that exec'd", err)
+	}
+	if d := s.EffectiveTime().Sub(target); d < -2*time.Second || d > 2*time.Second {
+		t.Errorf("after a partial failure Session.EffectiveTime is %v from the requested time: the session and the processes it did reach disagree", d)
+	}
+	// and what the session says is what a new process gets
+	s.mu.Lock()
+	var preH *Handle
+	for _, h := range s.handles {
+		if h.pre != nil {
+			preH = h
+		}
+	}
+	s.mu.Unlock()
+	preH.mu.Lock()
+	got := preH.effectiveTime()
+	preH.mu.Unlock()
+	if d := got.Sub(target); d < -2*time.Second || d > 2*time.Second {
+		t.Errorf("the preload process is %v from the requested time", d)
+	}
+}
+
+// waitFor polls cond until it is true or the timeout passes.
+func waitFor(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return cond()
 }

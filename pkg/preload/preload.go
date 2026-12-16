@@ -183,8 +183,8 @@ func newHandle(parent string, init func(*Handle) error) (h *Handle, err error) {
 // SetTime sets the clock to target in advancing mode, taking effect for every
 // process using this Handle without stopping any of them.
 func (h *Handle) SetTime(target time.Time) error {
-	d := time.Until(target)
-	return h.write(int64(d/time.Second), int64(d%time.Second), trampoline.MaskEnabled)
+	sec, nsec := trampoline.Offset(target, time.Now())
+	return h.write(sec, nsec, trampoline.MaskEnabled)
 }
 
 // Freeze stops the clock at target: every read returns exactly target until

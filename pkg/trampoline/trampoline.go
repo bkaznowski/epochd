@@ -14,6 +14,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 //go:embed trampoline.bin
@@ -70,4 +71,18 @@ func DecodeState(b []byte) (offsetSec, offsetNsec int64, mask uint64, generation
 	mask = binary.LittleEndian.Uint64(b[16:])
 	generation = binary.LittleEndian.Uint32(b[24:])
 	return
+}
+
+// Offset returns the (sec, nsec) such that base + sec seconds + nsec nanoseconds
+// equals target, which is what the state struct holds in advancing mode. Each is
+// in (-1e9, 1e9) for nsec, and the stubs normalise the sum.
+//
+// It works in whole seconds and nanoseconds on purpose. Subtracting the two
+// times gives a time.Duration, which holds at most about 292 years either way and
+// silently saturates beyond that, so a target in the year 2500, or the zero
+// time.Time, used to get the wrong offset without any error.
+func Offset(target, base time.Time) (sec, nsec int64) {
+	sec = target.Unix() - base.Unix()
+	nsec = int64(target.Nanosecond()) - int64(base.Nanosecond())
+	return sec, nsec
 }

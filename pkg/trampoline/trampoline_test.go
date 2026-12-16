@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // trampolineELF is the linked ELF that trampoline.bin was flattened from. It is
@@ -221,5 +222,34 @@ func TestDecodeStateTooShort(t *testing.T) {
 	_, _, _, _, err := DecodeState(make([]byte, 16))
 	if err == nil {
 		t.Error("expected error for buffer shorter than StateSize, got nil")
+	}
+}
+
+// Offset must not go through a time.Duration, which saturates at about ±292 years.
+func TestOffsetDoesNotSaturate(t *testing.T) {
+	base := time.Unix(1_800_000_000, 250_000_000)
+	for _, tc := range []struct {
+		name   string
+		target time.Time
+	}{
+		{"now", base},
+		{"+1s", base.Add(time.Second)},
+		{"-1s", base.Add(-time.Second)},
+		{"+50y", base.AddDate(50, 0, 0)},
+		{"+400y", base.AddDate(400, 0, 0)},
+		{"year 9999", time.Date(9999, 12, 31, 23, 59, 59, 999_999_999, time.UTC)},
+		{"-400y", base.AddDate(-400, 0, 0)},
+		{"zero time", time.Time{}},
+		{"sub-second ahead", base.Add(1500 * time.Millisecond)},
+		{"sub-second behind", base.Add(-1500 * time.Millisecond)},
+	} {
+		sec, nsec := Offset(tc.target, base)
+		if nsec <= -1_000_000_000 || nsec >= 1_000_000_000 {
+			t.Errorf("%s: nsec %d out of range", tc.name, nsec)
+		}
+		got := time.Unix(base.Unix()+sec, int64(base.Nanosecond())+nsec)
+		if !got.Equal(tc.target) {
+			t.Errorf("%s: base + offset = %v, want %v (sec=%d nsec=%d)", tc.name, got, tc.target, sec, nsec)
+		}
 	}
 }

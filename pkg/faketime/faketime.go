@@ -17,6 +17,7 @@ import (
 	"github.com/bkaznowski/epochd/pkg/inject"
 	"github.com/bkaznowski/epochd/pkg/preload"
 	"github.com/bkaznowski/epochd/pkg/procmem"
+	"github.com/bkaznowski/epochd/pkg/trampoline"
 	"golang.org/x/sys/unix"
 )
 
@@ -42,13 +43,13 @@ type Handle struct {
 	mu sync.Mutex
 	// For advancing mode: fake_time = time.Now() + offset.
 	// For frozen mode: fake_time = frozenAt (constant).
-	offset   time.Duration
+	offset   shift
 	frozenAt time.Time
 	frozen   bool
 }
 
 func newAdvancingHandle(h *inject.Handle, target time.Time) *Handle {
-	return &Handle{h: h, offset: time.Until(target)}
+	return &Handle{h: h, offset: shiftTo(target)}
 }
 
 func newFrozenHandle(h *inject.Handle, target time.Time) *Handle {
@@ -59,7 +60,7 @@ func newPreloadHandle(pre *preload.Handle, pid int, target time.Time, frozen boo
 	if frozen {
 		return &Handle{pre: pre, pid: pid, frozenAt: target, frozen: true}
 	}
-	return &Handle{pre: pre, pid: pid, offset: time.Until(target)}
+	return &Handle{pre: pre, pid: pid, offset: shiftTo(target)}
 }
 
 // effectiveTime returns the fake time the process currently sees.
@@ -68,7 +69,7 @@ func (h *Handle) effectiveTime() time.Time {
 	if h.frozen {
 		return h.frozenAt
 	}
-	return time.Now().Add(h.offset)
+	return h.offset.at(time.Now())
 }
 
 // backend returns the vDSO injection handle currently behind h. Exec
@@ -294,7 +295,7 @@ func (h *Handle) SetTime(target time.Time) error {
 		return err
 	}
 	h.mu.Lock()
-	h.offset = time.Until(target)
+	h.offset = shiftTo(target)
 	h.frozenAt = time.Time{}
 	h.frozen = false
 	h.mu.Unlock()
@@ -315,7 +316,7 @@ func (h *Handle) Freeze(target time.Time) error {
 	}
 	h.mu.Lock()
 	h.frozenAt = target
-	h.offset = 0
+	h.offset = shift{}
 	h.frozen = true
 	h.mu.Unlock()
 	return nil
@@ -635,7 +636,7 @@ type Session struct {
 	cmds    []*exec.Cmd // commands added via Start; waited on by testing helpers
 	// For advancing mode: effective target = time.Now() + offset.
 	// For frozen mode: effective target = frozenAt (constant).
-	offset         time.Duration
+	offset         shift
 	frozenAt       time.Time
 	frozen         bool
 	tracking       bool
@@ -648,6 +649,16 @@ type Session struct {
 	pre            *preload.Handle // the one preload clock all of the session's preload processes share
 	trackers       []*ChildTracker
 	cmdWaiters     map[int]*cmdWaiter // lazily populated by WaitPID, keyed by pid
+
+	// opMu serialises whatever changes the session's clock or the set of processes
+	// it controls: SetTime, Freeze and Advance, and publishing a new process (see
+	// publish). Without it two SetTimes interleave and leave processes on different
+	// clocks, and a process started while one runs can miss it. Lock order: opMu,
+	// then mu.
+	opMu sync.Mutex
+	// gen counts changes to the session's clock (guarded by mu). A starter notes it
+	// before it starts a process and compares it when it publishes the process.
+	gen uint64
 }
 
 // cmdWaiter caches a single cmd.Wait() call's result behind a sync.Once, so
@@ -667,7 +678,7 @@ type cmdWaiter struct {
 // Pass WithMode(ModePreload) to fake the clock with LD_PRELOAD instead of
 // ptrace; see Mode for what that changes.
 func NewSession(target time.Time, opts ...SessionOption) *Session {
-	s := &Session{offset: time.Until(target)}
+	s := &Session{offset: shiftTo(target)}
 	for _, o := range opts {
 		o(s)
 	}
@@ -679,7 +690,7 @@ func (s *Session) effectiveTarget() time.Time {
 	if s.frozen {
 		return s.frozenAt
 	}
-	return time.Now().Add(s.offset)
+	return s.offset.at(time.Now())
 }
 
 // Start starts cmd and adds the resulting handle to the session. Whether cmd
@@ -732,6 +743,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 	mode := s.mode
 	modeFilter := s.modeFilter
 	auto := s.auto
+	gen0 := s.gen
 	s.mu.Unlock()
 
 	if fakeTimeFilter != nil && !fakeTimeFilter(cmd.Path) {
@@ -757,11 +769,10 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 			return err
 		}
 		h.path = cmd.Path
-		s.mu.Lock()
-		s.handles = append(s.handles, h)
-		s.cmds = append(s.cmds, cmd)
-		s.mu.Unlock()
-		return nil
+		return s.publish(gen0, cmd.Process.Pid, func() {
+			s.handles = append(s.handles, h)
+			s.cmds = append(s.cmds, cmd)
+		}, h.bring)
 	}
 
 	if trackingFilter != nil {
@@ -779,13 +790,12 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 		if err != nil {
 			return err
 		}
-		s.mu.Lock()
 		ct.Handle.path = cmd.Path
-		s.handles = append(s.handles, ct.Handle)
-		s.trackers = append(s.trackers, ct)
-		s.cmds = append(s.cmds, cmd)
-		s.mu.Unlock()
-		return nil
+		return s.publish(gen0, cmd.Process.Pid, func() {
+			s.handles = append(s.handles, ct.Handle)
+			s.trackers = append(s.trackers, ct)
+			s.cmds = append(s.cmds, cmd)
+		}, ct.bring)
 	}
 
 	var h *Handle
@@ -798,12 +808,57 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
 	h.path = cmd.Path
-	s.handles = append(s.handles, h)
-	s.cmds = append(s.cmds, cmd)
+	return s.publish(gen0, cmd.Process.Pid, func() {
+		s.handles = append(s.handles, h)
+		s.cmds = append(s.cmds, cmd)
+	}, h.bring)
+}
+
+// publish adds a process that has just been started or attached to the session
+// and makes sure it ends up on the session's current clock.
+//
+// The process was given the clock as it stood when the caller took its snapshot
+// (gen0 is the generation then). A SetTime, Freeze or Advance may have run since,
+// and since it could only reach the processes that were in the session when it
+// looked, it did not reach this one, which would stay on the old clock for good.
+// opMu keeps such an update from running between the add and the check: either it
+// finished before (the generation has moved, so the process is brought up to date
+// here) or it starts after (and the process is in the session for it).
+func (s *Session) publish(gen0 uint64, pid int, add func(), bring func(target time.Time, frozen bool) error) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	add()
+	moved := s.gen != gen0
+	target, frozen := s.effectiveTarget(), s.frozen
 	s.mu.Unlock()
+
+	if !moved {
+		return nil
+	}
+	if err := bring(target, frozen); err != nil {
+		return fmt.Errorf("faketime: process %d was started, but its clock could not be brought up to date with a change made while it started: %w", pid, err)
+	}
 	return nil
+}
+
+// bring puts a handle on the clock (target, frozen) without changing the
+// process's mode logic: used to catch a new process up with its session.
+func (h *Handle) bring(target time.Time, frozen bool) error {
+	if frozen {
+		return h.Freeze(target)
+	}
+	return h.SetTime(target)
+}
+
+// bring is Handle.bring for a tracked process and the children seen so far.
+func (c *ChildTracker) bring(target time.Time, frozen bool) error {
+	if frozen {
+		return c.Freeze(target)
+	}
+	return c.SetTime(target)
 }
 
 // Attach attaches to an already-running process and adds it to the session.
@@ -824,6 +879,7 @@ func (s *Session) Attach(pid int) error {
 	mode := s.mode
 	modeFilter := s.modeFilter
 	auto := s.auto
+	gen0 := s.gen
 	s.mu.Unlock()
 
 	var path string
@@ -862,12 +918,11 @@ func (s *Session) Attach(pid int) error {
 		if err != nil {
 			return err
 		}
-		s.mu.Lock()
 		ct.Handle.path = readBinaryPath(pid)
-		s.handles = append(s.handles, ct.Handle)
-		s.trackers = append(s.trackers, ct)
-		s.mu.Unlock()
-		return nil
+		return s.publish(gen0, pid, func() {
+			s.handles = append(s.handles, ct.Handle)
+			s.trackers = append(s.trackers, ct)
+		}, ct.bring)
 	}
 
 	var h *Handle
@@ -880,19 +935,32 @@ func (s *Session) Attach(pid int) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
 	h.path = readBinaryPath(pid)
-	s.handles = append(s.handles, h)
-	s.mu.Unlock()
-	return nil
+	return s.publish(gen0, pid, func() {
+		s.handles = append(s.handles, h)
+	}, h.bring)
 }
 
 // SetTime updates the fake time for all processes in the session concurrently.
-// Per-process errors are collected and returned joined; a partial failure leaves
-// successful handles at the new target.
+// Per-process errors are collected and returned joined, each naming the process.
+//
+// The session's own clock is moved to target whether or not every process could
+// be reached, so that it, the shared preload clock and every process that was
+// reached agree, and Session.EffectiveTime, Advance and later Starts build on the
+// time the processes are really on. The error lists the processes that were left
+// behind. A process that has gone is not an error: it is dropped.
+//
+// SetTime, Freeze and Advance run one at a time, and a process that is started or
+// attached while one runs is brought up to date before Start or Attach returns.
 func (s *Session) SetTime(target time.Time) error {
-	return s.applyAll(func(h *Handle) error { return h.SetTime(target) }, func(p *preload.Handle) error { return p.SetTime(target) }, func() {
-		s.offset = time.Until(target)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.setTimeLocked(target)
+}
+
+func (s *Session) setTimeLocked(target time.Time) error {
+	return s.applyAllLocked(func(h *Handle) error { return h.SetTime(target) }, func(p *preload.Handle) error { return p.SetTime(target) }, func() {
+		s.offset = shiftTo(target)
 		s.frozenAt = time.Time{}
 		s.frozen = false
 	})
@@ -900,9 +968,15 @@ func (s *Session) SetTime(target time.Time) error {
 
 // Freeze freezes the clock at target for all processes in the session concurrently.
 func (s *Session) Freeze(target time.Time) error {
-	return s.applyAll(func(h *Handle) error { return h.Freeze(target) }, func(p *preload.Handle) error { return p.Freeze(target) }, func() {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.freezeLocked(target)
+}
+
+func (s *Session) freezeLocked(target time.Time) error {
+	return s.applyAllLocked(func(h *Handle) error { return h.Freeze(target) }, func(p *preload.Handle) error { return p.Freeze(target) }, func() {
 		s.frozenAt = target
-		s.offset = 0
+		s.offset = shift{}
 		s.frozen = true
 	})
 }
@@ -912,14 +986,18 @@ func (s *Session) Freeze(target time.Time) error {
 // point shifts by d. The clock mode is preserved. All processes are updated
 // concurrently.
 func (s *Session) Advance(d time.Duration) error {
+	// Read the clock and write the shifted one as one step: two concurrent Advances
+	// would otherwise both start from the same time and one of them be lost.
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	frozen := s.frozen
 	target := s.effectiveTarget().Add(d)
 	s.mu.Unlock()
 	if frozen {
-		return s.Freeze(target)
+		return s.freezeLocked(target)
 	}
-	return s.SetTime(target)
+	return s.setTimeLocked(target)
 }
 
 // Reset snaps all processes back to the real clock.
@@ -1377,9 +1455,10 @@ func (c *ChildTracker) handleEvent(pid int, ws unix.WaitStatus) {
 			c.mu.Lock()
 			c.parentGone = true
 			c.parentExitWS = ws
-			if c.loopErr == nil {
-				c.loopErr = fmt.Errorf("faketime: parent process %d exited unexpectedly", pid)
-			}
+			// Not an error: the process finishing is how a tracked process normally
+			// ends, and Wait reports it. Err is for the loop itself failing (a
+			// re-injection after exec, a wait that went wrong). Recording it here made
+			// every Session.Close after a normal exit return an error.
 			c.mu.Unlock()
 			close(c.parentExitCh)
 		}
@@ -1559,16 +1638,17 @@ func (c *ChildTracker) cleanup() {
 	c.tracer.Close()
 }
 
-// applyAll calls fn on every handle concurrently, writes the session's shared
-// preload clock with clock if there is one, and then, if no errors occurred,
-// calls updateState under the session lock to commit the new state.
+// applyAllLocked calls fn on every handle concurrently, writes the session's shared
+// preload clock with clock if there is one, and then calls updateState under the
+// session lock to commit the new state, whether or not every process was reached.
 //
 // A process that has gone is not an error: its handle is dropped and the update
 // goes on without it. That is decided by looking at the process, not only at the
 // error, because what a write to a dead process reports depends on whether it is
 // a zombie waiting to be reaped, a recycled pid or already gone. Every other
 // per-handle error is joined and returned, naming the pid and the program.
-func (s *Session) applyAll(fn func(*Handle) error, clock func(*preload.Handle) error, updateState func()) error {
+// The caller holds opMu.
+func (s *Session) applyAllLocked(fn func(*Handle) error, clock func(*preload.Handle) error, updateState func()) error {
 	s.mu.Lock()
 	primary := make([]*Handle, len(s.handles))
 	copy(primary, s.handles)
@@ -1651,12 +1731,18 @@ func (s *Session) applyAll(fn func(*Handle) error, clock func(*preload.Handle) e
 		}
 	}
 
+	// The session's own clock is committed even when some process could not be
+	// reached. It has to agree with the shared preload clock, which was written
+	// above, and with every process that was reached, or the next Advance or Start
+	// would build on a time nothing is on. The error says who was missed.
+	s.mu.Lock()
+	updateState()
+	s.gen++
+	s.mu.Unlock()
+
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("faketime: applyAll: %w", err)
 	}
-	s.mu.Lock()
-	updateState()
-	s.mu.Unlock()
 	return nil
 }
 
@@ -1816,4 +1902,22 @@ func (m Mode) constName() string {
 		return "ModePreloadEnv"
 	}
 	return m.String()
+}
+
+// shift is how far a clock is from the real one, as whole seconds and nanoseconds.
+// It is deliberately not a time.Duration: that holds at most about 292 years in
+// either direction and saturates silently, so a target in the year 2500 (or the
+// zero time.Time) would have been given the wrong offset.
+type shift struct{ sec, nsec int64 }
+
+// shiftTo is the shift that makes the real clock read target right now.
+func shiftTo(target time.Time) shift {
+	sec, nsec := trampoline.Offset(target, time.Now())
+	return shift{sec, nsec}
+}
+
+// at returns what a clock this far from the real one reads when the real one
+// reads now. time.Unix accepts a nanosecond count outside [0, 1e9).
+func (s shift) at(now time.Time) time.Time {
+	return time.Unix(now.Unix()+s.sec, int64(now.Nanosecond())+s.nsec)
 }

@@ -652,13 +652,12 @@ func (h *Handle) verifyTrampoline() error {
 	return nil
 }
 
-// diffSecNsec returns the (sec, nsec) such that base + (sec·s + nsec·ns) ≈ target.
-// nsec is always in (-1e9, 1e9); the trampoline normalises it to [0, 1e9).
+// diffSecNsec returns the (sec, nsec) such that base + (sec·s + nsec·ns) = target.
+// nsec is in (-1e9, 1e9); the trampoline normalises it to [0, 1e9). It does not go
+// through a time.Duration, which saturates at about ±292 years (see
+// trampoline.Offset).
 func diffSecNsec(target, base time.Time) (sec, nsec int64) {
-	d := target.Sub(base)
-	sec = int64(d / time.Second)
-	nsec = int64(d % time.Second)
-	return
+	return trampoline.Offset(target, base)
 }
 
 // ---------------------------------------------------------------------------

@@ -1743,3 +1743,36 @@ func TestHandlePodEventFrozenMode(t *testing.T) {
 		t.Error("expected freeze=true on re-injection of frozen timeshift")
 	}
 }
+
+// An advancing timeshift keeps its offset in a time.Duration, which saturates at
+// about ±292 years. A time beyond that is refused with a clear error rather than
+// being listed (and advanced) with the wrong time; a frozen one holds an absolute
+// instant and has no such limit.
+func TestHTTPRejectsAdvancingTimeBeyondWhatCanBeTracked(t *testing.T) {
+	pod := makePod("web-1", "default", "10.0.0.1", "containerd://aabbcc112233")
+	ctrl, _ := newTestController(t, pod)
+	mux := ctrl.routes()
+
+	far := time.Date(2600, 1, 1, 0, 0, 0, 0, time.UTC)
+	w := doRequest(t, mux, http.MethodPost, "/timeshifts", api.CreateTimeshiftRequest{
+		Namespace: "default", LabelSelector: "app=web-1", Time: far.Format(time.RFC3339),
+	})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "280 years") {
+		t.Fatalf("advancing +%d years: got %d %s, want 400 naming the limit", far.Year()-time.Now().Year(), w.Code, w.Body.String())
+	}
+
+	w = doRequest(t, mux, http.MethodPost, "/timeshifts", api.CreateTimeshiftRequest{
+		Namespace: "default", LabelSelector: "app=web-1", Time: far.Format(time.RFC3339), Freeze: true,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("a frozen timeshift at the same time: got %d %s, want 201", w.Code, w.Body.String())
+	}
+	var created api.TimeshiftResponse
+	decodeResponse(t, w, &created)
+
+	// and an update of an existing one is checked the same way
+	w = doRequest(t, mux, http.MethodPatch, "/timeshifts/"+created.ID, api.UpdateTimeshiftRequest{Time: far.Format(time.RFC3339)})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("advancing update beyond the limit: got %d, want 400", w.Code)
+	}
+}

@@ -69,7 +69,7 @@ func TestTrackedShellForksAndExecsDate(t *testing.T) {
 		t.Errorf("the exec'd date printed %d, want ~%d: it was not re-injected after its exec", got, target.Unix())
 	}
 	for _, ct := range s.trackers {
-		if err := ct.Err(); err != nil && !strings.Contains(err.Error(), "exited unexpectedly") {
+		if err := ct.Err(); err != nil {
 			t.Errorf("tracker error: %v", err)
 		}
 	}

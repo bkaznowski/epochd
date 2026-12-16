@@ -158,15 +158,15 @@ func cmdRun(args []string) error {
 	}
 
 	// For the tracking case: run the watch loop in the background while the
-	// parent process runs. injectOffset captures the advancing offset at the
-	// moment of injection so re-injections after exec() use the correct
-	// effective fake time rather than the original snapshot.
+	// parent process runs. injectedAt records the moment of injection, so that
+	// re-injections after exec() use the correct effective fake time rather than
+	// the original snapshot.
 	done := make(chan struct{})
 	watchDone := make(chan error, 1)
 	if *track {
-		injectOffset := time.Until(target)
+		injectedAt := time.Now()
 		go func() {
-			watchDone <- runWatchLoop(tr, pid, h, target, injectOffset, *freeze, done)
+			watchDone <- runWatchLoop(tr, pid, h, target, injectedAt, *freeze, done)
 		}()
 	} else {
 		close(done)
@@ -305,7 +305,8 @@ func warnIfNeverLoaded(w io.Writer, h *preload.Handle, command string) {
 //
 // For execs: the process is fully re-injected (new mmap, new trampoline, new
 // vDSO patch) before user code runs. effectiveTarget for advancing mode is
-// time.Now().Add(injectOffset) so the fake clock continues smoothly.
+// target.Add(time.Since(injectedAt)) so the fake clock continues smoothly (and a
+// far-away target is not squeezed through a time.Duration).
 //
 // Runs until done is closed or ECHILD is received.
 func runWatchLoop(
@@ -313,7 +314,7 @@ func runWatchLoop(
 	parentPID int,
 	parentIH *inject.Handle,
 	target time.Time,
-	injectOffset time.Duration,
+	injectedAt time.Time,
 	frozen bool,
 	done <-chan struct{},
 ) error {
@@ -395,7 +396,7 @@ func runWatchLoop(
 				effectiveTarget = target
 			} else {
 				// Advancing: current fake time = time.Now() + original offset.
-				effectiveTarget = time.Now().Add(injectOffset)
+				effectiveTarget = target.Add(time.Since(injectedAt))
 			}
 
 			var newIH *inject.Handle
