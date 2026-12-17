@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -712,6 +713,17 @@ func findNearbyGap(pid int, near uintptr) (uintptr, error) {
 // minAddr, so a caller whose first choice turned out to be taken can ask for
 // the next one.
 func findNearbyGapFrom(pid int, near, minAddr uintptr) (uintptr, error) {
+	f, err := os.Open(fmt.Sprintf("/proc/%d/maps", pid))
+	if err != nil {
+		return 0, fmt.Errorf("findNearbyGap: open maps: %w", err)
+	}
+	defer f.Close()
+	return gapInMaps(f, pid, near, minAddr)
+}
+
+// gapInMaps is findNearbyGapFrom on the text of a maps file, which is what the fuzz
+// test feeds it. pid is used only in the error message.
+func gapInMaps(maps io.Reader, pid int, near, minAddr uintptr) (uintptr, error) {
 	const window = uintptr(1 << 31) // 2 GB search radius
 
 	// Compute lo/hi with underflow/overflow protection.
@@ -727,15 +739,9 @@ func findNearbyGapFrom(pid int, near, minAddr uintptr) (uintptr, error) {
 		hi = ^uintptr(0) - pageSize // unsigned overflow — clamp near top
 	}
 
-	f, err := os.Open(fmt.Sprintf("/proc/%d/maps", pid))
-	if err != nil {
-		return 0, fmt.Errorf("findNearbyGap: open maps: %w", err)
-	}
-	defer f.Close()
-
 	// Walk the sorted map entries and search each gap between consecutive spans.
 	prev := lo
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(maps)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
 		if len(fields) < 1 {
@@ -767,10 +773,10 @@ func findNearbyGapFrom(pid int, near, minAddr uintptr) (uintptr, error) {
 		if gapEnd > hi {
 			gapEnd = hi
 		}
-		// Align gapStart up to a page boundary.
-		gapStart = (gapStart + pageSize - 1) &^ (pageSize - 1)
-		if gapStart+pageSize <= gapEnd {
-			return gapStart, nil
+		// Align gapStart up to a page boundary. A real maps file is sorted, but a line out of
+		// order (or an address too large to parse) must not turn into a wrapped-around result.
+		if aligned, ok := alignUp(gapStart); ok && aligned >= lo && aligned+pageSize > aligned && aligned+pageSize <= gapEnd {
+			return aligned, nil
 		}
 
 		if e > prev {
@@ -786,12 +792,18 @@ func findNearbyGapFrom(pid int, near, minAddr uintptr) (uintptr, error) {
 	if gapStart < lo {
 		gapStart = lo
 	}
-	gapStart = (gapStart + pageSize - 1) &^ (pageSize - 1)
-	if gapStart >= lo && gapStart+pageSize <= hi {
-		return gapStart, nil
+	if aligned, ok := alignUp(gapStart); ok && aligned >= lo && aligned+pageSize > aligned && aligned+pageSize <= hi {
+		return aligned, nil
 	}
 
 	return 0, fmt.Errorf("findNearbyGap: no free page within ±2 GB of 0x%x in pid %d", near, pid)
+}
+
+// alignUp rounds x up to a page boundary; ok is false if that would wrap past the top of
+// the address space.
+func alignUp(x uintptr) (aligned uintptr, ok bool) {
+	aligned = (x + pageSize - 1) &^ (pageSize - 1)
+	return aligned, aligned >= x
 }
 
 func parseHexAddr(s string) uintptr {
