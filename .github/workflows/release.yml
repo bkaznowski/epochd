@@ -42,6 +42,9 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Holds the deploy key that may push to main, and asks the owner to approve each run
+    # (a dry run too) before the job gets it.
+    environment: release
     permissions:
       contents: write # push the tags and the follow-up commit, create releases
       actions: read   # read the CI results for this commit
@@ -58,6 +61,31 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+
+      # main only accepts pull requests (a repository ruleset), and the one thing that must
+      # push to it directly is this workflow: the bump commit and both tags. The Actions bot
+      # cannot be a bypass actor on a personal repository, so the push is made with a
+      # write deploy key that the ruleset lets through. The key lives in the `release`
+      # environment and is used for nothing else.
+      #
+      # The connection is pinned: GitHub's published host key, and a post-quantum hybrid
+      # key exchange only (ML-KEM, or sntrup761 on an older OpenSSH), so it fails rather than
+      # fall back to a classical one. The key pair itself is Ed25519: OpenSSH has no
+      # post-quantum user keys and GitHub accepts none.
+      - name: Prepare the SSH push
+        env:
+          DEPLOY_KEY: ${{ secrets.RELEASE_DEPLOY_KEY }}
+        run: |
+          dir="$RUNNER_TEMP/ssh"
+          install -d -m 700 "$dir"
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$dir/id")
+          # From https://api.github.com/meta (ssh_keys).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$dir/known_hosts"
+          ssh_cmd="ssh -i $dir/id -o IdentitiesOnly=yes -o UserKnownHostsFile=$dir/known_hosts -o StrictHostKeyChecking=yes -o KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com"
+          echo "GIT_SSH_COMMAND=$ssh_cmd" >> "$GITHUB_ENV"
+          git remote set-url --push origin "git@github.com:${GITHUB_REPOSITORY}.git"
+          # Show which key exchange was negotiated, and that the key is accepted.
+          $ssh_cmd -v -T git@github.com 2>&1 | grep -E "kex: algorithm|successfully authenticated" || true
 
       # Both tags present: an earlier run published them and stopped before the
       # release pages. One present: someone made a tag by hand; do not guess.
@@ -151,6 +179,10 @@ jobs:
             "HEAD:refs/heads/main" \
             "refs/tags/$VERSION" \
             "refs/tags/pkg/faketime/$VERSION"
+
+      - name: Remove the deploy key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"
 
       # Safe to repeat: a page that exists is left alone.
       - name: Create GitHub releases
