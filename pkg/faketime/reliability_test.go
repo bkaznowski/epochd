@@ -97,6 +97,11 @@ type lineReader struct {
 	mu   sync.Mutex
 	last string
 	n    int
+	// watch, if set, is tried on every line read after it was set; matched records that
+	// one satisfied it. Unlike latest it cannot miss a line that was overwritten before
+	// the caller looked.
+	watch   func(clockLine) bool
+	matched bool
 }
 
 func (l *lineReader) run(r interface{ Read([]byte) (int, error) }) {
@@ -104,8 +109,27 @@ func (l *lineReader) run(r interface{ Read([]byte) (int, error) }) {
 	for sc.Scan() {
 		l.mu.Lock()
 		l.last, l.n = sc.Text(), l.n+1
+		if l.watch != nil && !l.matched {
+			if c, ok := parseClockLine(l.last); ok && l.watch(c) {
+				l.matched = true
+			}
+		}
 		l.mu.Unlock()
 	}
+}
+
+// expect starts watching for a line that satisfies pred; lines read before it was called
+// do not count. sawExpected reports whether one has been seen since.
+func (l *lineReader) expect(pred func(clockLine) bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.watch, l.matched = pred, false
+}
+
+func (l *lineReader) sawExpected() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.matched
 }
 
 func (l *lineReader) latest() (clockLine, bool) {
@@ -587,21 +611,22 @@ func TestReliabilityAttachManyThreads(t *testing.T) {
 			for i := 0; i < 200; i++ {
 				s.SetTime(time.Now().Add(time.Duration(2+i%3) * 24 * time.Hour)) //nolint:errcheck
 			}
-			s.SetTime(target) //nolint:errcheck
-			// The threads spin, so on a small machine the thread that prints is starved and
-			// its latest line can be arbitrarily old: wait for two new ones.
-			lr.mu.Lock()
-			n0 := lr.n
-			lr.mu.Unlock()
-			if !waitFor(90*time.Second, func() bool { lr.mu.Lock(); defer lr.mu.Unlock(); return lr.n >= n0+2 }) {
-				t.Fatalf("the process printed nothing new after the clock was set")
+			// The last value is one no hammer step used, so a line near it can only have been
+			// printed after that SetTime took effect. Checking the newest line read is not
+			// enough: the threads spin, so on a small machine the printing thread is starved
+			// and lines printed earlier are still waiting in the pipe, and that read the
+			// last hammer step (3 days ahead) as a failure.
+			final := time.Now().Add(10 * 24 * time.Hour)
+			lr.expect(func(l clockLine) bool { d := l.r - final.Unix(); return d >= -3 && d <= 3 })
+			if err := s.SetTime(final); err != nil {
+				t.Fatalf("SetTime: %v", err)
+			}
+			if !waitFor(90*time.Second, lr.sawExpected) {
+				l, _ := lr.latest()
+				t.Fatalf("no line showed the final time (10 days ahead); the newest is %+d s from the first target", l.r-target.Unix())
 			}
 			if processState(cmd.Process.Pid) == 'Z' || syscall.Kill(cmd.Process.Pid, 0) != nil {
 				t.Fatalf("the target died")
-			}
-			l, _ := lr.latest()
-			if d := l.r - target.Unix(); d < -3 || d > 3 {
-				t.Errorf("clock is %+d s from the target", d)
 			}
 		})
 	}
