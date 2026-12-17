@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && amd64
 
 package diag
 
@@ -283,7 +283,7 @@ func waitFor(cmd *exec.Cmd, timeout time.Duration) error {
 		return err
 	case <-time.After(timeout):
 		cmd.Process.Kill() //nolint:errcheck
-		<-done
+		_ = <-done         // the kill ends the wait; the probe is reported as timed out
 		return fmt.Errorf("timed out after %s", timeout)
 	}
 }
