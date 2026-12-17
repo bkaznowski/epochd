@@ -65,7 +65,7 @@ election) and 31 (validating webhook) are not implemented; see `TODO.md` and `FU
 - **Build constraint on most files**: `//go:build linux` — the vDSO hook is Linux x86-64 only. `pkg/api`, `pkg/sdk`, `pkg/agentclient`, `pkg/agentpb`, and `test/targets/clockprinter` have no build tag (cross-platform).
 - **No CGo anywhere.** The trampoline and the preload library are committed binaries (built from C in Docker, see `pkg/trampoline/src/build.sh` and `pkg/preload/lib/build.sh`); `go build` needs no C toolchain.
 - **Cross-compile from Windows/Mac**: `GOOS=linux GOARCH=amd64 go build ./...` works fine; the `//go:build linux` tag is for runtime, not the host.
-- **golangci-lint**: configured in `.golangci.yml`; CI uses `install-mode: goinstall` so the linter is built with the project's own Go version (avoids version mismatch rejections from older pre-built linter binaries).
+- **golangci-lint**: configured in `.golangci.yml`; CI uses the prebuilt golangci-lint v2 binary (built with a recent Go).
 
 ---
 
@@ -819,7 +819,7 @@ docker run --rm \
   --cap-add SYS_PTRACE \
   --security-opt seccomp=unconfined \
   -v "$(pwd):/workspace" -w /workspace \
-  golang:1.26-alpine \
+  golang:1.27-alpine \
   go test ./... -count=1
 ```
 

@@ -191,7 +191,7 @@ docker run --rm \
   --cap-add SYS_PTRACE \
   --security-opt seccomp=unconfined \
   -v "$(pwd):/workspace" -w /workspace \
-  golang:1.26-alpine \
+  golang:1.27-alpine \
   go test ./... -count=1
 ```
 
