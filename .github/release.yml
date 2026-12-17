@@ -1,0 +1,26 @@
+# How GitHub groups the notes it generates for a release page (the release workflow
+# creates both pages with --generate-notes). The notes list merged pull requests, by
+# label; commits pushed straight to main appear only in the "Full Changelog" compare link.
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: Fixes
+      labels:
+        - bug
+    - title: Features
+      labels:
+        - enhancement
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Dependencies
+      labels:
+        - dependencies
+        - github_actions
+        - docker
+        - go
+    - title: Other changes
+      labels:
+        - "*"
