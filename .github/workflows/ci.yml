@@ -131,10 +131,6 @@ jobs:
           for pid in $(jobs -p); do wait "$pid" || fail=1; done
           exit $fail
 
-  # Merges the two modules' profiles and drops files that are not worth measuring; the
-  # list, with the reason for each, is in scripts/coverage.sh. It needs only the
-  # profiles and the source, not a full toolchain cache.
-
       - name: Save the Go cache
         if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
         uses: ./.github/actions/go-cache
@@ -142,6 +138,46 @@ jobs:
           name: vet
           mode: save
 
+  # The tests above run on Ubuntu, glibc only. This runs the pkg/faketime tests inside
+  # other userlands on the same runner (so the same kernel): Alpine, whose musl libc
+  # takes the LD_PRELOAD library and the vDSO patch down different paths, and Debian
+  # bookworm, an older glibc. The image tag follows the Go version in go.mod. The
+  # container is given ptrace by hand, as the tracer needs it.
+  test-distros:
+    name: Test on ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Alpine (musl)
+            variant: alpine
+            setup: apk add -q --no-cache gcc musl-dev
+          - name: Debian bookworm (glibc 2.36)
+            variant: bookworm
+            setup: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Test pkg/faketime
+        env:
+          VARIANT: ${{ matrix.variant }}
+          SETUP: ${{ matrix.setup }}
+        run: |
+          go_version=$(awk '/^go /{print $2}' go.mod)
+          # The source is mounted read-only and copied, so the tests cannot dirty the checkout.
+          docker run --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
+            -e SETUP -v "$PWD:/src:ro" "golang:${go_version}-${VARIANT}" sh -c '
+              set -e
+              eval "$SETUP"
+              cp -a /src /w
+              cd /w/pkg/faketime
+              go test ./... -count=1 -timeout=10m'
+
+  # Merges the two modules' profiles and drops files that are not worth measuring; the
+  # list, with the reason for each, is in scripts/coverage.sh. It needs only the
+  # profiles and the source, not a full toolchain cache.
   coverage:
     name: Coverage
     needs: [test, test-faketime]

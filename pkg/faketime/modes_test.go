@@ -23,27 +23,40 @@ import (
 	"github.com/bkaznowski/epochd/pkg/procmem"
 )
 
+// epochPrinter returns a dynamic program that prints the Unix time, and the arguments to
+// run it with. It is `date` where that is a program of its own. Where date is an applet of
+// a multi-call binary (busybox, or coreutils on Alpine) the applet is chosen by argv[0],
+// which the static launcher does not pass on, so a small C program stands in.
+func epochPrinter(t *testing.T) (string, []string) {
+	t.Helper()
+	if date, err := exec.LookPath("date"); err == nil {
+		if real, err := filepath.EvalSymlinks(date); err == nil && filepath.Base(real) == "date" {
+			return date, []string{"-u", "+%s"}
+		}
+	}
+	return buildC(t, "epoch", `#include <stdio.h>
+#include <time.h>
+int main(void) { printf("%ld\n", (long)time(NULL)); return 0; }
+`), nil
+}
+
 // A statically linked launcher that execs a dynamic program (a Python .pex is the
 // real-world case): the launcher cannot load the library, the program it execs can.
 func TestStaticLauncherNeedsPreloadEnv(t *testing.T) {
-	needTool(t, "date")
-	date, err := exec.LookPath("date")
-	if err != nil {
-		t.Fatal(err)
-	}
-	launcher := elftest.Static(t, date)
+	prog, progArgs := epochPrinter(t)
+	launcher := elftest.Static(t, prog)
 	target := time.Now().Add(48 * time.Hour)
 
 	s := NewSession(target)
 	t.Cleanup(func() { s.Close() }) //nolint:errcheck
 
 	// ModePreload looks at the launcher, finds it static, and refuses.
-	if err := s.StartMode(exec.Command(launcher, "-u", "+%s"), ModePreload); !errors.Is(err, preload.ErrNotInterposable) {
+	if err := s.StartMode(exec.Command(launcher, progArgs...), ModePreload); !errors.Is(err, preload.ErrNotInterposable) {
 		t.Fatalf("ModePreload on a static launcher: got %v, want ErrNotInterposable", err)
 	}
 
 	// ModePreloadEnv sets the environment and lets the exec'd date load the library.
-	cmd := exec.Command(launcher, "-u", "+%s")
+	cmd := exec.Command(launcher, progArgs...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := s.StartMode(cmd, ModePreloadEnv); err != nil {
@@ -83,14 +96,13 @@ func TestPreloadEnvOnPlainStaticProgramIsVisibleAsUnattached(t *testing.T) {
 // The lenient auto mode sends a static launcher to ModePreloadEnv by itself, and
 // the strict one sends it to ptrace.
 func TestAutoModeLenientRunsStaticLauncher(t *testing.T) {
-	needTool(t, "date")
-	date, _ := exec.LookPath("date")
-	launcher := elftest.Static(t, date)
+	prog, progArgs := epochPrinter(t)
+	launcher := elftest.Static(t, prog)
 	target := time.Now().Add(72 * time.Hour)
 
 	s := NewSession(target, WithAutoModeLenient())
 	t.Cleanup(func() { s.Close() }) //nolint:errcheck
-	cmd := exec.Command(launcher, "-u", "+%s")
+	cmd := exec.Command(launcher, progArgs...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := s.Start(cmd); err != nil {
@@ -229,6 +241,14 @@ func TestSetTimeSkipsProcessThatHasExited(t *testing.T) {
 	}
 }
 
+func execedSleep(pid int) bool {
+	if strings.HasSuffix(readBinaryPath(pid), "sleep") {
+		return true
+	}
+	comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	return strings.TrimSpace(string(comm)) == "sleep"
+}
+
 // When a process has exec'd and lost its hooks, the error has to say which one.
 func TestApplyAllErrorNamesTheProcess(t *testing.T) {
 	needTool(t, "sh", "sleep")
@@ -239,8 +259,11 @@ func TestApplyAllErrorNamesTheProcess(t *testing.T) {
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
 
+	// On a system whose sleep is an applet of one multi-call binary (Alpine's busybox or
+	// coreutils) the executable is that binary, so the name the shell exec'd is read from
+	// comm as well: the kernel takes it from the path given to execve.
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.HasSuffix(readBinaryPath(cmd.Process.Pid), "sleep") {
+	for !execedSleep(cmd.Process.Pid) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the shell never exec'd sleep (exe = %q)", readBinaryPath(cmd.Process.Pid))
 		}
