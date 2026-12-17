@@ -459,6 +459,14 @@ next sweep reaches it.
 
 ---
 
+## Debugging
+
+See [DEBUGGING.md](DEBUGGING.md): how to tell which mode a process is in and whether it is
+faked, the `EPOCHD_PTRACE_DEBUG` trace of the ptrace detach path, `LOG_LEVEL` for the
+controller and agent, the common failures and their causes (ptrace refused, binaries
+`LD_PRELOAD` cannot affect, absolute deadlines in vDSO mode, processes left stopped), how to
+isolate a problem with `test/ptrace-probe`, and what to include in a bug report.
+
 ## The trampoline
 
 ### Source: `pkg/trampoline/src/trampoline.c`
