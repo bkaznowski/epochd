@@ -103,11 +103,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      contents: read
+      pages: write # configure-pages
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -196,6 +193,23 @@ jobs:
         with:
           path: pages
 
+  # Deploying is a job of its own, after the one that uploads the pages artifact. Run in
+  # the same job, deploy-pages looks the artifact up about a second after it was
+  # finalized and intermittently fails with "No artifacts named github-pages were found"
+  # (it has failed three times on main); the gap between jobs is what GitHub's own
+  # Pages starter workflow relies on.
+  coverage-pages-deploy:
+    name: Deploy coverage pages
+    needs: coverage-pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
