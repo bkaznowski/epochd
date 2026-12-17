@@ -1,6 +1,6 @@
 module github.com/bkaznowski/epochd/pkg/faketime
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/bkaznowski/epochd v0.9.3

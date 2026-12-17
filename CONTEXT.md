@@ -56,7 +56,7 @@ election) and 31 (validating webhook) are not implemented; see `TODO.md` and `FU
 ## Module and build facts
 
 - **Module**: `github.com/bkaznowski/epochd`
-- **Go version**: `go 1.26.4` (in go.mod)
+- **Go version**: `go 1.26.0` in go.mod is the oldest release the code builds with (what gRPC, client-go and x/sys need); CI tests on the latest release and, in the "Test (minimum Go)" job, on that one.
 - **Direct dependencies** (exact versions in `go.mod`, kept current by Dependabot):
   - `golang.org/x/sys` — ptrace, `process_vm_readv/writev`, `MAP_FIXED_NOREPLACE`
   - `google.golang.org/grpc` — controller→agent gRPC transport
@@ -884,7 +884,7 @@ agent restart).
 
 ```
 epochd/
-├── go.mod                                     # module epochd, go 1.26.4
+├── go.mod                                     # module epochd, go 1.26.0
 ├── go.sum
 ├── buf.gen.yaml                               # bufbuild/buf remote plugin config (proto regen)
 ├── buf.yaml                                   # bufbuild/buf module config (proto regen)

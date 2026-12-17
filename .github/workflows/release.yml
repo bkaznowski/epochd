@@ -60,7 +60,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version: stable
 
       # main only accepts pull requests (a repository ruleset), and the one thing that must
       # push to it directly is this workflow: the bump commit and both tags. The Actions bot
