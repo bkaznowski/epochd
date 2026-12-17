@@ -5,7 +5,7 @@ AGENT_IMAGE          := epochd-agent:$(IMAGE_TAG)
 CONTROLLER_IMAGE     := epochd-controller:$(IMAGE_TAG)
 CLOCKPRINTER_IMAGE   := epochd-clockprinter:$(IMAGE_TAG)
 
-.PHONY: check-deps cluster delete-cluster images load deploy secret e2e \
+.PHONY: coverage check-deps cluster delete-cluster images load deploy secret e2e \
         test-integration _integration-inner kind-up-test kind-down-test
 
 # kubectl context flags for the secret target; empty means the current context.
@@ -133,3 +133,14 @@ test-integration: check-deps
 	$(MAKE) kind-up-test
 	$(MAKE) _integration-inner || ($(MAKE) kind-down-test; exit 1)
 	$(MAKE) kind-down-test
+
+# Test coverage of both modules, merged and filtered the way CI reports it (see
+# scripts/coverage.sh). pkg/faketime's tests need Linux on amd64 and ptrace. The result
+# is in coverage-out/: coverage-summary.md, and coverage-root.out / coverage-faketime.out
+# for `go tool cover -html=...`.
+coverage:
+	go test ./... -count=1 -coverprofile=coverage-root.out -covermode=atomic
+	cd pkg/faketime && go test ./... -count=1 -coverprofile=coverage-faketime.out -covermode=atomic \
+		-coverpkg="$$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)"
+	bash scripts/coverage.sh coverage-root.out pkg/faketime/coverage-faketime.out coverage-out
+	cat coverage-out/coverage-summary.md

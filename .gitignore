@@ -20,3 +20,6 @@ dist/
 
 # Test cache (go test -count=1 bypasses this anyway)
 /testcache/
+
+# Merged coverage output (make coverage)
+/coverage-out/

@@ -35,9 +35,14 @@ jobs:
       - name: Test (root module)
         run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-root.out -covermode=atomic
 
+      # -coverpkg: these tests drive pkg/inject, pkg/procmem and pkg/preload much harder
+      # than those packages' own tests do, so they are measured here too and the two
+      # profiles are merged below (scripts/coverage.sh).
       - name: Test (pkg/faketime module)
         working-directory: pkg/faketime
-        run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic
+        run: |
+          coverpkg=$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)
+          go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
 
       # pkg/faketime has a hand-written stub for every platform but Linux on amd64,
       # so that code which builds on this runner also builds on a developer's Mac or on
@@ -51,41 +56,24 @@ jobs:
             GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
           done
 
+      # Merges the two modules' profiles and drops files that are not worth measuring;
+      # the list, with the reason for each, is in scripts/coverage.sh.
       - name: Coverage summary
         run: |
-          # ---------------------------------------------------------------------------
-          # Coverage exclusions — add one entry per generated/vendored package.
-          # Each entry is a path substring matched against the coverage profile lines.
-          # ---------------------------------------------------------------------------
-          exclude_patterns=(
-            '/agentpb/'        # protoc-generated gRPC stubs (agent.pb.go, agent_grpc.pb.go)
-            '/test/targets/'   # integration-test helper binaries — no unit tests by design
-          )
-          # Build grep -e flags from the list and filter the raw profile.
-          grep_args=()
-          for pat in "${exclude_patterns[@]}"; do grep_args+=(-e "$pat"); done
-          grep -v "${grep_args[@]}" coverage-root.out > coverage-root-filtered.out
+          total=$(bash scripts/coverage.sh coverage-root.out pkg/faketime/coverage-faketime.out coverage-out)
           {
-            echo "## Test coverage"
+            echo "## Test coverage: ${total}%"
             echo ""
-            echo "### Root module (generated proto files excluded)"
-            echo '```'
-            go tool cover -func=coverage-root-filtered.out
-            echo '```'
+            echo "Both modules combined; each package counts the tests of both. Files that are generated, test support or entry-point wiring are excluded (see scripts/coverage.sh)."
             echo ""
-            echo "### pkg/faketime"
-            echo '```'
-            (cd pkg/faketime && go tool cover -func=coverage-faketime.out)
-            echo '```'
+            cat coverage-out/coverage-summary.md
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
-          path: |
-            coverage-root-filtered.out
-            pkg/faketime/coverage-faketime.out
+          path: coverage-out/
 
   lint:
     name: Lint
@@ -131,6 +119,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: coverage
+          path: coverage-out
 
       - name: Build pages
         run: |
@@ -139,13 +128,13 @@ jobs:
           # Preserve the existing docs site at the root.
           cp -r docs/. pages/
 
-          # Per-module HTML coverage reports (proto-generated files excluded from root).
-          go tool cover -html=coverage-root-filtered.out -o pages/coverage/root.html
+          # Per-module HTML coverage reports (both modules' tests counted, excluded files left out).
+          go tool cover -html=coverage-out/coverage-root.out -o pages/coverage/root.html
           # pkg/faketime is a separate module; go tool cover must run inside it.
-          (cd pkg/faketime && go tool cover -html=coverage-faketime.out -o ../../pages/coverage/faketime.html)
+          (cd pkg/faketime && go tool cover -html=../../coverage-out/coverage-faketime.out -o ../../pages/coverage/faketime.html)
 
-          # Extract total coverage percentage for the badge (proto files excluded).
-          pct=$(go tool cover -func=coverage-root-filtered.out | awk '/^total:/{gsub(/%/,""); print $3}')
+          # Total for the badge: both modules combined, excluded files left out.
+          pct=$(cat coverage-out/coverage-total.txt)
           pct_int="${pct%.*}"
           if [ "${pct_int}" -ge 80 ]; then color="#44cc11"
           elif [ "${pct_int}" -ge 60 ]; then color="#dfb317"
@@ -193,7 +182,7 @@ jobs:
           <body>
             <h1>Test coverage</h1>
             <ul>
-              <li><a href="root.html">Root module (github.com/bkaznowski/epochd)</a></li>
+              <li><a href="root.html">Root module (github.com/bkaznowski/epochd), including the packages pkg/faketime's tests exercise</a></li>
               <li><a href="faketime.html">pkg/faketime (github.com/bkaznowski/epochd/pkg/faketime)</a></li>
             </ul>
             <p><a href="../">← Back to docs</a></p>
