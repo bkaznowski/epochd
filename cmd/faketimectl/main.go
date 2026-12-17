@@ -19,9 +19,13 @@
 //
 // Local injection subcommands (Linux only, requires CAP_SYS_PTRACE or root):
 //
-//	inject   --pid=PID --time=RFC3339
-//	reset    --pid=PID
-//	run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--] COMMAND [ARGS]
+//	inject   --pid=PID --time=RFC3339 [--freeze] [--debug]
+//	reset    --pid=PID [--debug]
+//	run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--debug] [--] COMMAND [ARGS]
+//
+// Diagnosis:
+//
+//	doctor   [--json] [--no-probe] [--preload-dir=DIR]
 package main
 
 import (
@@ -35,6 +39,10 @@ var (
 	stdout io.Writer = os.Stdout
 	stderr io.Writer = os.Stderr
 )
+
+// exitFunc ends the process with a command's exit status. It is a variable so tests
+// can observe the status without terminating the test binary.
+var exitFunc = os.Exit
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -74,6 +82,10 @@ func run(args []string) error {
 		return cmdReset(args[1:])
 	case "run":
 		return cmdRun(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
+	case "version", "--version", "-version":
+		return cmdVersion(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q\nRun 'faketimectl help' for usage", args[0])
 	}
@@ -92,12 +104,20 @@ Controller subcommands (require --url flag or EPOCHD_URL environment variable):
   resolve  --namespace=NS --selector=SEL
 
 Local injection subcommands (Linux only, requires CAP_SYS_PTRACE or root):
-  inject   --pid=PID --time=RFC3339 [--freeze]
-  reset    --pid=PID
-  run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--] COMMAND [ARGS]
+  inject   --pid=PID --time=RFC3339 [--freeze] [--debug]
+  reset    --pid=PID [--debug]
+  run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--debug] [--] COMMAND [ARGS]
            --mode=vdso (default) uses ptrace and works on any binary, including Go and static ones.
            --mode=preload uses LD_PRELOAD: no ptrace or privileges, and children inherit the clock,
-           but only for dynamically linked non-Go binaries.`
+           but only for dynamically linked non-Go binaries.
+           --debug traces the ptrace steps to stderr (the same as EPOCHD_PTRACE_DEBUG=1).
+
+Diagnosis:
+  version
+  doctor   [--json] [--no-probe] [--preload-dir=DIR]
+           Checks whether this machine can fake the clock (kernel, ptrace_scope, capabilities,
+           seccomp, security modules, the preload directory) and runs a short probe of each
+           mode. Paste its output into a bug report. Exits 1 if a check failed.`
 
 func printUsage() {
 	fmt.Fprintln(stdout, usageText)

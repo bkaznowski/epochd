@@ -6,6 +6,11 @@ things: the wrong mode for the program, ptrace being refused, the program not re
 the clock the way the mode assumes, a clock the program reads that epochd leaves alone
 by design, or a process left stopped by an earlier failure.
 
+**Start with `faketimectl doctor`** (section 3), run in the environment that has the problem. It
+checks ptrace permission, capabilities, seccomp, security modules and the preload directory,
+starts a short probe under each mode, and says what to change. When you report a bug, its
+output is the most useful thing to include.
+
 - [1. Which mode is this process in?](#1-which-mode-is-this-process-in)
 - [2. Is the process actually faked?](#2-is-the-process-actually-faked)
 - [3. Debug switches and logs](#3-debug-switches-and-logs)
@@ -73,33 +78,115 @@ system call it makes itself (`syscall(SYS_clock_gettime, ...)`), is unaffected b
 
 ## 3. Debug switches and logs
 
+### `faketimectl doctor`: check this machine first
+
+```powershell
+faketimectl doctor            # reads the system and runs a short probe of each mode
+faketimectl doctor --no-probe # only reads; starts nothing
+faketimectl doctor --json     # the same report, for a script or an issue
+```
+
+It answers the question behind most reports, "can this machine, as this user, in this
+container, fake a clock at all?", and says what to change when it cannot:
+
+```
+[OK  ] platform             linux/amd64, go1.27.5
+[INFO] kernel               6.8.0-45-generic (Ubuntu 24.04.1 LTS)
+[INFO] environment          Docker
+[WARN] privileges           uid 0, but CAP_SYS_PTRACE is dropped
+                            -> a container usually drops it: add CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE; ...)
+[OK  ] ptrace_scope         1 (a process may trace its own descendants; attaching to any other needs CAP_SYS_PTRACE)
+[INFO] seccomp              a filter is active (it must allow ptrace and process_vm_writev for vdso mode; the probe shows whether it does)
+[OK  ] preload directory    /tmp is writable and allows executables
+[FAIL] probe: vdso mode     could not trace and patch /usr/bin/date: inject: StartAndFollowChild: fork/exec /usr/bin/date: operation not permitted
+                            -> see DEBUGGING.md, "ptrace: operation not permitted"; the kernel log may show a denial
+[OK  ] probe: preload mode  a program started 48h0m0s ahead printed 2026-12-19T13:06:28Z
+
+1 check(s) failed, 0 warning(s).
+```
+
+The two **probes** are the checks that cannot be wrong: each starts `date` with its clock
+faked two days ahead and compares what it prints with what was asked for. They catch what
+reading the system cannot, such as a seccomp profile that blocks `ptrace` or an AppArmor or
+SELinux policy that denies `process_vm_writev` or mapping the library from `/tmp`. A failed
+probe plus a denial in the kernel log (`dmesg`, `journalctl -k`; look for `apparmor="DENIED"`
+or `avc:  denied`) is a complete diagnosis. It exits with status 1 if a check failed, so a CI
+job can gate on it. In Go, `faketime.Diagnose(diag.Options{})` returns the same report.
+
+Run it **in the environment that has the problem**: the same container, with the same user
+and security context as the process that fails, not on your laptop.
+
+`faketimectl version` prints the build. The agent logs its own startup diagnostics (problems
+at warn or error, the rest at debug) and its version when it starts.
+
+### `--debug` and `WithLogger`: what epochd did
+
+**From the CLI**, `faketimectl run`, `inject` and `reset` take `--debug`, which traces the
+ptrace steps to standard error (the same as `EPOCHD_PTRACE_DEBUG=1`):
+
+```
+time=...Z level=DEBUG msg="started /usr/bin/sh on the tracer thread, waiting for its first stop" component=procmem pid=2999
+time=...Z level=DEBUG msg="seized the thread group: 1 thread(s) stopped" component=procmem pid=2989
+time=...Z level=DEBUG msg="detaching (PTRACE_DETACH)" component=procmem pid=2989
+```
+
+**From Go**, `faketime.WithLogger(*slog.Logger)` makes a `Session` say what it does, and
+sends the ptrace trace to the same logger:
+
+```go
+l := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
+s := faketime.NewSession(t, faketime.WithLogger(l), faketime.WithAutoMode())
+```
+
+```
+level=DEBUG msg=starting      component=faketime path=/usr/bin/psql mode=preload why="auto: dynamically linked binary" frozen=false target=2030-01-01T00:00:00Z
+level=DEBUG msg=started       component=faketime path=/usr/bin/psql pid=4121
+level=DEBUG msg=SetTime       component=faketime target=2030-01-02T00:00:00Z processes=1
+level=WARN  msg="attach failed" component=faketime pid=4130 err="faketime: Attach pid 4130: ... operation not permitted"
+```
+
+Routine events are at debug and failures at warn, so a production logger at info shows
+only the failures. What each line tells you:
+
+| Message | Meaning |
+|---|---|
+| `starting` / `attaching` | the session is about to fake a process. `mode` is the mode it got and `why` is the rule that chose it: `StartMode`, `WithModeFilter`, `session default`, or `auto: ...` with what the binary was classified as. This is the line that answers "why was it preload?". |
+| `not faked: WithFakeTimeFilter excluded it` | your filter said no, so the process runs on the real clock. |
+| `started` / `attached` | it worked, with the pid. |
+| `start failed` / `attach failed` | at warn, with the error. |
+| `SetTime` / `Freeze` | a clock change reached `processes` processes. At warn, `... did not reach every process` carries the per-process errors. |
+
+The ptrace trace is a property of the whole program, not of one session: the last
+`WithLogger` wins, and it applies to every session and to `inject` called directly.
+`procmem.SetLogger` sets it without a session.
+
 ### `EPOCHD_PTRACE_DEBUG` (any non-empty value)
 
-Traces the code that stops tracees and lets go of them: `Tracer.DetachAll` and
-`InterruptDetach`, which are what a tracking session's cleanup (`Session.Close`, `Prune` of
-a dead tracker, `ChildTracker.Close`) and `faketimectl run --track` use when they end. It
-writes to standard error. It does not trace attaching, injecting or `SetTime`. It is the
-first thing to turn on when a tracked process is left stopped or traced after `Close`, or
-when `Close` takes about two seconds.
+The same ptrace trace as `--debug` and `WithLogger`, for a program you cannot change: it
+goes to standard error, as `slog` text, at debug level. It is ignored when a logger was
+installed. It traces starting a traced child, seizing a process, detaching, and the
+code that stops tracees and lets go of them: `Tracer.DetachAll` and `InterruptDetach`,
+which are what a tracking session's cleanup (`Session.Close`, `Prune` of a dead tracker,
+`ChildTracker.Close`) and `faketimectl run --track` use when they end. It is the first
+thing to turn on when a tracked process is left stopped or traced after `Close`, or when
+`Close` takes about two seconds.
 
 ```
-[procmem 00:36:23.580094] pid 5943: asking it to stop (state: State: R (running), TracerPid: 4469)
-[procmem 00:36:23.580375] pid 5943: stop: signal stopped (signal) event 0
+time=...Z level=DEBUG msg="asking it to stop (state: State: R (running), TracerPid: 4469)" component=procmem pid=5943
+time=...Z level=DEBUG msg="stop: signal stopped (signal) event 0" component=procmem pid=5943
 ```
 
-Read a line like this: *the pid*, then what the detach loop did.
+Read a line like this: *the pid*, then what the loop did.
 
-| Line | Meaning |
+| Message | Meaning |
 |---|---|
 | `asking it to stop (state: ...)` | the loop is about to ask the tracee to stop (`PTRACE_INTERRUPT`, or `SIGSTOP` for a tracee that was `PTRACE_ATTACH`ed). The `/proc` state is shown, with its tracer. |
 | `stop: signal <S> event <N>` | a stop was collected. `signal stopped (signal)` is how Go prints `SIGSTOP`, the stop we asked for. `event 0` is a plain signal stop; a non-zero event is a ptrace event (fork, vfork, clone, exec, ...), which the loop resumes and, for a fork, adds the new child to the set to detach. |
 | `TIMED OUT; state ...` | the tracee did not reach a stoppable state in two seconds. The loop cancels any stop of its own that is still pending, detaches anyway, and returns an error naming the pid. The `/proc` state printed with it says why (`D` is an uninterruptible sleep, most often a `vfork` parent waiting for its child). |
+| `started ... waiting for its first stop`, `attached`, `seized the thread group`, `detaching` | the milestones of attaching and letting go. If a process is left traced, the last of these for its pid shows how far it got. |
 
-The trace is written by every tracer in the process at once, so lines from different
-pids interleave; follow one pid.
-
-The variable is read each time, so it can be set from a test (`t.Setenv`) as well as the
-shell. It adds no cost when unset.
+Lines from different pids interleave; follow one pid. The variable is read each time, so
+it can be set from a test (`t.Setenv`) as well as the shell. It adds no cost when unset.
 
 ### Daemons: `LOG_LEVEL`
 
@@ -135,7 +222,8 @@ refusing or failing; then read the agent's log.
 ### 4.1 `operation not permitted` from a start or attach
 
 ptrace is being refused. The error already says so ("ptrace seems not to be permitted
-here"). Check, in this order:
+here"). `faketimectl doctor` runs the checks below for you, and its vdso probe fails exactly when this
+error would. By hand, check in this order:
 
 1. **seccomp.** A restrictive profile can block `ptrace` and `process_vm_writev`, and
    both must be allowed. `grep Seccomp /proc/self/status` says whether a filter is active
@@ -319,14 +407,20 @@ faketimectl resolve --namespace=NS --selector=SEL
 
 Please include:
 
-1. `uname -r`, the distribution, the container runtime and version, and whether it is
-   Kubernetes (which version, and the agent's `securityContext`).
+0. The output of `faketimectl version` and `faketimectl doctor` (or `doctor --json`), run in the
+   container or on the host where it fails. It covers the kernel, distribution, ptrace_scope,
+   capabilities, seccomp, security modules and a live probe of each mode, which makes most of
+   items 1 and 3 below unnecessary.
+1. The container runtime and version, and whether it is Kubernetes (which version, and the
+   agent's `securityContext`).
 2. The mode (`faketimectl` flags or the session options), and what the target is: its path,
    `file` output (dynamic, static, Go, setuid), and the language runtime.
-3. `cat /proc/sys/kernel/yama/ptrace_scope` and `grep -E 'Seccomp|CapEff' /proc/PID/status`.
+3. Only if `doctor` cannot run there: `cat /proc/sys/kernel/yama/ptrace_scope` and `grep -E 'Seccomp|CapEff' /proc/PID/status`.
 4. What you expected and what the process printed, with the real and fake times.
+   From Go, the output of the session with `faketime.WithLogger` at debug level shows the mode each
+   process got and why, and every clock change.
 5. For a process left stopped or traced: `grep -E '^(State|TracerPid):' /proc/PID/status`
-   and the `EPOCHD_PTRACE_DEBUG=1` output for that pid.
+   and the ptrace trace for that pid (`--debug`, `faketime.WithLogger`, or `EPOCHD_PTRACE_DEBUG=1`).
 6. For a clock that is wrong: `grep -E 'vdso|rwxp|epochd' /proc/PID/maps` and, for preload,
    the process's `LD_PRELOAD`.
 7. The output of `test/ptrace-probe` for each variant, if ptrace behaviour is the question.

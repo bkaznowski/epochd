@@ -1,0 +1,52 @@
+name: Bug report
+description: The clock is wrong, a process misbehaves, or something fails
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. The two commands below answer most of the questions we would
+        otherwise have to ask. Run them **where it fails**: in the same container or pod, as the
+        same user, not on another machine. [DEBUGGING.md](https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md) covers the
+        common causes and may solve it outright.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`faketimectl version` and `faketimectl doctor`"
+      description: Paste the output of both. If `doctor` itself fails, paste that and say what you ran.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: With the real time, the fake time you asked for and the time the process saw.
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How are you using epochd?
+      description: |
+        The `faketimectl` command line, the Go session options (`WithMode`, `WithAutoMode`,
+        `WithTracking`, ...) or the TimeShift object. Include the program being faked: its path,
+        the output of `file` on it, and its language (Go, Python, Java, ...). On Kubernetes, the
+        Kubernetes version and the agent's `securityContext`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug logs
+      description: |
+        From Go, add `faketime.WithLogger(slog.New(slog.NewTextHandler(os.Stderr,
+        &slog.HandlerOptions{Level: slog.LevelDebug})))`. From the CLI, add `--debug`. For the
+        agent or controller, set `LOG_LEVEL=debug`. For a process left stopped or traced, also
+        `grep -E '^(State|TracerPid):' /proc/PID/status`.
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else

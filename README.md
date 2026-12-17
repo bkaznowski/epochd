@@ -461,9 +461,13 @@ next sweep reaches it.
 
 ## Debugging
 
-See [DEBUGGING.md](DEBUGGING.md): how to tell which mode a process is in and whether it is
-faked, the `EPOCHD_PTRACE_DEBUG` trace of the ptrace detach path, `LOG_LEVEL` for the
-controller and agent, the common failures and their causes (ptrace refused, binaries
+See [DEBUGGING.md](DEBUGGING.md). Start with `faketimectl doctor`: it checks whether this
+machine, user and container can fake a clock at all (ptrace permission, capabilities, seccomp,
+security modules, the preload directory), runs a short probe of each mode, and says what to
+change. From Go, `faketime.Diagnose` returns the same report and `faketime.WithLogger` makes a
+session log the mode each process got and why. The page also covers how to tell which mode a
+process is in and whether it is faked, the ptrace trace (`--debug`, `WithLogger`,
+`EPOCHD_PTRACE_DEBUG`), `LOG_LEVEL` for the controller and agent, the common failures and their causes (ptrace refused, binaries
 `LD_PRELOAD` cannot affect, absolute deadlines in vDSO mode, processes left stopped), how to
 isolate a problem with `test/ptrace-probe`, and what to include in a bug report.
 

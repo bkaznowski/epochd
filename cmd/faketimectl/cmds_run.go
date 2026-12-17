@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,9 +27,21 @@ const (
 	modePreload = "preload"
 )
 
-// exitFunc ends the process with the command's exit status. It is a variable so
-// tests can observe the status without terminating the test binary.
-var exitFunc = os.Exit
+// debugUsage is the help text of every command's --debug flag.
+const debugUsage = "trace the ptrace steps to stderr (the same as EPOCHD_PTRACE_DEBUG=1)"
+
+// enableTrace sends the ptrace trace to stderr, at debug level, which is what --debug does.
+func enableTrace() {
+	procmem.SetLogger(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
+}
+
+// withDoctorHint points at faketimectl doctor when err looks like ptrace being refused.
+func withDoctorHint(err error) error {
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here; run faketimectl doctor to see why)", err)
+	}
+	return err
+}
 
 // forwardedSignals are relayed to the command run starts. Without this the
 // signal would stop faketimectl and leave the command running: `docker stop`
@@ -83,6 +96,7 @@ func cmdRun(args []string) error {
 	track := fs.Bool("track", false, "track forked children and re-inject after exec() (vdso mode only; preload mode always covers children)")
 	modeName := fs.String("mode", modeVDSO, "how to fake the clock: "+modeVDSO+" (ptrace + vDSO patch; works on any binary, including Go and static ones) "+
 		"or "+modePreload+" (LD_PRELOAD; no ptrace, children inherit it, but dynamically linked non-Go binaries only)")
+	debug := fs.Bool("debug", false, debugUsage)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -93,6 +107,9 @@ func cmdRun(args []string) error {
 	}
 	if *timeStr == "" {
 		return fmt.Errorf("run: --time is required")
+	}
+	if *debug {
+		enableTrace()
 	}
 	if *modeName != modeVDSO && *modeName != modePreload {
 		return fmt.Errorf("run: --mode must be %q or %q, got %q", modeVDSO, modePreload, *modeName)
@@ -140,7 +157,7 @@ func cmdRun(args []string) error {
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-		return fmt.Errorf("run: inject: %v", err)
+		return fmt.Errorf("run: inject: %v", withDoctorHint(err))
 	}
 	pid := cmd.Process.Pid
 	startForwarding(cmd.Process)

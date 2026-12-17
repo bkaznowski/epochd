@@ -3,10 +3,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,5 +236,17 @@ func assertNotFound(t *testing.T, op string, err error) {
 	}
 	if code := status.Code(err); code != codes.NotFound {
 		t.Errorf("%s: got gRPC code %v, want NOT_FOUND", op, code)
+	}
+}
+
+// The agent logs what its environment would stop it from doing at startup: problems at
+// their own level, everything else at debug.
+func TestLogDiagnosticsLogsEveryCheck(t *testing.T) {
+	var buf bytes.Buffer
+	logDiagnostics(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	for _, want := range []string{`msg=diagnostic`, `check=platform`, `check=ptrace_scope`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the startup diagnostics are missing %q:\n%s", want, buf.String())
+		}
 	}
 }

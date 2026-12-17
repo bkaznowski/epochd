@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/agentclient"
+	"github.com/bkaznowski/epochd/pkg/diag"
 	applog "github.com/bkaznowski/epochd/pkg/log"
 
 	corev1 "k8s.io/api/core/v1"
@@ -59,6 +60,7 @@ func main() {
 	flag.Parse()
 
 	logger := applog.New().With("component", "controller")
+	logger.Info("starting", "version", diag.Version())
 
 	k8s, err := buildK8sClient(*kubeconfig)
 	if err != nil {

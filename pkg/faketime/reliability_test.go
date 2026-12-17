@@ -14,6 +14,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1329,5 +1330,91 @@ func TestReliabilityPdeathsigAcrossModesAndClose(t *testing.T) {
 			alive("after Session.Close")
 			t.Logf("OS threads: %d before, %d after Close, with the child still running", threads, threadCount())
 		})
+	}
+}
+
+// WithLogger is how a user finds out what a session did and why: the mode each process
+// got and the rule that chose it, the clock changes and how many processes they reached,
+// and the ptrace layer's own trace. A session without it must stay silent.
+func TestWithLoggerRecordsWhatTheSessionDoes(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Cleanup(func() { procmem.SetLogger(nil) })
+
+	s := NewSession(time.Now().Add(time.Hour), WithLogger(l), WithTracking())
+	cmd := exec.Command("sleep", "30")
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); s.WaitPID(cmd.Process.Pid) }) //nolint:errcheck
+	if err := s.SetTime(time.Now().Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got := buf.String()
+	for _, want := range []string{
+		"component=faketime",
+		"msg=starting", "mode=vdso", `why="session default"`,
+		"msg=started", "pid=" + strconv.Itoa(cmd.Process.Pid),
+		"msg=SetTime", "processes=1",
+		"component=procmem", // the ptrace trace follows the same logger
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the log is missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestWithLoggerSaysWhyAutoModePickedAMode(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	t.Cleanup(func() { procmem.SetLogger(nil) })
+
+	s := NewSession(time.Now().Add(time.Hour), WithLogger(l), WithAutoMode())
+	t.Cleanup(func() { s.Close() }) //nolint:errcheck
+	cmd := exec.Command("sleep", "30")
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	if !strings.Contains(buf.String(), "auto:") {
+		t.Errorf("the log should say that auto mode chose, and why:\n%s", buf.String())
+	}
+}
+
+func TestWithLoggerLogsAFailureAtWarn(t *testing.T) {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	t.Cleanup(func() { procmem.SetLogger(nil) })
+
+	s := NewSession(time.Now(), WithLogger(l))
+	if err := s.Start(exec.Command("/nonexistent/program")); err == nil {
+		t.Fatal("starting a program that does not exist should fail")
+	}
+	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "start failed") {
+		t.Errorf("a failed start should be logged at warn:\n%s", buf.String())
+	}
+}
+
+func TestASessionWithoutALoggerIsSilent(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	s := NewSession(time.Now())
+	cmd := exec.Command("sleep", "30")
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	if err := s.SetTime(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("a session without WithLogger wrote to the default logger:\n%s", buf.String())
 	}
 }

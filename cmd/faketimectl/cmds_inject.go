@@ -16,11 +16,15 @@ func cmdInject(args []string) error {
 	pid := fs.Int("pid", 0, "target process `PID` (required)")
 	timeStr := fs.String("time", "", "fake time in RFC3339, e.g. 2030-01-01T00:00:00Z (required)")
 	freeze := fs.Bool("freeze", false, "freeze clock at --time (clock does not advance)")
+	debug := fs.Bool("debug", false, debugUsage)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *pid == 0 {
 		return fmt.Errorf("inject: --pid is required")
+	}
+	if *debug {
+		enableTrace()
 	}
 	if *timeStr == "" {
 		return fmt.Errorf("inject: --time is required")
@@ -37,7 +41,7 @@ func cmdInject(args []string) error {
 		h, err = inject.InjectAtTime(*pid, target)
 	}
 	if err != nil {
-		return fmt.Errorf("inject: %v", err)
+		return fmt.Errorf("inject: %v", withDoctorHint(err))
 	}
 
 	mode := "advancing"
@@ -53,15 +57,19 @@ func cmdReset(args []string) error {
 	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	pid := fs.Int("pid", 0, "target process `PID` (required)")
+	debug := fs.Bool("debug", false, debugUsage)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *pid == 0 {
 		return fmt.Errorf("reset: --pid is required")
 	}
+	if *debug {
+		enableTrace()
+	}
 	h, err := inject.InjectAtTime(*pid, time.Now())
 	if err != nil {
-		return fmt.Errorf("reset: %v", err)
+		return fmt.Errorf("reset: %v", withDoctorHint(err))
 	}
 	fmt.Fprintf(stdout, "pid %d: clock reset to real time (state=0x%x)\n", h.PID, h.StateAddr)
 	return nil
