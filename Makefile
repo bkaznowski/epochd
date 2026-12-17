@@ -6,7 +6,8 @@ CONTROLLER_IMAGE     := epochd-controller:$(IMAGE_TAG)
 CLOCKPRINTER_IMAGE   := epochd-clockprinter:$(IMAGE_TAG)
 
 .PHONY: coverage check-deps cluster delete-cluster images load deploy secret e2e \
-        test-integration _integration-inner kind-up-test kind-down-test
+        test-integration _integration-inner kind-up-test kind-down-test \
+        image-agent image-controller image-clockprinter
 
 # kubectl context flags for the secret target; empty means the current context.
 KCTX ?=
@@ -25,9 +26,16 @@ delete-cluster:
 	kind delete cluster --name $(CLUSTER)
 
 # Build both images for linux/amd64.
-images:
+images: image-agent image-controller
+
+image-agent:
 	docker build -f Dockerfile.agent      --platform linux/amd64 -t $(AGENT_IMAGE) .
+
+image-controller:
 	docker build -f Dockerfile.controller --platform linux/amd64 -t $(CONTROLLER_IMAGE) .
+
+image-clockprinter:
+	docker build -f Dockerfile.clockprinter --platform linux/amd64 -t $(CLOCKPRINTER_IMAGE) .
 
 # Load the locally built images into the kind cluster so pods can use them
 # without a registry push.
@@ -98,8 +106,7 @@ kind-down-test:
 # namespace exists before namespace-scoped resources are created). kubectl
 # set image patches each workload to use the locally built :dev images rather
 # than the ghcr.io tags in the production manifests.
-_integration-inner: images
-	docker build -f Dockerfile.clockprinter --platform linux/amd64 -t $(CLOCKPRINTER_IMAGE) .
+_integration-inner:
 	kind load docker-image $(AGENT_IMAGE)          --name $(TEST_CLUSTER)
 	kind load docker-image $(CONTROLLER_IMAGE)     --name $(TEST_CLUSTER)
 	kind load docker-image $(CLOCKPRINTER_IMAGE)   --name $(TEST_CLUSTER)
@@ -129,8 +136,12 @@ _integration-inner: images
 
 # Fully self-contained: create cluster, run tests, delete cluster.
 # The cluster is deleted even when tests fail.
+# The three images build in parallel with each other and with the cluster coming up:
+# the controller build alone is over a minute, so doing these one after another was
+# the larger part of the run. --output-sync keeps each build's output together.
+# If anything fails the cluster is deleted, as for a failed test run.
 test-integration: check-deps
-	$(MAKE) kind-up-test
+	$(MAKE) -j4 --output-sync=target kind-up-test image-agent image-controller image-clockprinter || ($(MAKE) kind-down-test; exit 1)
 	$(MAKE) _integration-inner || ($(MAKE) kind-down-test; exit 1)
 	$(MAKE) kind-down-test
 

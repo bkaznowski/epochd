@@ -40,7 +40,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          name: e2e
 
       - name: Install kind
         run: |
@@ -64,3 +69,11 @@ jobs:
       - name: Tear down cluster
         if: always()
         run: make kind-down-test || true
+
+      - name: Save the Go cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
+        uses: ./.github/actions/go-cache
+        with:
+          name: e2e
+          mode: save
+
