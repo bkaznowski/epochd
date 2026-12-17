@@ -157,45 +157,29 @@ func cmdRun(args []string) error {
 			pid, target.Format(time.RFC3339), mode)
 	}
 
-	// For the tracking case: run the watch loop in the background while the
-	// parent process runs. injectedAt records the moment of injection, so that
-	// re-injections after exec() use the correct effective fake time rather than
-	// the original snapshot.
-	done := make(chan struct{})
-	watchDone := make(chan error, 1)
-	if *track {
-		injectedAt := time.Now()
-		go func() {
-			watchDone <- runWatchLoop(tr, pid, h, target, injectedAt, *freeze, done)
-		}()
-	} else {
-		close(done)
-		watchDone <- nil
-	}
-
 	exitCode := 0
-	if waitErr := cmd.Wait(); waitErr != nil {
+	if *track {
+		// The tracer, not cmd.Wait, learns how the command ended. A tracee's ptrace
+		// stops are reported to every thread of this process that waits for it, and
+		// cmd.Wait would take the first one (the command's first fork) for its exit
+		// and end the run there. injectedAt records the moment of injection, so that
+		// re-injections after exec() use the correct effective fake time rather than
+		// the original snapshot.
+		ws, known, watchErr := runWatchLoop(tr, pid, h, target, time.Now(), *freeze)
+		cmd.Process.Release() //nolint:errcheck // the tracer has already reaped it
+		if watchErr != nil {
+			fmt.Fprintf(stderr, "faketimectl: watch: %v\n", watchErr)
+		}
+		if !known {
+			return fmt.Errorf("run: lost track of pid %d before it exited", pid)
+		}
+		exitCode = exitCodeOfStatus(ws)
+	} else if waitErr := cmd.Wait(); waitErr != nil {
 		code, ok := exitCodeFor(waitErr)
 		if !ok {
-			select {
-			case <-done:
-			default:
-				close(done)
-			}
-			<-watchDone
 			return fmt.Errorf("run: wait: %v", waitErr)
 		}
 		exitCode = code
-	}
-
-	// Signal the watch loop to stop and wait for its cleanup to finish.
-	select {
-	case <-done:
-	default:
-		close(done)
-	}
-	if we := <-watchDone; we != nil {
-		fmt.Fprintf(stderr, "faketimectl: watch: %v\n", we)
 	}
 
 	if exitCode != 0 {
@@ -203,6 +187,17 @@ func cmdRun(args []string) error {
 		exitFunc(exitCode)
 	}
 	return nil
+}
+
+// exitCodeOfStatus is exitCodeFor for a wait status the tracer collected itself.
+func exitCodeOfStatus(ws unix.WaitStatus) int {
+	switch {
+	case ws.Exited():
+		return ws.ExitStatus()
+	case ws.Signaled():
+		return 128 + int(ws.Signal())
+	}
+	return 1
 }
 
 // exitCodeFor maps the error from cmd.Wait to the exit code run should
@@ -308,7 +303,9 @@ func warnIfNeverLoaded(w io.Writer, h *preload.Handle, command string) {
 // target.Add(time.Since(injectedAt)) so the fake clock continues smoothly (and a
 // far-away target is not squeezed through a time.Duration).
 //
-// Runs until done is closed or ECHILD is received.
+// Runs until the parent process (parentPID) has exited, and returns the status it
+// exited with; known is false if the loop ended without seeing that (the parent was
+// lost, or waiting failed). The tracer is detached and closed on the way out.
 func runWatchLoop(
 	tr *procmem.Tracer,
 	parentPID int,
@@ -316,8 +313,7 @@ func runWatchLoop(
 	target time.Time,
 	injectedAt time.Time,
 	frozen bool,
-	done <-chan struct{},
-) error {
+) (parentStatus unix.WaitStatus, known bool, err error) {
 	childHandles := make(map[int]*inject.Handle)
 	pendingStop := make(map[int]bool)
 
@@ -332,18 +328,12 @@ func runWatchLoop(
 	}()
 
 	for {
-		select {
-		case <-done:
-			return nil
-		default:
-		}
-
-		pid, ws, err := tr.WaitAnyNonBlocking()
-		if err != nil {
-			if errors.Is(err, syscall.ECHILD) {
-				return nil
+		pid, ws, werr := tr.WaitAnyNonBlocking()
+		if werr != nil {
+			if errors.Is(werr, syscall.ECHILD) {
+				return 0, false, nil
 			}
-			return fmt.Errorf("wait: %w", err)
+			return 0, false, fmt.Errorf("wait: %w", werr)
 		}
 		if pid == 0 {
 			time.Sleep(5 * time.Millisecond)
@@ -351,6 +341,9 @@ func runWatchLoop(
 		}
 
 		if ws.Exited() || ws.Signaled() {
+			if pid == parentPID {
+				return ws, true, nil
+			}
 			delete(childHandles, pid)
 			delete(pendingStop, pid)
 			continue

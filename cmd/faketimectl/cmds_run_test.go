@@ -278,3 +278,123 @@ func TestRunPreloadDoesNotWarnWhenLoaded(t *testing.T) {
 		t.Errorf("unexpected warning: %q", logs.String())
 	}
 }
+
+func TestRunValidatesItsArguments(t *testing.T) {
+	captureStderr(t)
+	for _, c := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no command", []string{"run", "--time=2030-01-01T00:00:00Z"}, "a command is required"},
+		{"no time", []string{"run", "--", "true"}, "--time is required"},
+		{"bad time", []string{"run", "--time=tomorrow", "--", "true"}, "--time"},
+		{"bad mode", []string{"run", "--mode=magic", "--time=2030-01-01T00:00:00Z", "--", "true"}, "--mode"},
+		{"a command that does not exist", []string{"run", "--time=2030-01-01T00:00:00Z", "--", "/no/such/program"}, "run: inject"},
+	} {
+		err := run(c.args)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want an error mentioning %q", c.name, err, c.want)
+		}
+	}
+}
+
+// The default mode patches the vDSO of the command itself with ptrace: bash reads
+// the time through libc, so it sees the target. (A child it forks is untouched
+// unless --track is given; the next tests cover that.)
+func TestRunVDSOAdvancing(t *testing.T) {
+	requireTool(t, "bash")
+	logs := captureStderr(t)
+	out := filepath.Join(t.TempDir(), "out")
+	target := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+	err := run([]string{"run", "--time=" + target.Format(time.RFC3339),
+		"--", "bash", "-c", `printf '%(%s)T\n' -1 > ` + out})
+	if err != nil {
+		if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
+			t.Skipf("no permission to ptrace here: %v", err)
+		}
+		t.Fatalf("run: %v", err)
+	}
+	if got := readEpoch(t, out); got < target.Unix() || got > target.Unix()+5 {
+		t.Errorf("the command saw %d, want %d..%d", got, target.Unix(), target.Unix()+5)
+	}
+	if !strings.Contains(logs.String(), "advancing") {
+		t.Errorf("the status line should say the clock advances, got %q", logs.String())
+	}
+}
+
+func TestRunVDSOFrozen(t *testing.T) {
+	requireTool(t, "bash")
+	requireTool(t, "sleep")
+	logs := captureStderr(t)
+	out := filepath.Join(t.TempDir(), "out")
+	target := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+	err := run([]string{"run", "--freeze", "--time=" + target.Format(time.RFC3339),
+		"--", "bash", "-c", `printf '%(%s)T ' -1 > ` + out + `; sleep 2; printf '%(%s)T\n' -1 >> ` + out})
+	if err != nil {
+		if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
+			t.Skipf("no permission to ptrace here: %v", err)
+		}
+		t.Fatalf("run: %v", err)
+	}
+	b, _ := os.ReadFile(out)
+	want := strconv.FormatInt(target.Unix(), 10)
+	if got := strings.Fields(string(b)); len(got) != 2 || got[0] != want || got[1] != want {
+		t.Errorf("a frozen clock read %q across a 2 s sleep, want %s twice", b, want)
+	}
+	if !strings.Contains(logs.String(), "frozen") {
+		t.Errorf("the status line should say the clock is frozen, got %q", logs.String())
+	}
+}
+
+// --track follows the command's children, including through exec: sh forks date, and
+// date reads the faked clock although it is a different program.
+func TestRunVDSOTrackReachesChildren(t *testing.T) {
+	requireTool(t, "sh")
+	requireTool(t, "date")
+	for _, freeze := range []bool{false, true} {
+		name := "advancing"
+		args := []string{"run", "--track"}
+		if freeze {
+			name = "frozen"
+			args = append(args, "--freeze")
+		}
+		t.Run(name, func(t *testing.T) {
+			logs := captureStderr(t)
+			code := captureExit(t)
+			out := filepath.Join(t.TempDir(), "out")
+			target := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+			args := append(args, "--time="+target.Format(time.RFC3339), "--", "sh", "-c", "date -u +%s > "+out)
+			defer func() { t.Logf("exit status %d; log:\n%s", *code, logs.String()) }()
+			if err := run(args); err != nil {
+				if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
+					t.Skipf("no permission to ptrace here: %v", err)
+				}
+				t.Fatalf("run: %v", err)
+			}
+			if got := readEpoch(t, out); got < target.Unix() || got > target.Unix()+5 {
+				t.Errorf("the child saw %d, want %d..%d", got, target.Unix(), target.Unix()+5)
+			}
+			if !strings.Contains(logs.String(), "tracking children") {
+				t.Errorf("the status line should mention tracking, got %q", logs.String())
+			}
+		})
+	}
+}
+
+// The command's own exit status is faketimectl's.
+func TestRunPropagatesTheExitStatus(t *testing.T) {
+	requireTool(t, "sh")
+	captureStderr(t)
+	code := captureExit(t)
+	err := run([]string{"run", "--track", "--time=2030-01-01T00:00:00Z", "--", "sh", "-c", "exit 3"})
+	if err != nil {
+		if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
+			t.Skipf("no permission to ptrace here: %v", err)
+		}
+		t.Fatalf("run: %v", err)
+	}
+	if *code != 3 {
+		t.Errorf("exit status %d, want 3", *code)
+	}
+}
