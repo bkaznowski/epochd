@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -40,7 +41,12 @@ func Locate(pid int) (*VDSOInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseVDSO(data, start, end)
+}
 
+// parseVDSO resolves the three entry points in the ELF image data, which was read from
+// the mapping [start, end). It is Locate without the process, so it can be fuzzed.
+func parseVDSO(data []byte, start, end uintptr) (*VDSOInfo, error) {
 	ef, err := elf.NewFile(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("vdso: parsing ELF: %w", err)
@@ -117,8 +123,13 @@ func findVDSORange(pid int) (start, end uintptr, err error) {
 		return 0, 0, fmt.Errorf("vdso: opening maps: %w", err)
 	}
 	defer f.Close()
+	return vdsoRangeIn(f, pid)
+}
 
-	scanner := bufio.NewScanner(f)
+// vdsoRangeIn is findVDSORange on the text of a maps file; pid is used only in the
+// error message.
+func vdsoRangeIn(maps io.Reader, pid int) (start, end uintptr, err error) {
+	scanner := bufio.NewScanner(maps)
 	for scanner.Scan() {
 		line := scanner.Text()
 		fields := strings.Fields(line)
@@ -136,6 +147,11 @@ func findVDSORange(pid int) (start, end uintptr, err error) {
 		e, err := strconv.ParseUint(fields[0][dash+1:], 16, 64)
 		if err != nil {
 			return 0, 0, fmt.Errorf("vdso: parsing end address: %w", err)
+		}
+		// The kernel never prints an empty or reversed range; a line that did would make the
+		// caller size a read with end-start, which wraps around.
+		if e <= s {
+			return 0, 0, fmt.Errorf("vdso: empty or reversed [vdso] range %q", fields[0])
 		}
 		return uintptr(s), uintptr(e), nil
 	}

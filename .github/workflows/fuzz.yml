@@ -1,0 +1,55 @@
+name: Fuzz
+
+# The parsers that read input this project does not control (maps files, the vDSO
+# image, the executables a caller names) have fuzz tests. Their seed inputs run as
+# ordinary tests in CI on every change; this runs each one for a while with the fuzzer
+# on, weekly, and can be started by hand. A failing input is uploaded, and goes into
+# testdata/fuzz/ next to the test as a regression case.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: How long to fuzz each target (a Go duration, for example 10m)
+        default: 3m
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: ./pkg/vdso, target: FuzzParseVDSO }
+          - { package: ./pkg/vdso, target: FuzzVDSORange }
+          - { package: ./pkg/inject, target: FuzzGapInMaps }
+          - { package: ./pkg/preload, target: FuzzCheckInterposable }
+          - { package: ./pkg/trampoline, target: FuzzStateRoundTrip }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fuzz
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FUZZTIME: ${{ inputs.fuzztime || '3m' }}
+        run: go test "$PACKAGE" -run '^$' -fuzz "^${TARGET}\$" -fuzztime "$FUZZTIME"
+
+      # Only reached when the fuzzer found something; the file is the input to keep.
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: "**/testdata/fuzz/${{ matrix.target }}/*"
