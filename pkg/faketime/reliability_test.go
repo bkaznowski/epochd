@@ -25,6 +25,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/pkg/procmem"
 )
 
 // buildC compiles a small C program with the system compiler and returns its path.
@@ -1251,5 +1253,56 @@ func TestSessionWaitPIDDoesNotReturnAReusedPidsOldResult(t *testing.T) {
 	s.mu.Unlock()
 	if stale {
 		t.Error("a new command with a pid that already had a cached wait result inherited the result")
+	}
+}
+
+// A death signal fires when the thread that created the child exits. Whatever thread
+// forked a child with SysProcAttr.Pdeathsig must therefore outlive the session's use
+// of it, in every mode and through Close: closing a session detaches from its
+// processes, it must not kill them.
+func TestReliabilityPdeathsigAcrossModesAndClose(t *testing.T) {
+	needTool(t, "sleep")
+	for i := 0; i < 50; i++ { // Go never ends the main thread; do not let the tracer use it
+		tr := procmem.NewTracer()
+		tid, _ := tr.TID()
+		tr.Close()
+		if tid != os.Getpid() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, tc := range []struct {
+		name string
+		opts []SessionOption
+	}{
+		{"vdso", nil},
+		{"vdso-tracked", []SessionOption{WithTracking()}},
+		{"preload", []SessionOption{WithMode(ModePreload)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), tc.opts...)
+			threads := threadCount()
+			cmd := exec.Command("sleep", "30")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+			if err := s.Start(cmd); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			pid := cmd.Process.Pid
+			t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL); cmd.Wait() }) //nolint:errcheck
+			time.Sleep(500 * time.Millisecond)
+			alive := func(when string) {
+				t.Helper()
+				if st := processState(pid); st == 0 || st == 'Z' {
+					t.Fatalf("the child is dead (state %q) %s", st, when)
+				}
+			}
+			alive("after Start")
+			if err := s.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			time.Sleep(500 * time.Millisecond)
+			alive("after Session.Close")
+			t.Logf("OS threads: %d before, %d after Close, with the child still running", threads, threadCount())
+		})
 	}
 }

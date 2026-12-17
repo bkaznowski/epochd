@@ -1106,6 +1106,7 @@ type ChildTracker struct {
 	children     map[int]*Handle // childPID → Handle
 	pendingStop  map[int]bool    // children waiting for their initial ptrace stop
 	strays       map[int]bool    // children (also in children) found by sweepStrays, not ptrace-attached
+	holdThread   bool            // keep the tracer's OS thread until the parent exits; see cleanup
 	done         chan struct{}
 	wg           sync.WaitGroup
 	loopErr      error
@@ -1291,7 +1292,7 @@ func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 	if err != nil {
 		return nil, fmt.Errorf("faketime: AttachWithTracking pid %d: %w", pid, explainPtrace(err))
 	}
-	return newChildTracker(newAdvancingHandle(ih, target), tr, pid), nil
+	return newChildTracker(newAdvancingHandle(ih, target), tr, pid, false), nil
 }
 
 // AttachFrozenWithTracking attaches to an already-running process with the
@@ -1307,7 +1308,7 @@ func AttachFrozenWithTracking(pid int, target time.Time) (*ChildTracker, error) 
 	if err != nil {
 		return nil, fmt.Errorf("faketime: AttachFrozenWithTracking pid %d: %w", pid, explainPtrace(err))
 	}
-	return newChildTracker(newFrozenHandle(ih, target), tr, pid), nil
+	return newChildTracker(newFrozenHandle(ih, target), tr, pid, false), nil
 }
 
 // StartWithTracking starts cmd with advancing fake time and returns a
@@ -1331,7 +1332,7 @@ func StartWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
 		}
 		return nil, fmt.Errorf("faketime: StartWithTracking: %w", explainPtrace(err))
 	}
-	return newChildTracker(newAdvancingHandle(ih, target), tr, cmd.Process.Pid), nil
+	return newChildTracker(newAdvancingHandle(ih, target), tr, cmd.Process.Pid, cmd.SysProcAttr.Pdeathsig != 0), nil
 }
 
 // StartFrozenWithTracking starts cmd with the clock frozen at target and
@@ -1354,13 +1355,17 @@ func StartFrozenWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, er
 		}
 		return nil, fmt.Errorf("faketime: StartFrozenWithTracking: %w", explainPtrace(err))
 	}
-	return newChildTracker(newFrozenHandle(ih, target), tr, cmd.Process.Pid), nil
+	return newChildTracker(newFrozenHandle(ih, target), tr, cmd.Process.Pid, cmd.SysProcAttr.Pdeathsig != 0), nil
 }
 
-func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int) *ChildTracker {
+// newChildTracker starts a tracker for parentPID. forkedOnTracer says the parent was
+// forked on the tracer's own thread and asked for a death signal (Pdeathsig): the
+// thread must then outlive the tracker, see cleanup.
+func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, forkedOnTracer bool) *ChildTracker {
 	ct := &ChildTracker{
 		Handle:       h,
 		tracer:       tr,
+		holdThread:   forkedOnTracer,
 		parentPID:    parentPID,
 		parentExitCh: make(chan struct{}),
 		children:     make(map[int]*Handle),
@@ -1661,7 +1666,14 @@ func (c *ChildTracker) cleanup() {
 	c.tracer.DetachAll(childPIDs) //nolint:errcheck
 	c.tracer.InterruptDetach()    //nolint:errcheck
 	// Nothing is attached any more; release the tracer's goroutine and the OS
-	// thread it pins, which otherwise live for the rest of the process.
+	// thread it pins, which otherwise live for the rest of the process. The parent
+	// was forked on that thread: if it asked for a death signal, the kernel sends it
+	// when the thread exits, which would turn closing the session into killing the
+	// process. So that thread is kept until the parent has gone.
+	if c.holdThread {
+		c.tracer.CloseWhenGone(c.parentPID)
+		return
+	}
 	c.tracer.Close()
 }
 
