@@ -9,11 +9,6 @@ updates:
     groups:
       actions:
         patterns: ["*"]
-    ignore:
-      # v7+ of the action installs golangci-lint v2, which needs a migrated
-      # .golangci.yml and a matching pinned version; do that by hand.
-      - dependency-name: golangci/golangci-lint-action
-        update-types: ["version-update:semver-major"]
 
   # One entry for both modules, so one pull request updates them together.
   # pkg/faketime has `replace => ../..`, so whenever the root module's

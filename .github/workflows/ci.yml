@@ -31,7 +31,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          name: test
 
       # -race: the controller, the tracker and the agent are concurrent, and the data
       # races found in them (see git history) only show up with the detector on.
@@ -44,6 +49,13 @@ jobs:
           name: coverage-root
           path: coverage-root.out
 
+      - name: Save the Go cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
+        uses: ./.github/actions/go-cache
+        with:
+          name: test
+          mode: save
+
   test-faketime:
     name: Test (pkg/faketime)
     runs-on: ubuntu-latest
@@ -54,7 +66,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          name: test-faketime
 
       # -coverpkg: these tests drive pkg/inject, pkg/procmem and pkg/preload much harder
       # than those packages' own tests do, so they are measured here too and the two
@@ -75,6 +92,14 @@ jobs:
   # so that code which builds on this runner also builds on a developer's Mac or on
   # arm64. Vetting it for those targets (and the API parity test, which runs in the
   # pkg/faketime tests) is what keeps that true.
+
+      - name: Save the Go cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
+        uses: ./.github/actions/go-cache
+        with:
+          name: test-faketime
+          mode: save
+
   vet-platforms:
     name: Vet pkg/faketime for other platforms
     runs-on: ubuntu-latest
@@ -85,7 +110,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          name: vet
 
       # The four targets are independent, so they are vetted in parallel; the step fails
       # if any one of them does.
@@ -104,6 +134,14 @@ jobs:
   # Merges the two modules' profiles and drops files that are not worth measuring; the
   # list, with the reason for each, is in scripts/coverage.sh. It needs only the
   # profiles and the source, not a full toolchain cache.
+
+      - name: Save the Go cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
+        uses: ./.github/actions/go-cache
+        with:
+          name: vet
+          mode: save
+
   coverage:
     name: Coverage
     needs: [test, test-faketime]
@@ -154,7 +192,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - id: gocache
+        uses: ./.github/actions/go-cache
+        with:
+          name: lint
 
       # The prebuilt binary: golangci-lint v2 releases are built with a recent Go, so
       # nothing is compiled here. The version is pinned because "latest" lets a new
@@ -173,6 +216,13 @@ jobs:
           working-directory: pkg/faketime
           args: --timeout=5m
 
+      - name: Save the Go cache
+        if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
+        uses: ./.github/actions/go-cache
+        with:
+          name: lint
+          mode: save
+
   coverage-pages:
     name: Coverage pages
     needs: coverage
@@ -188,7 +238,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

@@ -1,0 +1,55 @@
+name: Go build cache
+description: >
+  Restores (and, with mode: save, stores) the Go module and build caches under a key of
+  its own for each job. actions/setup-go shares one key between all jobs, and only the
+  first job to finish ever saves it, so a job whose builds differ from that one's (the
+  -race test builds, the cross-platform vets) always started with a cold build cache.
+  Run it with mode: restore after setup-go, and with mode: save as the job's last step,
+  only on main and only when `hit` is not true: a pull request reads what main saved
+  and adds no entry of its own, which keeps the repository under its cache quota.
+
+inputs:
+  name:
+    description: Names the job, so each job has its own entry.
+    required: true
+  mode:
+    description: restore or save.
+    default: restore
+
+outputs:
+  hit:
+    description: "'true' when the exact key was restored, so there is nothing to save."
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - id: paths
+      shell: bash
+      run: |
+        {
+          echo "mod=$(go env GOMODCACHE)"
+          echo "build=$(go env GOCACHE)"
+          echo "prefix=go-${{ inputs.name }}-${{ runner.os }}-${{ runner.arch }}-$(go env GOVERSION)-"
+        } >> "$GITHUB_OUTPUT"
+
+    - id: restore
+      if: inputs.mode == 'restore'
+      # Pinned like the other third-party actions (v6.1.0).
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ${{ steps.paths.outputs.mod }}
+          ${{ steps.paths.outputs.build }}
+        key: ${{ steps.paths.outputs.prefix }}${{ hashFiles('go.sum', 'pkg/faketime/go.sum') }}
+        # A new go.sum starts from the previous entry: the build cache is keyed by
+        # content, so only what changed is rebuilt.
+        restore-keys: ${{ steps.paths.outputs.prefix }}
+
+    - if: inputs.mode == 'save'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: |
+          ${{ steps.paths.outputs.mod }}
+          ${{ steps.paths.outputs.build }}
+        key: ${{ steps.paths.outputs.prefix }}${{ hashFiles('go.sum', 'pkg/faketime/go.sum') }}
