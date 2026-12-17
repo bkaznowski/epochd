@@ -283,7 +283,7 @@ func waitFor(cmd *exec.Cmd, timeout time.Duration) error {
 		return err
 	case <-time.After(timeout):
 		cmd.Process.Kill() //nolint:errcheck
-		_ = <-done         // the kill ends the wait; the probe is reported as timed out
+		<-done             //nolint:errcheck // the kill ends the wait; the probe is reported as timed out
 		return fmt.Errorf("timed out after %s", timeout)
 	}
 }
