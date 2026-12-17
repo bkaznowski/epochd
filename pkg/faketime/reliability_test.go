@@ -1186,7 +1186,7 @@ func kernelView(pid int) string {
 	for _, tk := range tasks {
 		ch, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/children", pid, tk.Name()))
 		if len(strings.TrimSpace(string(ch))) > 0 {
-			b.WriteString(fmt.Sprintf("    children of task %s: %s\n", tk.Name(), strings.TrimSpace(string(ch))))
+			fmt.Fprintf(&b, "    children of task %s: %s\n", tk.Name(), strings.TrimSpace(string(ch)))
 		}
 	}
 	return b.String()

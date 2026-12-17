@@ -260,7 +260,7 @@ explains how to read each combination.
 **Reproduce in a clean container** with the capabilities the DaemonSet uses:
 
 ```powershell
-docker run -it --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined golang:1.26 bash
+docker run -it --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined golang:1.27 bash
 ```
 
 then `go test ./pkg/...` inside. Without `--security-opt seccomp=unconfined` and the

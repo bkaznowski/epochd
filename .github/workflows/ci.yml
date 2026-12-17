@@ -156,13 +156,21 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # The prebuilt binary: golangci-lint v2 releases are built with a recent Go, so
+      # nothing is compiled here. The version is pinned because "latest" lets a new
+      # release add checks that fail unrelated changes.
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@55c2c1448f86e01eaae002a5a3a9624417608d84 # v6.5.2
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          # Pinned: "latest" lets a new release add checks that fail unrelated
-          # changes. golangci-lint-action v6 drives the v1 series.
-          version: v1.64.8
-          install-mode: goinstall
+          version: v2.16.0
+          args: --timeout=5m
+
+      # pkg/faketime is its own module, so the run above does not reach it.
+      - name: golangci-lint (pkg/faketime)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+          working-directory: pkg/faketime
           args: --timeout=5m
 
   coverage-pages:
