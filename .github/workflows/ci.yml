@@ -141,7 +141,7 @@ jobs:
   # The tests above run on Ubuntu, glibc only. This runs the pkg/faketime tests inside
   # other userlands on the same runner (so the same kernel): Alpine, whose musl libc
   # takes the LD_PRELOAD library and the vDSO patch down different paths, and Debian
-  # bookworm, an older glibc. The image tag follows the Go version in go.mod. The
+  # bookworm, an older glibc. The images are the latest Go release. The
   # container is given ptrace by hand, as the tracer needs it.
   test-distros:
     name: Test on ${{ matrix.name }}
@@ -165,10 +165,9 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           SETUP: ${{ matrix.setup }}
         run: |
-          go_version=$(awk '/^go /{print $2}' go.mod)
           # The source is mounted read-only and copied, so the tests cannot dirty the checkout.
           docker run --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
-            -e SETUP -v "$PWD:/src:ro" "golang:${go_version}-${VARIANT}" sh -c '
+            -e SETUP -v "$PWD:/src:ro" "golang:${VARIANT}" sh -c '
               set -e
               eval "$SETUP"
               cp -a /src /w
