@@ -15,6 +15,9 @@ changelog:
     - title: Documentation
       labels:
         - documentation
+    - title: CI and release tooling
+      labels:
+        - ci
     - title: Dependencies
       labels:
         - dependencies
