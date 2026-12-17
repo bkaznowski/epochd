@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -577,5 +579,41 @@ func TestStepOutOfMovesThreadsOutOfRange(t *testing.T) {
 	}
 	if after.Rip == regs.Rip {
 		t.Errorf("thread %d is still at 0x%x: it was not stepped out of the range", tid, regs.Rip)
+	}
+}
+
+// SetLogger is how a caller gets the ptrace trace into its own logs; without a logger the
+// trace is off, and EPOCHD_PTRACE_DEBUG is the fallback that sends it to stderr.
+func TestSetLoggerReceivesTheTrace(t *testing.T) {
+	var buf bytes.Buffer
+	SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { SetLogger(nil) })
+
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	tr := NewTracer()
+	defer tr.Close()
+	if _, err := tr.StartAndFollowChild(cmd); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }() //nolint:errcheck
+	if err := tr.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"level=DEBUG", "component=procmem", "pid=" + strconv.Itoa(cmd.Process.Pid), "detaching"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("the trace is missing %q:\n%s", want, buf.String())
+		}
+	}
+}
+
+func TestNoLoggerMeansNoTrace(t *testing.T) {
+	SetLogger(nil)
+	t.Setenv("EPOCHD_PTRACE_DEBUG", "")
+	// With nothing set, dbg must not even look at its arguments' worth of output; the
+	// observable promise is that it does not panic and writes nothing to the logger.
+	dbg(1, "this goes nowhere %d", 1)
+	if logger.Load() != nil {
+		t.Error("SetLogger(nil) should leave no logger installed")
 	}
 }

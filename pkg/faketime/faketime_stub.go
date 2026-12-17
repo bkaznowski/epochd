@@ -10,10 +10,13 @@ package faketime
 
 import (
 	"errors"
+	"log/slog"
 	"os/exec"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/pkg/diag"
 )
 
 var errNotSupported = errors.New("faketime: not supported on this platform (Linux on amd64 only)")
@@ -205,6 +208,13 @@ func WithAutoModeLenient() SessionOption { return func(*Session) {} }
 // WithPreloadDir sets where the preload library is extracted. On platforms
 // without injection it is accepted but has no effect.
 func WithPreloadDir(_ string) SessionOption { return func(*Session) {} }
+
+// WithLogger makes the session log what it does. On platforms without injection it is
+// accepted but has no effect.
+func WithLogger(_ *slog.Logger) SessionOption { return func(*Session) {} }
+
+// Diagnose reports that the fake clock does not exist on this platform.
+func Diagnose(opts diag.Options) diag.Report { return diag.Run(opts) }
 
 // Advance shifts the clock. It is not supported on this platform.
 func (h *Handle) Advance(_ time.Duration) error { return errNotSupported }

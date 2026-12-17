@@ -4,14 +4,17 @@
 package procmem
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -229,6 +232,7 @@ func (t *Tracer) StartAndFollowChild(cmd *exec.Cmd) (int, error) {
 			return startErr
 		}
 		pid = cmd.Process.Pid
+		dbg(pid, "started %s on the tracer thread, waiting for its first stop", cmd.Path)
 		return t.followChildLocked(pid)
 	})
 	return pid, err
@@ -247,6 +251,7 @@ func (t *Tracer) Attach(pid int) error {
 		t.pid = pid
 		t.tgid = pid
 		t.threads = nil
+		dbg(pid, "attached (PTRACE_ATTACH)")
 		return nil
 	})
 }
@@ -368,6 +373,7 @@ func (t *Tracer) Seize(pid int) error {
 				}
 			}
 			if len(fresh) == 0 {
+				dbg(pid, "seized the thread group: %d thread(s) stopped", 1+len(t.threads))
 				return nil
 			}
 			stopped, err := seizeStopAll(fresh)
@@ -423,6 +429,7 @@ func (t *Tracer) Detach() error {
 	return t.do(func() error {
 		t.requeueLocked()
 		t.releaseThreadsLocked()
+		dbg(t.pid, "detaching (PTRACE_DETACH)")
 		if e := unix.PtraceDetach(t.pid); e != nil {
 			return fmt.Errorf("procmem: PTRACE_DETACH pid %d: %w", t.pid, e)
 		}
@@ -1045,13 +1052,38 @@ func (t *Tracer) TID() (int, error) {
 	return tid, err
 }
 
-// dbg traces the detach loop to stderr when EPOCHD_PTRACE_DEBUG is set, for chasing
-// ptrace races that cannot be reproduced under a debugger.
-func dbg(pid int, format string, args ...any) {
-	if os.Getenv("EPOCHD_PTRACE_DEBUG") == "" {
+// logger is where the trace goes; see SetLogger.
+var logger atomic.Pointer[slog.Logger]
+
+// envLogger is the stderr logger EPOCHD_PTRACE_DEBUG falls back to.
+var envLogger = sync.OnceValue(func() *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug})).With("component", "procmem")
+})
+
+// SetLogger sends the package's step-by-step ptrace trace to l, at Debug level, for
+// chasing races that cannot be reproduced under a debugger: attaching, seizing,
+// detaching, and every stop the detach loop collects. The trace is per process, not per
+// Tracer. A nil l turns it back off, unless EPOCHD_PTRACE_DEBUG is set, which sends the
+// trace to stderr when no logger was set.
+func SetLogger(l *slog.Logger) {
+	if l == nil {
+		logger.Store(nil)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "[procmem %s] pid %d: %s\n", time.Now().Format("15:04:05.000000"), pid, fmt.Sprintf(format, args...))
+	logger.Store(l.With("component", "procmem"))
+}
+
+// dbg traces to the logger SetLogger installed, or to stderr when EPOCHD_PTRACE_DEBUG
+// is set. The arguments are evaluated whether or not tracing is on, so keep them cheap.
+func dbg(pid int, format string, args ...any) {
+	l := logger.Load()
+	if l == nil && os.Getenv("EPOCHD_PTRACE_DEBUG") != "" {
+		l = envLogger()
+	}
+	if l == nil || !l.Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	l.Debug(fmt.Sprintf(format, args...), "pid", pid)
 }
 
 // procState returns the state letter and tracer of pid from /proc, for dbg.

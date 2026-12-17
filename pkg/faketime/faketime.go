@@ -10,13 +10,16 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/bkaznowski/epochd/pkg/diag"
 	"github.com/bkaznowski/epochd/pkg/inject"
+	applog "github.com/bkaznowski/epochd/pkg/log"
 	"github.com/bkaznowski/epochd/pkg/preload"
 	"github.com/bkaznowski/epochd/pkg/procmem"
 	"github.com/bkaznowski/epochd/pkg/trampoline"
@@ -512,27 +515,34 @@ func WithAutoModeLenient() SessionOption {
 // pickMode applies the precedence between the ways a mode can be chosen:
 // an explicit StartMode, then the filter, then auto mode, then the default.
 func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) Mode {
+	m, _ := pickModeWhy(path, attach, explicit, def, filter, auto)
+	return m
+}
+
+// pickModeWhy is pickMode that also says why, for the session's debug log: which rule
+// decided, and for auto mode what the binary was classified as.
+func pickModeWhy(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) (Mode, string) {
 	switch {
 	case explicit != nil:
-		return *explicit
+		return *explicit, "StartMode"
 	case filter != nil:
-		return filter(path)
+		return filter(path), "WithModeFilter"
 	case auto != autoOff:
 		if attach {
-			return ModeVDSO
+			return ModeVDSO, "auto: a running process can only be attached with vdso"
 		}
 		kind := preload.Classify(path)
 		switch {
 		case kind == preload.KindDynamic:
-			return ModePreload
+			return ModePreload, "auto: dynamically linked binary"
 		case auto == autoLenient && kind == preload.KindScript:
-			return ModePreload
+			return ModePreload, "auto (lenient): script, its interpreter is dynamic"
 		case auto == autoLenient && kind == preload.KindStatic:
-			return ModePreloadEnv
+			return ModePreloadEnv, "auto (lenient): static binary, preload only reaches its dynamic descendants"
 		}
-		return ModeVDSO
+		return ModeVDSO, "auto: not a dynamically linked binary (static, Go or unreadable)"
 	}
-	return def
+	return def, "session default"
 }
 
 // WithPreloadDir makes the session extract its preload library and state under
@@ -565,6 +575,42 @@ func WithPreloadDir(dir string) SessionOption {
 func WithModeFilter(filter ModeFilter) SessionOption {
 	return func(s *Session) { s.modeFilter = filter }
 }
+
+// WithLogger makes the session report what it does to l, so that a surprising
+// result can be traced without a debugger: which Mode each process got and why, the
+// processes it started, attached, followed and dropped, every clock change and how
+// many processes it reached, and each failure with the process it concerns.
+//
+// Routine events are logged at Debug, failures at Warn; the logger's own level
+// decides what is kept. Every record carries "component"="faketime". A nil logger
+// leaves the session silent, which is the default.
+//
+// The ptrace layer's step-by-step trace (the same one EPOCHD_PTRACE_DEBUG turns on)
+// is also sent to l, at Debug. That trace belongs to the whole process, not to one
+// session: the last logger installed by any session wins, and WithLogger(nil) does not
+// undo it. It is the layer to look at when a process is left stopped or traced.
+//
+//	faketime.NewSession(t, faketime.WithLogger(slog.New(slog.NewTextHandler(os.Stderr,
+//		&slog.HandlerOptions{Level: slog.LevelDebug}))))
+func WithLogger(l *slog.Logger) SessionOption {
+	return func(s *Session) {
+		if l == nil {
+			return
+		}
+		s.log = l.With("component", "faketime")
+		procmem.SetLogger(l)
+	}
+}
+
+// logger returns the session's logger, or one that discards everything.
+func (s *Session) logger() *slog.Logger {
+	if s.log != nil {
+		return s.log
+	}
+	return nopLogger
+}
+
+var nopLogger = applog.Discard()
 
 // WithTracking enables automatic fake-time injection into any processes spawned
 // via fork, vfork, or exec while the session is active. When this option is
@@ -659,6 +705,7 @@ type Session struct {
 	pre            *preload.Handle // the one preload clock all of the session's preload processes share
 	trackers       []*ChildTracker
 	cmdWaiters     map[int]*cmdWaiter // lazily populated by WaitPID, keyed by pid
+	log            *slog.Logger       // WithLogger; nil means silent, use logger()
 
 	// opMu serialises whatever changes the session's clock or the set of processes
 	// it controls: SetTime, Freeze and Advance, and publishing a new process (see
@@ -744,6 +791,17 @@ func (s *Session) StartMode(cmd *exec.Cmd, mode Mode) error {
 // start is Start and StartMode: explicit, when non-nil, wins over the filter
 // and the session default.
 func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
+	err := s.startProcess(cmd, explicit)
+	switch {
+	case err != nil:
+		s.logger().Warn("start failed", "path", cmd.Path, "err", err)
+	case cmd.Process != nil:
+		s.logger().Debug("started", "path", cmd.Path, "pid", cmd.Process.Pid)
+	}
+	return err
+}
+
+func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 	s.mu.Lock()
 	target := s.effectiveTarget()
 	frozen := s.frozen
@@ -757,6 +815,7 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 	s.mu.Unlock()
 
 	if fakeTimeFilter != nil && !fakeTimeFilter(cmd.Path) {
+		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "path", cmd.Path)
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("faketime: Session.Start: %w", err)
 		}
@@ -766,10 +825,11 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 		return nil
 	}
 
-	mode = pickMode(cmd.Path, false, explicit, mode, modeFilter, auto)
+	mode, why := pickModeWhy(cmd.Path, false, explicit, mode, modeFilter, auto)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Start: %w", err)
 	}
+	s.logger().Debug("starting", "path", cmd.Path, "mode", mode, "why", why, "frozen", frozen, "target", target)
 
 	// Preload mode needs no tracer: descendants inherit the clock through the
 	// environment, so the tracking switch and filter are irrelevant here.
@@ -883,6 +943,16 @@ func (c *ChildTracker) bring(target time.Time, frozen bool) error {
 // /proc/<pid>/exe.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1 when tracking is active.
 func (s *Session) Attach(pid int) error {
+	err := s.attachProcess(pid)
+	if err != nil {
+		s.logger().Warn("attach failed", "pid", pid, "err", err)
+	} else {
+		s.logger().Debug("attached", "pid", pid)
+	}
+	return err
+}
+
+func (s *Session) attachProcess(pid int) error {
 	s.mu.Lock()
 	target := s.effectiveTarget()
 	frozen := s.frozen
@@ -901,10 +971,12 @@ func (s *Session) Attach(pid int) error {
 	}
 
 	if fakeTimeFilter != nil && !fakeTimeFilter(path) {
+		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "pid", pid, "path", path)
 		return nil
 	}
 
-	mode = pickMode(path, true, nil, mode, modeFilter, auto)
+	mode, why := pickModeWhy(path, true, nil, mode, modeFilter, auto)
+	s.logger().Debug("attaching", "pid", pid, "path", path, "mode", mode, "why", why, "tracking", tracking, "frozen", frozen, "target", target)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Attach pid %d: %w", pid, err)
 	}
@@ -972,11 +1044,11 @@ func (s *Session) SetTime(target time.Time) error {
 }
 
 func (s *Session) setTimeLocked(target time.Time) error {
-	return s.applyAllLocked(func(h *Handle) error { return h.SetTime(target) }, func(p *preload.Handle) error { return p.SetTime(target) }, func() {
+	return s.logClockChange("SetTime", target, s.applyAllLocked(func(h *Handle) error { return h.SetTime(target) }, func(p *preload.Handle) error { return p.SetTime(target) }, func() {
 		s.offset = shiftTo(target)
 		s.frozenAt = time.Time{}
 		s.frozen = false
-	})
+	}))
 }
 
 // Freeze freezes the clock at target for all processes in the session concurrently.
@@ -987,11 +1059,23 @@ func (s *Session) Freeze(target time.Time) error {
 }
 
 func (s *Session) freezeLocked(target time.Time) error {
-	return s.applyAllLocked(func(h *Handle) error { return h.Freeze(target) }, func(p *preload.Handle) error { return p.Freeze(target) }, func() {
+	return s.logClockChange("Freeze", target, s.applyAllLocked(func(h *Handle) error { return h.Freeze(target) }, func(p *preload.Handle) error { return p.Freeze(target) }, func() {
 		s.frozenAt = target
 		s.offset = shift{}
 		s.frozen = true
-	})
+	}))
+}
+
+// logClockChange logs a SetTime or Freeze and passes err through. The count is of the
+// session's handles, which is what the change was applied to.
+func (s *Session) logClockChange(op string, target time.Time, err error) error {
+	l := s.logger()
+	if err != nil {
+		l.Warn(op+" did not reach every process", "target", target, "processes", s.Len(), "err", err)
+	} else {
+		l.Debug(op, "target", target, "processes", s.Len())
+	}
+	return err
 }
 
 // Advance shifts the session's clock by d (may be negative to rewind).
@@ -2043,12 +2127,24 @@ func scrubPreloadEnv(cmd *exec.Cmd) {
 	}
 }
 
+// Diagnose checks whether this machine can run the fake clock and returns what it found:
+// the kernel, ptrace_scope, capabilities, seccomp and security modules, the directory the
+// preload library is extracted to, and, unless opts.NoProbe, a live probe of each mode
+// (a short program is started with its clock faked two days ahead and what it prints is
+// checked). Print the report with its String method, or marshal it to JSON. It is what
+// `faketimectl doctor` runs, and what to include in a bug report. It starts and traces a
+// short-lived process, so call it from a program that is allowed to, at startup rather
+// than in a hot path.
+func Diagnose(opts diag.Options) diag.Report {
+	return diag.Run(opts)
+}
+
 // explainPtrace adds what to check to an error that looks like ptrace being
 // refused. "operation not permitted" from a fork/exec otherwise reads like a
 // problem with the program being started.
 func explainPtrace(err error) error {
 	if errors.Is(err, syscall.EPERM) {
-		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child, CAP_SYS_PTRACE or kernel.yama.ptrace_scope of 0 or 1; ModePreload needs none of this)", err)
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child, CAP_SYS_PTRACE or kernel.yama.ptrace_scope of 0 or 1; ModePreload needs none of this; faketime.Diagnose, or `faketimectl doctor`, shows which applies here)", err)
 	}
 	return err
 }

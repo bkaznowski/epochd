@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/agentpb"
+	"github.com/bkaznowski/epochd/pkg/diag"
 	applog "github.com/bkaznowski/epochd/pkg/log"
 
 	"google.golang.org/grpc"
@@ -52,6 +53,8 @@ func main() {
 	flag.Parse()
 
 	logger := applog.New().With("component", "agent")
+	logger.Info("starting", "version", diag.Version())
+	logDiagnostics(logger)
 
 	opts, err := cfg.serverOptions(logger)
 	if err != nil {
