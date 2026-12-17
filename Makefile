@@ -6,8 +6,7 @@ CONTROLLER_IMAGE     := epochd-controller:$(IMAGE_TAG)
 CLOCKPRINTER_IMAGE   := epochd-clockprinter:$(IMAGE_TAG)
 
 .PHONY: coverage check-deps cluster delete-cluster images load deploy secret e2e \
-        test-integration _integration-inner kind-up-test kind-down-test \
-        image-agent image-controller image-clockprinter
+        test-integration _integration-inner kind-up-test kind-down-test prebuilt images-test
 
 # kubectl context flags for the secret target; empty means the current context.
 KCTX ?=
@@ -26,16 +25,28 @@ delete-cluster:
 	kind delete cluster --name $(CLUSTER)
 
 # Build both images for linux/amd64.
-images: image-agent image-controller
-
-image-agent:
+images:
 	docker build -f Dockerfile.agent      --platform linux/amd64 -t $(AGENT_IMAGE) .
-
-image-controller:
 	docker build -f Dockerfile.controller --platform linux/amd64 -t $(CONTROLLER_IMAGE) .
 
-image-clockprinter:
-	docker build -f Dockerfile.clockprinter --platform linux/amd64 -t $(CLOCKPRINTER_IMAGE) .
+# The images the integration tests run are made from binaries compiled here, with the
+# same flags as the Dockerfiles, rather than by `docker build` compiling everything in
+# a cold container (the controller alone took about 85 s). A compile on the host reuses
+# the Go build cache, which CI keeps between runs. `--build-context build=DIR` stands in
+# for each Dockerfile's `build` stage, so the same `FROM scratch` stage and entrypoint
+# are what is tested; CI's "Build images" job still builds the Dockerfiles in full on
+# every pull request. Keep these flags in step with the Dockerfiles.
+GO_BUILD_LINUX := CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w"
+
+prebuilt:
+	$(GO_BUILD_LINUX) -o bin/agent/agent ./cmd/agent
+	$(GO_BUILD_LINUX) -o bin/controller/controller ./cmd/controller
+	$(GO_BUILD_LINUX) -o bin/clockprinter/clockprinter ./test/targets/clockprinter
+
+images-test: prebuilt
+	docker build -f Dockerfile.agent        --platform linux/amd64 --build-context build=bin/agent        -t $(AGENT_IMAGE) .
+	docker build -f Dockerfile.controller   --platform linux/amd64 --build-context build=bin/controller   -t $(CONTROLLER_IMAGE) .
+	docker build -f Dockerfile.clockprinter --platform linux/amd64 --build-context build=bin/clockprinter -t $(CLOCKPRINTER_IMAGE) .
 
 # Load the locally built images into the kind cluster so pods can use them
 # without a registry push.
@@ -106,7 +117,7 @@ kind-down-test:
 # namespace exists before namespace-scoped resources are created). kubectl
 # set image patches each workload to use the locally built :dev images rather
 # than the ghcr.io tags in the production manifests.
-_integration-inner:
+_integration-inner: images-test
 	kind load docker-image $(AGENT_IMAGE)          --name $(TEST_CLUSTER)
 	kind load docker-image $(CONTROLLER_IMAGE)     --name $(TEST_CLUSTER)
 	kind load docker-image $(CLOCKPRINTER_IMAGE)   --name $(TEST_CLUSTER)
@@ -136,12 +147,8 @@ _integration-inner:
 
 # Fully self-contained: create cluster, run tests, delete cluster.
 # The cluster is deleted even when tests fail.
-# The three images build in parallel with each other and with the cluster coming up:
-# the controller build alone is over a minute, so doing these one after another was
-# the larger part of the run. --output-sync keeps each build's output together.
-# If anything fails the cluster is deleted, as for a failed test run.
 test-integration: check-deps
-	$(MAKE) -j4 --output-sync=target kind-up-test image-agent image-controller image-clockprinter || ($(MAKE) kind-down-test; exit 1)
+	$(MAKE) kind-up-test
 	$(MAKE) _integration-inner || ($(MAKE) kind-down-test; exit 1)
 	$(MAKE) kind-down-test
 
