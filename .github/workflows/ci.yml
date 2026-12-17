@@ -18,6 +18,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The test work is split into jobs that run side by side, so a pull request waits for
+  # the slowest one and not for the sum. This job keeps the name "Test" because the
+  # ruleset on main requires it; the others are required there too.
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -35,29 +38,95 @@ jobs:
       - name: Test (root module)
         run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-root.out -covermode=atomic
 
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-root
+          path: coverage-root.out
+
+  test-faketime:
+    name: Test (pkg/faketime)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
       # -coverpkg: these tests drive pkg/inject, pkg/procmem and pkg/preload much harder
       # than those packages' own tests do, so they are measured here too and the two
-      # profiles are merged below (scripts/coverage.sh).
+      # profiles are merged in the coverage job (scripts/coverage.sh).
       - name: Test (pkg/faketime module)
         working-directory: pkg/faketime
         run: |
           coverpkg=$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)
           go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
 
-      # pkg/faketime has a hand-written stub for every platform but Linux on amd64,
-      # so that code which builds on this runner also builds on a developer's Mac or on
-      # arm64. Vetting it for those targets (and the API parity test, which runs above)
-      # is what keeps that true.
-      - name: Vet pkg/faketime for other platforms
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-faketime
+          path: pkg/faketime/coverage-faketime.out
+
+  # pkg/faketime has a hand-written stub for every platform but Linux on amd64,
+  # so that code which builds on this runner also builds on a developer's Mac or on
+  # arm64. Vetting it for those targets (and the API parity test, which runs in the
+  # pkg/faketime tests) is what keeps that true.
+  vet-platforms:
+    name: Vet pkg/faketime for other platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The four targets are independent, so they are vetted in parallel; the step fails
+      # if any one of them does.
+      - name: Vet
         working-directory: pkg/faketime
         run: |
+          fail=0
           for target in darwin/arm64 darwin/amd64 windows/amd64 linux/arm64; do
-            echo "== $target"
-            GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...
+            (
+              if GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...; then echo "ok $target"; else echo "vet failed for $target"; exit 1; fi
+            ) &
           done
+          for pid in $(jobs -p); do wait "$pid" || fail=1; done
+          exit $fail
 
-      # Merges the two modules' profiles and drops files that are not worth measuring;
-      # the list, with the reason for each, is in scripts/coverage.sh.
+  # Merges the two modules' profiles and drops files that are not worth measuring; the
+  # list, with the reason for each, is in scripts/coverage.sh. It needs only the
+  # profiles and the source, not a full toolchain cache.
+  coverage:
+    name: Coverage
+    needs: [test, test-faketime]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-root
+          path: .
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-faketime
+          path: pkg/faketime
+
       - name: Coverage summary
         run: |
           total=$(bash scripts/coverage.sh coverage-root.out pkg/faketime/coverage-faketime.out coverage-out)
@@ -98,7 +167,7 @@ jobs:
 
   coverage-pages:
     name: Coverage pages
-    needs: test
+    needs: coverage
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -213,11 +282,44 @@ jobs:
       - id: deploy
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
+  # On a pull request the images are only built, to show they still build. That has no
+  # need to wait for the tests, so it runs alongside them. It reads the layer cache that
+  # main writes but writes none itself: a cache entry per pull request filled the
+  # repository's cache quota and evicted the entries that matter.
   build-images:
     name: Build images
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build agent image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.agent
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+
+      - name: Build controller image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.controller
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha
+
+  publish-images:
+    name: Publish images
     # The images are published as :latest from main, and the deployment manifests
     # run :latest, so only a build whose tests and lint passed may reach them.
-    needs: [test, lint]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, test-faketime, vet-platforms, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -229,31 +331,30 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr.io
-        if: github.ref == 'refs/heads/main'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build agent image
+      - name: Publish agent image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile.agent
           platforms: linux/amd64
-          push: ${{ github.ref == 'refs/heads/main' }}
+          push: true
           tags: ghcr.io/${{ github.repository_owner }}/epochd-agent:latest,ghcr.io/${{ github.repository_owner }}/epochd-agent:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Build controller image
+      - name: Publish controller image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile.controller
           platforms: linux/amd64
-          push: ${{ github.ref == 'refs/heads/main' }}
+          push: true
           tags: ghcr.io/${{ github.repository_owner }}/epochd-controller:latest,ghcr.io/${{ github.repository_owner }}/epochd-controller:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -899,7 +899,7 @@ epochd/
 ├── .golangci.yml                              # errcheck, staticcheck, unused, govet
 │
 ├── .github/
-│   └── workflows/ci.yml                       # test + lint + build-images jobs
+│   └── workflows/ci.yml                       # test, vet, coverage, lint, image build and publish jobs
 │
 ├── cmd/
 │   ├── faketimectl/
