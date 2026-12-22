@@ -181,6 +181,18 @@ them after editing their C sources (`pkg/trampoline/src/build.sh`,
 
 ---
 
+## Supported Go versions
+
+epochd officially supports the **two newest Go releases**, currently **1.26 and 1.27**,
+in line with [Go's release policy](https://go.dev/doc/devel/release#policy). The `go` line
+in both `go.mod` files is the older of the two, and CI tests on that version and on the
+latest release.
+
+The minimum moves up when a new Go release comes out: with 1.28, it becomes 1.27. A
+dependency update that needs a newer Go than the minimum waits until then.
+
+---
+
 ## Examples
 
 [`examples/`](examples/README.md) has runnable use cases: certificate expiry, a daily
