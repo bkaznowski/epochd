@@ -4,7 +4,9 @@ package faketime
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -591,6 +593,23 @@ func startHelper(t *testing.T) (*exec.Cmd, *os.File) {
 	return cmd, pr
 }
 
+// discardPending throws away what the helper has printed so far. It starts
+// printing before the test attaches to it, so call this after attaching: the
+// lines read from pr afterwards were all printed with the clock already faked.
+// It reads for a short while, to catch a line being written during the attach.
+func discardPending(t *testing.T, pr *os.File) {
+	t.Helper()
+	if err := pr.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, pr); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("draining the helper's output: %v", err)
+	}
+	if err := pr.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+}
+
 // TestAttach verifies Attach injects a fake time offset into a running process
 // and that Reset restores real time. Skipped when ptrace_scope > 1.
 func TestAttach(t *testing.T) {
@@ -613,6 +632,7 @@ func TestAttach(t *testing.T) {
 		wantEach  = 3
 		tolerance = 5 * time.Second
 	)
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 
 	t.Log("phase A: verifying +24h offset after Attach")
@@ -682,6 +702,7 @@ func TestAttachFrozen(t *testing.T) {
 	}
 
 	const wantEach = 3
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 	got := 0
 	for sc.Scan() && got < wantEach {
@@ -723,6 +744,7 @@ func TestWithPID(t *testing.T) {
 			wantEach  = 2
 			tolerance = 5 * time.Second
 		)
+		discardPending(t, pr)
 		sc := bufio.NewScanner(pr)
 		got := 0
 		for sc.Scan() && got < wantEach {
@@ -773,6 +795,7 @@ func TestSessionAttach(t *testing.T) {
 		wantEach  = 2
 		tolerance = 5 * time.Second
 	)
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 
 	// Verify initial offset.
@@ -847,6 +870,7 @@ func TestAttachWithTracking(t *testing.T) {
 		wantEach  = 2
 		tolerance = 5 * time.Second
 	)
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 	got := 0
 	for sc.Scan() && got < wantEach {
@@ -892,6 +916,7 @@ func TestAttachFrozenWithTracking(t *testing.T) {
 	}
 
 	const wantEach = 2
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 	got := 0
 	for sc.Scan() && got < wantEach {
@@ -944,6 +969,7 @@ func TestSessionAttachWithTracking(t *testing.T) {
 		wantEach  = 2
 		tolerance = 5 * time.Second
 	)
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 	got := 0
 	for sc.Scan() && got < wantEach {
@@ -986,6 +1012,7 @@ func TestSessionAttachFrozen(t *testing.T) {
 	}
 
 	const wantEach = 2
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 	got := 0
 	for sc.Scan() && got < wantEach {
@@ -1225,6 +1252,7 @@ func TestWithFrozenPID(t *testing.T) {
 			t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
 		}
 		const wantEach = 2
+		discardPending(t, pr)
 		sc := bufio.NewScanner(pr)
 		got := 0
 		for sc.Scan() && got < wantEach {
@@ -1872,6 +1900,7 @@ func TestSessionAttachFrozenWithTracking(t *testing.T) {
 	}
 
 	const wantEach = 2
+	discardPending(t, pr)
 	sc := bufio.NewScanner(pr)
 	got := 0
 	for sc.Scan() && got < wantEach {
