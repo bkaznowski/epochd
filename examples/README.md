@@ -1,0 +1,54 @@
+# Examples
+
+## Local processes
+
+These start a small program on a fake clock and assert on what it does. They need
+Linux on x86-64, but no root and no cluster.
+
+| Use case | Code | What it shows |
+|----------|------|---------------|
+| Certificate renewal and expiry | [`certexpiry`](../pkg/faketime/examples/certexpiry) | Moving a running service to 10 days before expiry, then past it |
+| Daily scheduled job | [`dailyjob`](../pkg/faketime/examples/dailyjob) | Crossing midnight, and skipping a day without waiting for it |
+| Token expiry | [`tokenexpiry`](../pkg/faketime/examples/tokenexpiry) | Expiring a token, and why a monotonic deadline does not expire |
+
+```bash
+cd pkg/faketime
+go test ./examples/... -v
+```
+
+## Command line
+
+`faketimectl run` starts any command on a fake clock:
+
+```bash
+go build -o faketimectl ./cmd/faketimectl
+
+# What does this script do at the turn of the year?
+./faketimectl run --time=2030-12-31T23:59:55Z --track -- \
+  sh -c 'date -u; sleep 10; date -u'
+
+# The same instant every time, for reproducible output.
+./faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u
+```
+
+## Kubernetes
+
+[`kubernetes`](kubernetes) is a template for an end-to-end test that moves the
+clock of running pods. Deploy epochd first ([deploy/README.md](../deploy/README.md)),
+then:
+
+```bash
+EPOCHD_URL=http://localhost:8080 EPOCHD_TOKEN=... go test ./examples/kubernetes/ -v
+```
+
+Without `EPOCHD_URL` the test is skipped.
+
+## Writing your own
+
+epochd fakes the wall clock only. Sleeps, timers and Go's monotonic clock keep
+running in real time, so:
+
+- a program sleeping until a future time does not wake early when you move the
+  clock; it has to look at the wall clock again, as `dailyjob` does;
+- in Go, a deadline from `time.Now().Add(d)` is compared on the monotonic clock.
+  `Round(0)` turns it into a wall-clock deadline, as `tokenexpiry` shows.

@@ -70,13 +70,13 @@ them consistently.
 │    ├─ clock_gettime stub  (offset 0)                                    │
 │    │    intercepts clk_id ∈ {CLOCK_REALTIME, CLOCK_REALTIME_COARSE};    │
 │    │    real syscall → add offsetSec/offsetNsec → normalise tv_nsec     │
-│    ├─ gettimeofday stub   (offset 141)                                  │
+│    ├─ gettimeofday stub   (offset 176)                                  │
 │    │    same shape, tv_usec instead of tv_nsec (offsetNsec / 1000)      │
-│    ├─ time stub           (offset 306)                                  │
+│    ├─ time stub           (offset 432)                                  │
 │    │    real clock_gettime(CLOCK_REALTIME) internally (not the time()   │
 │    │    syscall, which discards the real fractional second before this  │
 │    │    stub would ever see it) → same normalised add → return tv_sec   │
-│    └─ shared state struct (32 bytes, at StateOffset = 436)              │
+│    └─ shared state struct (32 bytes, at StateOffset = 640)              │
 │         +0   int64  offsetSec                                           │
 │         +8   int64  offsetNsec                                          │
 │         +16  uint64 enabledMask  (1=advancing, 3=frozen)                │
@@ -122,9 +122,8 @@ to the second.
    controls behaviour: `MaskEnabled = 1` (bit 0 set) means advancing mode — each stub adds
    `(offsetSec, offsetNsec)` to the real time. `MaskFrozen = 3` (bits 0+1 set) means
    freeze mode — the offsets encode an absolute timestamp; each stub ignores the real
-   time and returns that value directly. The stubs read the state with plain loads;
-   a concurrent update and a clock read can race — the worst outcome is one call
-   returning a time between the old and new values, which is acceptable for testing.
+   time and returns that value directly. A sequence number in the struct (a seqlock)
+   stops a stub from seeing a half-written update.
 
 ---
 
@@ -179,6 +178,13 @@ The compiled `trampoline.bin` (vDSO mode) and `libepochd_preload.so` (preload mo
 committed to the repo, so `go build` needs no C toolchain. Docker is only needed to rebuild
 them after editing their C sources (`pkg/trampoline/src/build.sh`,
 `pkg/preload/lib/build.sh`).
+
+---
+
+## Examples
+
+[`examples/`](examples/README.md) has runnable use cases: certificate expiry, a daily
+scheduled job, token expiry, command-line one-liners and a Kubernetes end-to-end test.
 
 ---
 
@@ -361,7 +367,6 @@ faketimectl reset  --pid=PID
 | `--pid` | Target process PID (required) |
 | `--time` | Fake wall-clock time in RFC3339, e.g. `2030-01-01T00:00:00Z` |
 | `--freeze` | Pin the clock at `--time` so it never advances |
-| `--reset` | Snap the target back to the real clock |
 
 **Example — inject a fake advancing time into a running process**
 
@@ -647,8 +652,8 @@ The four top-level constructors handle both modes and both ptrace paths:
 ```go
 func InjectAtTime(pid int, target time.Time) (*Handle, error)       // Attach, advancing
 func InjectFrozen(pid int, target time.Time) (*Handle, error)       // Attach, frozen
-func InjectAtTimeFollowChild(pid int, target time.Time) (*Handle, error) // FollowChild, advancing
-func InjectFrozenFollowChild(pid int, target time.Time) (*Handle, error) // FollowChild, frozen
+func InjectAtTimeFollowChild(cmd *exec.Cmd, target time.Time) (*Handle, error) // FollowChild, advancing
+func InjectFrozenFollowChild(cmd *exec.Cmd, target time.Time) (*Handle, error) // FollowChild, frozen
 ```
 
 ### `Tracer` — OS-thread affinity for ptrace
@@ -791,13 +796,13 @@ err = session.Advance(24 * time.Hour)
   time — shifting them would be surprising (see `FUTURE.md` for a design sketch if you want
   this as an opt-in).
 
-- **No teardown in v1.** There is no `Uninstall` that restores the original vDSO bytes.
-  Calling `SetTime(time.Now())` effectively resets the clock to real time, which is
-  sufficient for test cleanup. The trampoline page and the JMP patch remain for the life of
-  the target process.
+- **Resetting does not remove the hooks.** After `Reset`, the process reads real time but
+  still goes through the trampoline, so each wall-clock read is a real syscall.
+  `Handle.Uninstall` in `pkg/inject` restores the original vDSO code; `pkg/faketime`,
+  `faketimectl` and the agent's reset do not call it.
 
-- **One trampoline per vDSO entry.** Injecting a second time allocates a new page and
-  re-patches the JMP (the old page leaks). This is acceptable for the testing use case.
+- **Sleeps and timers are not faked.** Moving the clock does not wake a process that is
+  already sleeping until a later time. See [the examples](examples/README.md#writing-your-own).
 
 - **State reads are a seqlock.** A `SetTime` racing with a concurrent `clock_gettime`
   cannot be seen half done. Measured while the clock was flipped between two values as fast
@@ -806,8 +811,7 @@ err = session.Advance(24 * time.Hour)
 
 - **`process_vm_writev` on the state struct requires the kernel to allow cross-process
   writes.** On kernels with strict LSM policies beyond Yama, this may fail even with
-  `CAP_SYS_PTRACE`. The production agent (phase 7) can fall back to ptrace-stop + PokeText
-  for the update path if needed.
+  `CAP_SYS_PTRACE`.
 
 ---
 
@@ -846,7 +850,7 @@ err = session.Advance(24 * time.Hour)
 | 29 | TTL expiry Kubernetes Events + `timeshift_expired_total` counter | ✅ |
 | 30 | Lease-based leader election (`coordination.k8s.io/Lease`) | 🔲 |
 | 31 | Validating webhook admission controller | 🔲 |
-| 32 | `pkg/faketime` Attach path (`CAP_SYS_PTRACE`) | 🔲 |
+| 32 | `pkg/faketime` Attach path (`CAP_SYS_PTRACE`) | ✅ |
 | 33 | Integration test harness (`make test-integration`, kind) | ✅ |
 | 34 | Freeze mode (pin clock at fixed instant, `--freeze` / `MaskFrozen`) | ✅ |
 | 35 | Advance-by-duration (`PATCH duration`, `advance --by`, `AdvanceTimeshift`, `Handle.Advance`) | ✅ |

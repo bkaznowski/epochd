@@ -28,9 +28,8 @@ Things that require your input or manual action before the project is fully read
   git push -u origin main
   ```
 
-- [ ] **Enable branch protection on `main`** (GitHub → Settings → Branches):
-  - Require the CI workflow to pass before merging
-  - Require at least one approving review if you plan to accept external contributions
+- [x] **Protect `main`** with a repository ruleset: changes arrive by squash-merged pull
+  request, and the test, vet and lint checks must pass
 
 ---
 
@@ -62,8 +61,7 @@ Things that require your input or manual action before the project is fully read
 
 ## After going public
 
-- [ ] Update the `your-org` badge URLs in `README.md` once the repo exists and CI has run
-  at least once (the badge won't render until the workflow file is pushed).
+- [x] Update the `your-org` badge URLs in `README.md`.
 - [ ] Consider adding a `CONTRIBUTING.md` if you want to guide external contributors.
 
 ---
@@ -97,4 +95,3 @@ Things that require your input or manual action before the project is fully read
 - [ ] Preload: `mq_timedreceive`/`mq_timedsend` and `dup()`ed timerfds are not translated;
   vDSO mode translates no absolute deadlines
 - [ ] A session-level warning (not only the CLI's) when a preload clock was never loaded
-- [ ] Enable branch protection on `main` (listed under one-time setup above)
