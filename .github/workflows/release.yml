@@ -10,6 +10,8 @@ name: Release
 #                        a second name for the images CI built and tested from that
 #                        commit; nothing is rebuilt
 #
+# The vX.Y.Z release page also carries faketimectl binaries for Linux, macOS and Windows.
+#
 # Both tags and the follow-up commit are published in ONE atomic push, so a failure
 # leaves nothing half-released. The image tags and the GitHub release pages are added
 # afterwards; if either step fails, re-running the workflow with the same version
@@ -259,6 +261,24 @@ jobs:
         if: always()
         run: rm -rf "$RUNNER_TEMP/ssh"
 
+      # Built from the tag itself, so that each binary reports the release version.
+      # This runs in a dry run too, to show that every platform still builds.
+      - name: Build faketimectl
+        run: |
+          if [ "${{ steps.state.outputs.resume }}" = true ]; then
+            git fetch --depth 1 origin "refs/tags/$VERSION:refs/tags/$VERSION"
+          fi
+          git checkout --quiet --detach "$VERSION"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}" arch="${target#*/}" ext=""
+            [ "$os" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" \
+              -o "$dist/faketimectl_${os}_${arch}${ext}" ./cmd/faketimectl
+          done
+          (cd "$dist" && sha256sum faketimectl_* > SHA256SUMS)
+
       # Safe to repeat: it points the version tag at the same image again.
       - name: Tag the container images
         if: ${{ !inputs.dry_run }}
@@ -287,3 +307,9 @@ jobs:
           gh release view "pkg/faketime/$VERSION" >/dev/null 2>&1 || \
             gh release create "pkg/faketime/$VERSION" --verify-tag \
               --title "pkg/faketime $VERSION" --generate-notes "${start_faketime[@]}"
+
+      - name: Attach faketimectl to the release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$VERSION" "$RUNNER_TEMP"/dist/* --clobber

@@ -298,6 +298,11 @@ Published images are at `ghcr.io/bkaznowski/epochd-agent` and
 
 ## `faketimectl` — manual testing CLI
 
+On macOS and Windows `faketimectl` is a remote client: the controller subcommands work, and
+`inject`, `reset` and `run` are Linux only. Releases after v0.11.0 attach a binary for each
+platform, or build one with `go build ./cmd/faketimectl`. A downloaded binary is not signed:
+on macOS, run `chmod +x` on it and `xattr -d com.apple.quarantine` if the system blocks it.
+
 `faketimectl` has two groups of subcommands: **controller subcommands** that talk to a
 running epochd controller over HTTP, and **local injection subcommands** that directly
 ptrace a process on the current machine (Linux only, requires `CAP_SYS_PTRACE`).

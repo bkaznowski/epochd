@@ -162,6 +162,27 @@ jobs:
           name: vet
           mode: save
 
+  # On macOS and Windows epochd is only a client of the controller: faketimectl and the
+  # SDK it is built on.
+  test-client:
+    name: Test client (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Test
+        run: go test ./cmd/faketimectl ./pkg/sdk -count=1
+
   # The tests above run on Ubuntu, glibc only. This runs the pkg/faketime tests inside
   # other userlands on the same runner (so the same kernel): Alpine, whose musl libc
   # takes the LD_PRELOAD library and the vDSO patch down different paths, and Debian
