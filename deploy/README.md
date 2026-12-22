@@ -15,6 +15,10 @@ kubectl apply -f deploy/controller-deployment.yaml
 `make deploy` does the same for a local cluster (and `make secret` creates just the
 Secret, leaving an existing one alone).
 
+The manifests run `:latest`, which follows `main`. To stay on a release, change the tag in
+`daemonset.yaml` and `controller-deployment.yaml` to its version (`vX.Y.Z`) before applying
+them.
+
 ## Why there are two tokens
 
 | Secret key | Who presents it | Who requires it |
