@@ -214,11 +214,8 @@ func assertVDSOPristine(t *testing.T, pid int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, addr := range map[string]uintptr{
-		"clock_gettime": info.ClockGettimeAddr,
-		"gettimeofday":  info.GettimeofdayAddr,
-		"time":          info.TimeAddr,
-	} {
+	for _, hook := range hooksFor(info) {
+		name, addr := hook.name, hook.addr
 		want, err := pristineEntry(info, addr)
 		if err != nil {
 			t.Fatal(err)
@@ -249,8 +246,8 @@ func TestUninstallRestoresTheVDSO(t *testing.T) {
 	if _, err := procmem.ReadMem(pid, info.ClockGettimeAddr, entry[:]); err != nil {
 		t.Fatal(err)
 	}
-	if entry[0] != 0xE9 {
-		t.Fatalf("clock_gettime entry is % x after injection, want a JMP (0xE9)", entry)
+	if _, ok := decodeJump(info.ClockGettimeAddr, entry); !ok {
+		t.Fatalf("clock_gettime entry is % x after injection, want a jump", entry)
 	}
 
 	if err := h.Uninstall(); err != nil {
@@ -393,5 +390,27 @@ func TestRemoteSyscallToleratesSignals(t *testing.T) {
 	}
 	if int(got) != pid {
 		t.Errorf("getpid in the target returned %d, want %d", got, pid)
+	}
+}
+
+// Attaching to a sleeping process must not start its sleep again. On arm64 it
+// does unless the interrupted system call is settled first.
+func TestInjectDoesNotRestartASleep(t *testing.T) {
+	const length, attachAfter = 6 * time.Second, 4 * time.Second
+	cmd := exec.Command("sleep", "6")
+	began := time.Now()
+	if err := cmd.Start(); err != nil {
+		t.Skipf("cannot start sleep: %v", err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() }) //nolint:errcheck
+	time.Sleep(attachAfter)
+
+	injectOrSkip(t, cmd.Process.Pid, time.Now().Add(time.Hour))
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("sleep: %v", err)
+	}
+	// A restarted sleep ends at attachAfter+length at the earliest.
+	if got := time.Since(began); got > attachAfter+length-time.Second {
+		t.Errorf("a %v sleep attached to after %v took %v", length, attachAfter, got.Round(100*time.Millisecond))
 	}
 }

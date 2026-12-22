@@ -158,7 +158,15 @@ jobs:
             [ -n "$commit" ] || { echo "::error::cannot tell which commit $VERSION points at"; exit 1; }
           fi
           for name in agent controller; do
-            docker buildx imagetools inspect "ghcr.io/$OWNER/epochd-$name:$commit" >/dev/null
+            manifest=$(docker buildx imagetools inspect --raw "ghcr.io/$OWNER/epochd-$name:$commit")
+            # A new release must cover both architectures. An earlier release being
+            # finished may predate arm64 images.
+            if [ "$RESUME" != true ]; then
+              for arch in amd64 arm64; do
+                jq -e --arg a "$arch" 'any(.manifests[]?; .platform.architecture == $a)' <<<"$manifest" >/dev/null || {
+                  echo "::error::epochd-$name:$commit has no linux/$arch image"; exit 1; }
+              done
+            fi
           done
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
 

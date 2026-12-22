@@ -11,14 +11,12 @@
 package trampoline
 
 import (
-	_ "embed"
 	"encoding/binary"
 	"fmt"
 	"time"
 )
 
-//go:embed trampoline.bin
-var Payload []byte
+// Payload is embedded by payload_amd64.go and payload_arm64.go.
 
 // ClockGettimeEntryOffset, GettimeofdayEntryOffset, TimeEntryOffset and
 // StateOffset are defined in offsets_generated.go. inject.go computes the

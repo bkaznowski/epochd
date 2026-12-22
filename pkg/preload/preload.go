@@ -41,7 +41,6 @@ import (
 	"bytes"
 	"debug/buildinfo"
 	"debug/elf"
-	_ "embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -60,9 +59,6 @@ import (
 
 	"github.com/bkaznowski/epochd/pkg/trampoline"
 )
-
-//go:embed libepochd_preload.so
-var library []byte
 
 // ErrNotInterposable is returned (wrapped) when a binary cannot be affected by
 // LD_PRELOAD: it is a Go binary or statically linked.
@@ -434,7 +430,7 @@ const (
 	// KindSecureExec is a setuid or setgid file, or one with file capabilities. The
 	// loader runs such a program in secure-execution mode and ignores LD_PRELOAD.
 	KindSecureExec
-	// KindOtherArch is an ELF binary the x86-64 library cannot be loaded into: a
+	// KindOtherArch is an ELF binary this build's library cannot be loaded into: a
 	// 32-bit program, or one for another architecture. The loader skips the library
 	// with a one-line warning and the program runs on real time.
 	KindOtherArch
@@ -489,8 +485,8 @@ func classify(path string) (Kind, error) {
 		return KindScript, fmt.Errorf("%w: %s is not an ELF binary (a script may exec something LD_PRELOAD cannot affect)", ErrNotInterposable, path)
 	}
 	defer f.Close()
-	if f.Class != elf.ELFCLASS64 || f.Machine != elf.EM_X86_64 {
-		return KindOtherArch, fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for 64-bit x86", ErrNotInterposable, path, f.Class, f.Machine)
+	if f.Class != elf.ELFCLASS64 || f.Machine != nativeMachine {
+		return KindOtherArch, fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for %s", ErrNotInterposable, path, f.Class, f.Machine, nativeName)
 	}
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_INTERP {
@@ -533,8 +529,8 @@ func CheckInterposable(path string) error {
 		return nil // not an ELF file (script, ...): cannot tell, let it run
 	}
 	defer f.Close()
-	if f.Class != elf.ELFCLASS64 || f.Machine != elf.EM_X86_64 {
-		return fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for 64-bit x86", ErrNotInterposable, path, f.Class, f.Machine)
+	if f.Class != elf.ELFCLASS64 || f.Machine != nativeMachine {
+		return fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for %s", ErrNotInterposable, path, f.Class, f.Machine, nativeName)
 	}
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_INTERP {

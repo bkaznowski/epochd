@@ -46,7 +46,7 @@ election) and 31 (validating webhook) are not implemented; see `TODO.md` and `FU
 - **Tests**: `e2e/` covers set, update, delete, TTL expiry, an agent SIGKILL (take-over) and a
   graceful agent restart on a real cluster. CI runs with `-race`; actions are pinned to SHAs;
   `release.yml` has a `dry_run` input, an atomic push and a CI gate.
-- **Known limits** are in `README.md` and `TODO.md`: x86-64 only, a stray child that execs
+- **Known limits** are in `README.md` and `TODO.md`: x86-64 and arm64 only, a stray child that execs
   reads real time for up to 100 ms, preload does not translate a deadline for a blocked
   process whose offset later changes, the vDSO mode does not translate absolute deadlines,
   AppArmor/SELinux nodes may need a different agent security context.
@@ -62,7 +62,7 @@ election) and 31 (validating webhook) are not implemented; see `TODO.md` and `FU
   - `google.golang.org/grpc` — controller→agent gRPC transport
   - `google.golang.org/protobuf` — generated protobuf types
   - `k8s.io/api`, `k8s.io/apimachinery`, `k8s.io/client-go` — pod listing and informers
-- **Build constraint on most files**: `//go:build linux` — the vDSO hook is Linux x86-64 only. `pkg/api`, `pkg/sdk`, `pkg/agentclient`, `pkg/agentpb`, and `test/targets/clockprinter` have no build tag (cross-platform).
+- **Build constraint on most files**: `//go:build linux` — the vDSO hook is Linux x86-64 and arm64 only. `pkg/api`, `pkg/sdk`, `pkg/agentclient`, `pkg/agentpb`, and `test/targets/clockprinter` have no build tag (cross-platform).
 - **No CGo anywhere.** The trampoline and the preload library are committed binaries (built from C in Docker, see `pkg/trampoline/src/build.sh` and `pkg/preload/lib/build.sh`); `go build` needs no C toolchain.
 - **Cross-compile from Windows/Mac**: `GOOS=linux GOARCH=amd64 go build ./...` works fine; the `//go:build linux` tag is for runtime, not the host.
 - **golangci-lint**: configured in `.golangci.yml`; CI uses the prebuilt golangci-lint v2 binary (built with a recent Go).
@@ -187,7 +187,7 @@ can be set or overridden via seccomp.
 
 ### `pkg/trampoline`
 
-**Files**: `pkg/trampoline/trampoline.go`, `offsets_generated.go`, `trampoline.bin`, `trampoline.elf`; C source and build in `pkg/trampoline/src/` (`trampoline.c`, `link.ld`, `Dockerfile`, `build.sh`)
+**Files**: `pkg/trampoline/trampoline.go`, `offsets_generated_ARCH.go`, `trampoline_ARCH.bin`, `trampoline_ARCH.elf`; C source and build in `pkg/trampoline/src/` (`trampoline.c`, `link.ld`, `Dockerfile`, `build.sh`)
 
 The payload holds **three** independent hook stubs — one per hooked vDSO function
 (`clock_gettime`, `gettimeofday`, `time`) — followed by one shared state struct.
@@ -199,10 +199,10 @@ notably PostgreSQL's `GetCurrentTimestamp()` and glibc/bash's own wall-clock rea
 (`$EPOCHREALTIME`), both `gettimeofday`-based.
 
 ```go
-//go:embed trampoline.bin
-var Payload []byte          // built from src/trampoline.c; see offsets_generated.go
+//go:embed trampoline_amd64.bin // or _arm64, by GOARCH
+var Payload []byte          // built from src/trampoline.c; see offsets_generated_ARCH.go
 
-// offsets_generated.go (written by src/build.sh from the linked ELF's symbols, never
+// offsets_generated_ARCH.go (written by src/build.sh from the linked ELF's symbols, never
 // edited by hand): ClockGettimeEntryOffset (always 0), GettimeofdayEntryOffset,
 // TimeEntryOffset and StateOffset. StateOffset == len(Payload) - StateSize.
 
@@ -257,8 +257,8 @@ shared by all three stubs):
 
 **Offsets are generated, and guarded.** `src/build.sh` (Docker only) compiles
 `src/trampoline.c` with `src/link.ld`, fails the build if the object has an absolute
-relocation, a GOT/PLT entry or a `call`, then writes `trampoline.bin`, `trampoline.elf`,
-`offsets_generated.go` (offsets read from `nm`, not counted by hand) and
+relocation, a GOT/PLT entry or a `call`, then writes `trampoline_ARCH.bin`, `trampoline_ARCH.elf`,
+`offsets_generated_ARCH.go` (offsets read from `nm`, not counted by hand) and
 `trampoline.src.sha256`. `go test ./pkg/trampoline` checks each offset against the ELF's
 symbols (`TestOffsetsMatchLinkedSymbols`), that the blob is the flat image of that ELF
 (`TestPayloadMatchesELF`), and that the sources still hash to the recorded value
@@ -855,9 +855,9 @@ The list below was rewritten after phase 42; items that used to be limitations a
 since been fixed are gone (`Uninstall`, single process per container, no recovery after an
 agent restart).
 
-1. **x86-64 only**: the JMP patch and syscall sequence are x86-64. arm64 would need a
-   different payload (`LDR x16, [pc+8]; BR x16; .quad addr`, 12 bytes to save). See
-   `FUTURE.md`.
+1. **x86-64 and arm64 only.** The per-architecture code is `pkg/inject/arch_*.go`,
+   `pkg/procmem/regs_*.go` and `pkg/trampoline`. On arm64, `SettleSyscallRestart` must run
+   before a stopped thread is redirected, or an interrupted sleep starts again in full.
 
 2. **Wall clock only**: `CLOCK_REALTIME` / `_COARSE`, `gettimeofday` and `time` are
    intercepted; `CLOCK_MONOTONIC` and friends pass straight through, deliberately, so a
@@ -925,9 +925,9 @@ epochd/
 │   │   └── procmem_test.go                    # ✅ TestTracerBasic
 │   ├── trampoline/
 │   │   ├── src/                               # ✅ trampoline.c, link.ld, Dockerfile, build.sh (C source and Docker build)
-│   │   ├── offsets_generated.go               # ✅ generated: *EntryOffset and StateOffset, read from the linked ELF
+│   │   ├── offsets_generated_ARCH.go          # ✅ generated: *EntryOffset and StateOffset, read from the linked ELF
 │   │   ├── trampoline.elf                     # ✅ linked ELF (committed; tests read its symbols)
-│   │   ├── trampoline.bin                     # ✅ compiled binary (committed)
+│   │   ├── trampoline_ARCH.bin                # ✅ compiled binary (committed)
 │   │   ├── trampoline.go                      # ✅ Payload, EncodeState, DecodeState, MaskEnabled, MaskFrozen, Field* consts
 │   │   └── trampoline_test.go                 # ✅ regression (state + entry offsets) + round-trip tests
 │   ├── inject/

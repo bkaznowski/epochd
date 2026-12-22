@@ -230,6 +230,9 @@ int clock_gettime(clockid_t clk, struct timespec *ts)
 
 int gettimeofday(struct timeval *tv, void *tz)
 {
+    /* Some glibc headers declare tv nonnull, and the compiler then deletes the
+     * checks below. Programs do pass NULL, so hide where the pointer came from. */
+    __asm__("" : "+r"(tv));
     resolve();
     Snapshot s;
     if (!read_state(&s))

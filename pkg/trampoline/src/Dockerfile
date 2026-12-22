@@ -3,64 +3,84 @@
 # exports the artifacts one level up, into pkg/trampoline/.
 #
 # Outputs (committed, so `go build` needs no C toolchain):
-#   trampoline.bin          the flat position-independent blob Go embeds
-#   trampoline.elf          the linked ELF; tests read its symbols to prove the
-#                           offsets below describe the blob
-#   offsets_generated.go    entry/state offsets, read from the ELF's symbols
+# For each of amd64 and arm64:
+#   trampoline_ARCH.bin        the flat position-independent blob Go embeds
+#   trampoline_ARCH.elf        the linked ELF; tests read its symbols to prove the
+#                              offsets below describe the blob
+#   offsets_generated_ARCH.go  entry/state offsets, read from the ELF's symbols
+# and
 #   trampoline.src.sha256   hash of the sources, so a test notices a source edit
 #                           that was never rebuilt
 FROM ubuntu:22.04 AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev binutils \
+        gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY trampoline.c link.ld ./
 
-# -fPIC -fno-plt          RIP-relative data access, no GOT/PLT indirection
+# -fPIC -fno-plt          PC-relative data access, no GOT/PLT indirection
 # -ffreestanding          no libc assumptions; -fno-stack-protector, -U_FORTIFY_SOURCE
-#                         and -fcf-protection=none drop distro hardening that would
-#                         reference libc symbols or prepend endbr64 to every entry
-# -mno-red-zone           the hooks run on the caller's stack
+#                         and the two branch-protection flags drop distro hardening
+#                         that would reference libc symbols or add to every entry
+# -mno-red-zone (amd64)   the hooks run on the caller's stack
+# -mcmodel=tiny (arm64)   address the state with ADR, not the page-relative ADRP
+# -mgeneral-regs-only     (arm64) leave the FP/SIMD registers alone
+# -mno-outline-atomics    (arm64) no calls into libgcc
 RUN set -eu; \
-    gcc -c -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC -fno-plt -ffreestanding \
-        -fno-stack-protector -fno-asynchronous-unwind-tables -fomit-frame-pointer \
-        -mno-red-zone -fcf-protection=none -U_FORTIFY_SOURCE -fno-ident \
-        -o trampoline.o trampoline.c; \
-    ld -T link.ld -o trampoline.elf trampoline.o; \
-    objcopy -O binary trampoline.elf trampoline.bin
+    common="-c -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC -fno-plt -ffreestanding \
+        -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fomit-frame-pointer \
+        -U_FORTIFY_SOURCE -fno-ident"; \
+    gcc $common -mno-red-zone -fcf-protection=none -o amd64.o trampoline.c; \
+    aarch64-linux-gnu-gcc $common -mcmodel=tiny -mgeneral-regs-only -mno-outline-atomics \
+        -mbranch-protection=none -o arm64.o trampoline.c; \
+    ld -T link.ld -o trampoline_amd64.elf amd64.o; \
+    objcopy -O binary trampoline_amd64.elf trampoline_amd64.bin; \
+    aarch64-linux-gnu-ld -T link.ld -o trampoline_arm64.elf arm64.o; \
+    aarch64-linux-gnu-objcopy -O binary trampoline_arm64.elf trampoline_arm64.bin
 
 # The blob is mapped at an address chosen at run time, so it must contain no
 # absolute address, no call out of itself, and no GOT/PLT. Fail the build
 # rather than ship a blob that only works by accident.
 RUN set -eu; \
-    bad=$(readelf -r -W trampoline.o | awk '/R_X86_64_/ {print $3}' | sort -u | grep -v -E '^R_X86_64_(PC32|PLT32)$' || true); \
-    [ -z "$bad" ] || { echo "non-PC-relative relocations in trampoline.o: $bad"; exit 1; }; \
-    ! readelf -S -W trampoline.elf | grep -E '\.(got|plt)' || { echo "GOT/PLT section present"; exit 1; }; \
-    ! objdump -d -M intel trampoline.elf | grep -E '\bcall\b' || { echo "unexpected call instruction"; exit 1; }
+    bad=$(readelf -r -W amd64.o | awk '/R_X86_64_/ {print $3}' | sort -u | grep -v -E '^R_X86_64_(PC32|PLT32)$' || true); \
+    [ -z "$bad" ] || { echo "non-PC-relative relocations in amd64.o: $bad"; exit 1; }; \
+    bad=$(aarch64-linux-gnu-readelf -r -W arm64.o | awk '/R_AARCH64_/ {print $3}' | sort -u | grep -v -E '^R_AARCH64_(ADR_PREL_LO21|LD_PREL_LO19)$' || true); \
+    [ -z "$bad" ] || { echo "non-PC-relative relocations in arm64.o: $bad"; exit 1; }; \
+    ! readelf -S -W trampoline_amd64.elf trampoline_arm64.elf | grep -E '\.(got|plt|rodata)' || { echo "GOT/PLT/rodata section present"; exit 1; }; \
+    ! objdump -d -M intel trampoline_amd64.elf | grep -E '\bcall\b' || { echo "unexpected call instruction"; exit 1; }; \
+    ! aarch64-linux-gnu-objdump -d trampoline_arm64.elf | grep -E '\s(bl|blr)\s' || { echo "unexpected call instruction"; exit 1; }
 
-# Read the offsets back out of the linked ELF instead of counting bytes.
+# Read the offsets back out of the linked ELF instead of counting bytes. An
+# entry an architecture does not have gets offset -1.
 RUN set -eu; \
-    off() { printf '%d' "0x$(nm trampoline.elf | awk -v n="$1" '$3 == n {print $1}')"; }; \
-    cgt=$(off clock_gettime_entry); gtod=$(off gettimeofday_entry); tm=$(off time_entry); st=$(off g_state); \
-    size=$(wc -c < trampoline.bin); \
-    [ "$cgt" -eq 0 ] || { echo "clock_gettime_entry must be at offset 0, got $cgt"; exit 1; }; \
-    [ "$cgt" -lt "$gtod" ] && [ "$gtod" -lt "$tm" ] && [ "$tm" -lt "$st" ] || { echo "stubs out of order"; exit 1; }; \
-    [ "$st" -eq $((size - 32)) ] || { echo "g_state is not the last 32 bytes (state=$st size=$size)"; exit 1; }; \
-    mkdir /out && cp trampoline.bin trampoline.elf /out/ && sha256sum trampoline.c link.ld > /out/trampoline.src.sha256; \
-    { \
-      echo '// Code generated by build.sh from the linked trampoline.elf. DO NOT EDIT.'; \
-      echo; echo '//go:build linux'; echo; echo 'package trampoline'; echo; \
-      echo '// Entry offsets locate each hook within Payload. inject.go computes the JMP rel32'; \
-      echo '// target for a vDSO function as (trampoline page base) + (its EntryOffset).'; \
-      echo 'const ('; \
-      echo "	ClockGettimeEntryOffset = $cgt"; \
-      echo "	GettimeofdayEntryOffset = $gtod"; \
-      echo "	TimeEntryOffset         = $tm"; \
-      echo; echo '	// StateOffset is the byte offset of the state struct within Payload.'; \
-      echo "	StateOffset = $st"; \
-      echo ')'; \
-    } > /out/offsets_generated.go; \
-    echo "--- blob: $size bytes; entries $cgt/$gtod/$tm; state at $st ---"
+    mkdir /out; \
+    for arch in amd64 arm64; do \
+      elf=trampoline_$arch.elf; bin=trampoline_$arch.bin; \
+      off() { a=$(nm $elf 2>/dev/null | awk -v n="$1" '$3 == n {print $1}'); [ -n "$a" ] && printf '%d' "0x$a" || echo -1; }; \
+      cgt=$(off clock_gettime_entry); gtod=$(off gettimeofday_entry); tm=$(off time_entry); st=$(off g_state); \
+      size=$(wc -c < $bin); \
+      [ "$cgt" -eq 0 ] || { echo "$arch: clock_gettime_entry must be at offset 0, got $cgt"; exit 1; }; \
+      [ "$cgt" -lt "$gtod" ] && [ "$gtod" -lt "$st" ] && { [ "$tm" -eq -1 ] || { [ "$gtod" -lt "$tm" ] && [ "$tm" -lt "$st" ]; }; } || { echo "$arch: stubs out of order"; exit 1; }; \
+      [ "$st" -eq $((size - 32)) ] || { echo "$arch: g_state is not the last 32 bytes (state=$st size=$size)"; exit 1; }; \
+      cp $bin $elf /out/; \
+      { \
+        echo "// Code generated by build.sh from the linked $elf. DO NOT EDIT."; \
+        echo; echo '//go:build linux'; echo; echo 'package trampoline'; echo; \
+        echo '// Entry offsets locate each hook within Payload. inject.go computes the jump'; \
+        echo '// target for a vDSO function as (trampoline page base) + (its EntryOffset).'; \
+        echo '// An entry of -1 is a function this architecture does not have.'; \
+        echo 'const ('; \
+        echo "	ClockGettimeEntryOffset = $cgt"; \
+        echo "	GettimeofdayEntryOffset = $gtod"; \
+        echo "	TimeEntryOffset         = $tm"; \
+        echo; echo '	// StateOffset is the byte offset of the state struct within Payload.'; \
+        echo "	StateOffset = $st"; \
+        echo ')'; \
+      } > /out/offsets_generated_$arch.go; \
+      echo "--- $arch blob: $size bytes; entries $cgt/$gtod/$tm; state at $st ---"; \
+    done; \
+    sha256sum trampoline.c link.ld > /out/trampoline.src.sha256
 
 FROM scratch AS artifact
 COPY --from=build /out/ /

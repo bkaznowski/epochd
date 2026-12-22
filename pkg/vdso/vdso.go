@@ -14,7 +14,7 @@ import (
 )
 
 // VDSOInfo holds the vDSO mapping range and the resolved addresses of the
-// three wall-clock-reading functions within the target process's address
+// wall-clock-reading functions within the target process's address
 // space. clock_gettime, gettimeofday, and time are independent functions at
 // independent addresses in the vDSO (they are not aliases of one another),
 // so callers that only patch clock_gettime miss any code that reads the
@@ -24,7 +24,7 @@ type VDSOInfo struct {
 	Start, End       uintptr
 	ClockGettimeAddr uintptr
 	GettimeofdayAddr uintptr
-	TimeAddr         uintptr
+	TimeAddr         uintptr // zero on arm64, whose vDSO has no time()
 }
 
 // Locate finds the vDSO mapping in the given process and resolves the absolute
@@ -58,35 +58,34 @@ func parseVDSO(data []byte, start, end uintptr) (*VDSOInfo, error) {
 		return nil, fmt.Errorf("vdso: reading dynamic symbols: %w", err)
 	}
 
-	cgtVal, err := resolveSymbol(syms, "clock_gettime", "__vdso_clock_gettime")
-	if err != nil {
-		return nil, err
+	// The names differ by architecture, and arm64 has no time function: there
+	// libc's time() goes through clock_gettime.
+	names := [3][2]string{
+		{"clock_gettime", "__vdso_clock_gettime"},
+		{"gettimeofday", "__vdso_gettimeofday"},
+		{"time", "__vdso_time"},
 	}
-	gtodVal, err := resolveSymbol(syms, "gettimeofday", "__vdso_gettimeofday")
-	if err != nil {
-		return nil, err
-	}
-	timeVal, err := resolveSymbol(syms, "time", "__vdso_time")
-	if err != nil {
-		return nil, err
+	count := 3
+	if ef.Machine == elf.EM_AARCH64 {
+		names[0] = [2]string{"__kernel_clock_gettime", "__kernel_clock_gettime"}
+		names[1] = [2]string{"__kernel_gettimeofday", "__kernel_gettimeofday"}
+		count = 2
 	}
 
-	cgtAddr := start + uintptr(cgtVal)
-	gtodAddr := start + uintptr(gtodVal)
-	timeAddr := start + uintptr(timeVal)
-	for name, addr := range map[string]uintptr{"clock_gettime": cgtAddr, "gettimeofday": gtodAddr, "time": timeAddr} {
-		if addr < start || addr >= end {
-			return nil, fmt.Errorf("vdso: %s symbol produces address 0x%x outside vDSO [0x%x, 0x%x)", name, addr, start, end)
+	info := &VDSOInfo{Start: start, End: end}
+	out := [3]*uintptr{&info.ClockGettimeAddr, &info.GettimeofdayAddr, &info.TimeAddr}
+	for i := range count {
+		val, err := resolveSymbol(syms, names[i][0], names[i][1])
+		if err != nil {
+			return nil, err
 		}
+		addr := start + uintptr(val)
+		if addr < start || addr >= end {
+			return nil, fmt.Errorf("vdso: %s symbol produces address 0x%x outside vDSO [0x%x, 0x%x)", names[i][0], addr, start, end)
+		}
+		*out[i] = addr
 	}
-
-	return &VDSOInfo{
-		Start:            start,
-		End:              end,
-		ClockGettimeAddr: cgtAddr,
-		GettimeofdayAddr: gtodAddr,
-		TimeAddr:         timeAddr,
-	}, nil
+	return info, nil
 }
 
 // resolveSymbol looks up preferred (e.g. "clock_gettime") or fallback (e.g.

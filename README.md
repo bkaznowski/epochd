@@ -20,7 +20,7 @@ Two clock modes are supported:
 After a one-time injection, updating the time requires a single `process_vm_writev`
 syscall — no `ptrace` stop, no signal, no coordination with the target.
 
-**Platform**: Linux x86-64 only. Everything in the codebase is guarded with
+**Platform**: Linux on x86-64 and arm64. Everything in the codebase is guarded with
 `//go:build linux`.
 
 ---
@@ -171,10 +171,10 @@ epochd/
 | Tool | Purpose |
 |------|---------|
 | Go 1.26+ | Build and test |
-| Linux x86-64 | Runtime (vDSO hook is arch-specific) |
+| Linux x86-64 or arm64 | Runtime (vDSO hook is arch-specific) |
 | Docker | Run tests in a Linux container when developing on macOS/Windows |
 
-The compiled `trampoline.bin` (vDSO mode) and `libepochd_preload.so` (preload mode) are
+The compiled `trampoline_*.bin` (vDSO mode) and `libepochd_preload_*.so` (preload mode) are
 committed to the repo, so `go build` needs no C toolchain. Docker is only needed to rebuild
 them after editing their C sources (`pkg/trampoline/src/build.sh`,
 `pkg/preload/lib/build.sh`).
@@ -274,17 +274,18 @@ CGO_ENABLED=0 GOOS=linux go build -o controller ./cmd/controller
 CGO_ENABLED=0 GOOS=linux go build -o faketimectl ./cmd/faketimectl
 ```
 
-Cross-compiling from macOS or Windows: add `GOARCH=amd64` if your host is not x86-64.
+Cross-compiling from macOS or Windows: set `GOARCH` to `amd64` or `arm64`, whichever the
+target machine is.
 The build is pure Go (`CGO_ENABLED=0`); no CGo. The trampoline is pre-assembled bytes in a `[]byte`.
 
 ### Docker images
 
 ```bash
-# Agent (must be linux/amd64)
-docker build -f Dockerfile.agent --platform linux/amd64 -t epochd-agent:dev .
+# Agent (linux/amd64 or linux/arm64)
+docker build -f Dockerfile.agent --platform linux/arm64 -t epochd-agent:dev .
 
 # Controller
-docker build -f Dockerfile.controller --platform linux/amd64 -t epochd-controller:dev .
+docker build -f Dockerfile.controller --platform linux/arm64 -t epochd-controller:dev .
 ```
 
 Both images use `scratch` as the runtime base — no shell, no libc, ~10–50 MB total.
@@ -581,19 +582,20 @@ pkg/trampoline/src/build.sh        # needs only Docker
 ```
 
 The build compiles `trampoline.c` with `link.ld`, verifies the result is genuinely
-position-independent, and writes four artifacts into `pkg/trampoline/`, all of which are
+position-independent, and writes these artifacts into `pkg/trampoline/` for each of `amd64`
+and `arm64`, all of which are
 committed so that consumers need no C toolchain:
 
 | File | Purpose |
 |------|---------|
-| `trampoline.bin` | The flat blob Go embeds |
-| `trampoline.elf` | The linked ELF; tests read its symbol table |
-| `offsets_generated.go` | `StateOffset` and the three `*EntryOffset` constants, read from the ELF's symbols rather than counted by hand |
+| `trampoline_ARCH.bin` | The flat blob Go embeds |
+| `trampoline_ARCH.elf` | The linked ELF; tests read its symbol table |
+| `offsets_generated_ARCH.go` | `StateOffset` and the three `*EntryOffset` constants (`TimeEntryOffset` is -1 on arm64, whose vDSO has no `time`), read from the ELF's symbols rather than counted by hand |
 | `trampoline.src.sha256` | Hash of `trampoline.c` and `link.ld` |
 
 Nothing relies on a developer remembering to rebuild. `go test ./pkg/trampoline` checks
 that each `*EntryOffset` and `StateOffset` equals its symbol's address in the ELF, that
-`trampoline.bin` is the flat image of that ELF with `g_state` as its last 32 bytes, and
+each `.bin` is the flat image of that ELF with `g_state` as its last 32 bytes, and
 that the sources still hash to the recorded value, so editing the C without rebuilding
 fails the test. A further set of tests maps the blob executable and calls the hooks
 directly, covering carry and borrow, error propagation and argument passthrough without
@@ -602,7 +604,7 @@ ptrace or a target process.
 ### Embedding
 
 ```go
-//go:embed trampoline.bin
+//go:embed trampoline_amd64.bin // or trampoline_arm64.bin, by GOARCH
 var Payload []byte
 ```
 
@@ -800,9 +802,10 @@ err = session.Advance(24 * time.Hour)
 
 ## Known limitations
 
-- **x86-64 only.** The trampoline's JMP patch and `syscall` sequence are specific to `x86_64`. `aarch64` would need a
-  different payload and a different JMP patch strategy (AArch64 `B` has only a 26-bit
-  offset; you'd need an indirect branch via a scratch register instead).
+- **x86-64 and arm64 only.** Other architectures, and 32-bit programs, are not supported. On
+  arm64 the vDSO has no `time` function, so `clock_gettime` and `gettimeofday` are the two
+  hooks; libc's `time()` goes through `clock_gettime`. Each vDSO entry is replaced with
+  `bti c; b <trampoline>`, so the trampoline must be mapped within 128 MB of the vDSO.
 
 - **Wall clock only — `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` are not intercepted.**
   `clock_gettime`, `gettimeofday`, and `time` (all wall-clock reads) are all patched, and

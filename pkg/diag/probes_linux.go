@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || arm64)
 
 package diag
 
@@ -64,10 +64,6 @@ func Run(opts Options) Report {
 
 func checkPlatform(r *Report) {
 	detail := runtime.GOOS + "/" + runtime.GOARCH + ", " + runtime.Version()
-	if runtime.GOARCH != "amd64" {
-		r.add("platform", Fail, detail, "the ptrace modes and the embedded preload library are x86-64 only")
-		return
-	}
 	r.add("platform", OK, detail, "")
 }
 

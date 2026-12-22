@@ -1,7 +1,7 @@
-//go:build !(linux && amd64)
+//go:build !(linux && (amd64 || arm64))
 
 // Package faketime injects fake time into local (non-Kubernetes) processes.
-// This stub is compiled everywhere except Linux on amd64 (macOS, Windows, other
+// This stub is compiled everywhere except Linux on amd64 and arm64 (macOS, Windows, other
 // architectures, where the injection machinery does not exist); it has the same API
 // as the real package so that code that builds on a Linux CI machine also builds on a
 // developer's laptop, and every operation that would start or change a process returns
@@ -19,7 +19,7 @@ import (
 	"github.com/bkaznowski/epochd/pkg/diag"
 )
 
-var errNotSupported = errors.New("faketime: not supported on this platform (Linux on amd64 only)")
+var errNotSupported = errors.New("faketime: not supported on this platform (Linux on amd64 and arm64 only)")
 
 // ErrPreloadLoaded is returned by the Attach functions on Linux for a process that
 // already has the epochd preload library loaded. It exists here so that code that

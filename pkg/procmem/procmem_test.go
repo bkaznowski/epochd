@@ -569,7 +569,7 @@ func TestStepOutOfMovesThreadsOutOfRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A one-byte range at the instruction that thread is about to run.
-	r := AddrRange{Start: uintptr(regs.Rip), End: uintptr(regs.Rip) + 1}
+	r := AddrRange{Start: instructionPointer(regs), End: instructionPointer(regs) + 1}
 	if err := tr.StepOutOf(r); err != nil {
 		t.Fatalf("StepOutOf: %v", err)
 	}
@@ -577,8 +577,8 @@ func TestStepOutOfMovesThreadsOutOfRange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Rip == regs.Rip {
-		t.Errorf("thread %d is still at 0x%x: it was not stepped out of the range", tid, regs.Rip)
+	if instructionPointer(after) == instructionPointer(regs) {
+		t.Errorf("thread %d is still at 0x%x: it was not stepped out of the range", tid, instructionPointer(regs))
 	}
 }
 

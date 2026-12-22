@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || arm64)
 
 package trampoline
 
@@ -31,6 +31,9 @@ const (
 	badClock            = 12345 // not a valid clock id: the kernel answers EINVAL
 )
 
+// hasTime reports whether this architecture's payload hooks time().
+const hasTime = TimeEntryOffset >= 0
+
 // hooks is one executable copy of the blob with its own state struct.
 type hooks struct {
 	t   *testing.T
@@ -43,13 +46,18 @@ func newHooks(t *testing.T) *hooks {
 		t.Fatalf("blob is %d bytes; grow bufOffset", len(Payload))
 	}
 	mem, err := syscall.Mmap(-1, 0, pageSize,
-		syscall.PROT_READ|syscall.PROT_WRITE|syscall.PROT_EXEC,
+		syscall.PROT_READ|syscall.PROT_WRITE,
 		syscall.MAP_PRIVATE|syscall.MAP_ANON)
 	if err != nil {
 		t.Skipf("cannot map an executable page here: %v", err)
 	}
 	t.Cleanup(func() { syscall.Munmap(mem) }) //nolint:errcheck
 	copy(mem, Payload)
+	// Made executable only once written: that is what makes the kernel flush the
+	// instruction cache on arm64.
+	if err := syscall.Mprotect(mem, syscall.PROT_READ|syscall.PROT_WRITE|syscall.PROT_EXEC); err != nil {
+		t.Skipf("cannot map an executable page here: %v", err)
+	}
 	return &hooks{t: t, mem: mem}
 }
 
@@ -130,6 +138,9 @@ func TestHooksFrozenReturnExactTime(t *testing.T) {
 		t.Errorf("gettimeofday = (%d,%d), want (%d,%d)", gs, gu, int64(sec), int64(nsec/1000))
 	}
 
+	if !hasTime {
+		return
+	}
 	// time() returns whole seconds and stores them through tloc.
 	if got := h.time(bufOffset); got != sec {
 		t.Errorf("time() = %d, want %d", got, sec)
@@ -162,8 +173,10 @@ func TestHooksAdvancingAddsOffset(t *testing.T) {
 		t.Errorf("gettimeofday = %v, want ~%v", got, before.Add(offset))
 	}
 
-	if got := time.Unix(h.time(bufOffset), 0); !near(got, before.Add(offset), 2*time.Second) {
-		t.Errorf("time() = %v, want ~%v", got, before.Add(offset))
+	if hasTime {
+		if got := time.Unix(h.time(bufOffset), 0); !near(got, before.Add(offset), 2*time.Second) {
+			t.Errorf("time() = %v, want ~%v", got, before.Add(offset))
+		}
 	}
 }
 
@@ -198,6 +211,9 @@ func TestHooksNormalizeCarryAndBorrow(t *testing.T) {
 // time() must agree with clock_gettime about the current second even when the
 // offset's fraction would carry across a second boundary.
 func TestHooksTimeAgreesWithClockGettime(t *testing.T) {
+	if !hasTime {
+		t.Skip("no time() hook on this architecture")
+	}
 	h := newHooks(t)
 	h.setState(1000, 999_999_999, MaskEnabled)
 	for i := 0; i < 500; i++ {
@@ -220,8 +236,10 @@ func TestHooksDisabledPassesThrough(t *testing.T) {
 	if got := time.Unix(sec, nsec); !near(got, before, time.Second) {
 		t.Errorf("disabled clock_gettime = %v, want real time ~%v", got, before)
 	}
-	if got := time.Unix(h.time(0), 0); !near(got, before, 2*time.Second) {
-		t.Errorf("disabled time() = %v, want real time ~%v", got, before)
+	if hasTime {
+		if got := time.Unix(h.time(0), 0); !near(got, before, 2*time.Second) {
+			t.Errorf("disabled time() = %v, want real time ~%v", got, before)
+		}
 	}
 }
 

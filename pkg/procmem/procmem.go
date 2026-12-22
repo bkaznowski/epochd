@@ -641,7 +641,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 			}
 			return fmt.Errorf("procmem: PTRACE_GETREGS thread %d: %w", tid, e)
 		}
-		if !inAny(ranges, uintptr(regs.Rip)) {
+		if !inAny(ranges, instructionPointer(&regs)) {
 			return nil
 		}
 		if e := unix.PtraceSingleStep(tid); e != nil {

@@ -787,7 +787,7 @@ func TestEnvDoesNotStackAnExistingEpochdLibrary(t *testing.T) {
 	}
 }
 
-// The library is x86-64 only: a 32-bit or non-x86 program would skip it with a
+// The library is for one architecture: a 32-bit or foreign program would skip it with a
 // one-line warning and run on real time, so it must not be called dynamic.
 func TestClassifyOtherArchitectures(t *testing.T) {
 	for _, tc := range []struct {
@@ -796,10 +796,13 @@ func TestClassifyOtherArchitectures(t *testing.T) {
 		machine  uint16
 		wantKind Kind
 	}{
-		{"x86-64", 2, 62, KindDynamic},
+		{"x86-64", 2, 62, KindOtherArch},
 		{"32-bit x86", 1, 3, KindOtherArch},
 		{"aarch64", 2, 183, KindOtherArch},
 	} {
+		if tc.class == 2 && tc.machine == uint16(nativeMachine) {
+			tc.wantKind = KindDynamic
+		}
 		p := elftest.Foreign(t, tc.class, tc.machine)
 		if got := Classify(p); got != tc.wantKind {
 			t.Errorf("%s: Classify = %v, want %v", tc.name, got, tc.wantKind)
@@ -810,6 +813,35 @@ func TestClassifyOtherArchitectures(t *testing.T) {
 		}
 		if tc.wantKind == KindOtherArch && !errors.Is(err, ErrNotInterposable) {
 			t.Errorf("%s: error %v does not wrap ErrNotInterposable", tc.name, err)
+		}
+	}
+}
+
+// Programs pass NULL to gettimeofday, although some headers declare the pointer
+// nonnull. A compiler that believes them deletes the library's check, and the
+// program then crashes in either mode.
+func TestGettimeofdayAcceptsNull(t *testing.T) {
+	requireTool(t, "python3")
+	for _, frozen := range []bool{false, true} {
+		cmd := exec.Command("python3", "-c",
+			"import ctypes; print(ctypes.CDLL(None).gettimeofday(None, None))")
+		var out bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		h, err := New(time.Now().Add(48 * time.Hour))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer h.Close()
+		if frozen {
+			if err := h.Freeze(time.Now().Add(48 * time.Hour)); err != nil {
+				t.Fatalf("Freeze: %v", err)
+			}
+		}
+		if err := h.Start(cmd); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if err := cmd.Wait(); err != nil || strings.TrimSpace(out.String()) != "0" {
+			t.Errorf("frozen=%v: gettimeofday(NULL) = %q, err %v; want 0", frozen, out.String(), err)
 		}
 	}
 }

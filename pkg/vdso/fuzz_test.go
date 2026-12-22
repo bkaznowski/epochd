@@ -33,6 +33,9 @@ func FuzzParseVDSO(f *testing.F) {
 			"gettimeofday":  info.GettimeofdayAddr,
 			"time":          info.TimeAddr,
 		} {
+			if name == "time" && addr == 0 {
+				continue // an arm64 image, which has no time()
+			}
 			if addr < start || addr >= end {
 				t.Errorf("%s address %#x is outside the mapping [%#x, %#x)", name, addr, start, end)
 			}

@@ -1,4 +1,4 @@
-//go:build linux && amd64 && explore
+//go:build linux && (amd64 || arm64) && explore
 
 package faketime
 

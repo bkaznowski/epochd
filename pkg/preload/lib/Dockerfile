@@ -1,4 +1,4 @@
-# Builds libepochd_preload.so against glibc 2.35 (Ubuntu 22.04), the version
+# Builds libepochd_preload_ARCH.so (amd64 and arm64) against glibc 2.35 (Ubuntu 22.04), the version
 # Redpanda bundles. A library built against an older glibc loads on newer ones,
 # not the reverse, so this is the compatibility floor. Run build.sh instead of
 # using this directly; it exports the .so to pkg/preload/.
@@ -21,38 +21,46 @@
 FROM ubuntu:22.04 AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev binutils \
+        gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu \
  && rm -rf /var/lib/apt/lists/*
 COPY epochd_preload.c /src/epochd_preload.c
-RUN mkdir /out \
- && gcc -std=gnu11 -shared -fPIC -O2 -Wall -Wextra -Werror \
-        -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
-        -nodefaultlibs \
-        -Wl,--build-id=none -Wl,-z,relro,-z,now -s \
-        -o /out/libepochd_preload.so /src/epochd_preload.c \
- && echo "--- dynamic dependencies (must be none) ---" \
- && ! readelf -d /out/libepochd_preload.so | grep NEEDED \
- && echo "--- undefined symbols ---" \
- && nm -D --undefined-only /out/libepochd_preload.so \
- && echo "--- must not need glibc-only helpers ---" \
- && ! nm -D --undefined-only /out/libepochd_preload.so | grep -E '_chk|__stack_chk|GLIBC_' \
- && echo "ok"
+# The verify stages run on the build host, so they cover its own architecture;
+# pkg/preload's tests load the embedded library on each architecture CI runs on.
+RUN set -eu; mkdir /out; \
+    for t in amd64: arm64:aarch64-linux-gnu-; do \
+      arch=${t%%:*}; cross=${t#*:}; lib=/out/libepochd_preload_$arch.so; \
+      ${cross}gcc -std=gnu11 -shared -fPIC -O2 -Wall -Wextra -Werror \
+          -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
+          -nodefaultlibs \
+          $([ $arch = arm64 ] && echo -mno-outline-atomics) \
+          -Wl,--build-id=none -Wl,-z,relro,-z,now -s \
+          -o $lib /src/epochd_preload.c; \
+      echo "--- $arch: dynamic dependencies (must be none) ---"; \
+      ! ${cross}readelf -d $lib | grep NEEDED; \
+      echo "--- $arch: undefined symbols ---"; \
+      ${cross}nm -D --undefined-only $lib; \
+      echo "--- $arch: must not need glibc-only helpers ---"; \
+      ! ${cross}nm -D --undefined-only $lib | grep -E '_chk|__stack_chk|GLIBC_'; \
+    done
 
 FROM scratch AS artifact
-COPY --from=build /out/libepochd_preload.so /libepochd_preload.so
+COPY --from=build /out/ /
 
 # --- verification: load the library into real systems ------------------------
 FROM ubuntu:22.04 AS verify-glibc
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=build /out/libepochd_preload.so /lib/libepochd_preload.so
+ARG TARGETARCH
+COPY --from=build /out/libepochd_preload_${TARGETARCH}.so /lib/libepochd_preload.so
 COPY verify_load.sh verify_deadlines.sh deadline_test.c /
 RUN sh /verify_load.sh /lib/libepochd_preload.so \
  && sh /verify_deadlines.sh /lib/libepochd_preload.so
 
 FROM alpine:3.20 AS verify-musl
 RUN apk add --no-cache gcc musl-dev
-COPY --from=build /out/libepochd_preload.so /lib/libepochd_preload.so
+ARG TARGETARCH
+COPY --from=build /out/libepochd_preload_${TARGETARCH}.so /lib/libepochd_preload.so
 COPY verify_load.sh verify_deadlines.sh deadline_test.c /
 RUN sh /verify_load.sh /lib/libepochd_preload.so \
  && sh /verify_deadlines.sh /lib/libepochd_preload.so

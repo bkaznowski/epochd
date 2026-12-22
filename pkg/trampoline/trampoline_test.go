@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"debug/elf"
-	_ "embed"
 	"encoding/binary"
 	"encoding/hex"
 	"os"
@@ -15,13 +14,6 @@ import (
 	"testing"
 	"time"
 )
-
-// trampolineELF is the linked ELF that trampoline.bin was flattened from. It is
-// only embedded here, in the test binary: it lets the tests below check the
-// blob against the linker's own symbol table instead of pinning opcode bytes.
-//
-//go:embed trampoline.elf
-var trampolineELF []byte
 
 func loadELF(t *testing.T) *elf.File {
 	t.Helper()
@@ -61,6 +53,9 @@ func TestOffsetsMatchLinkedSymbols(t *testing.T) {
 		{"time_entry", TimeEntryOffset},
 		{"g_state", StateOffset},
 	} {
+		if c.got < 0 {
+			continue // not a function of this architecture
+		}
 		addr, ok := syms[c.symbol]
 		if !ok {
 			t.Errorf("symbol %s missing from trampoline.elf", c.symbol)
@@ -113,7 +108,12 @@ func TestEntryOffsetOrdering(t *testing.T) {
 	}{
 		{"ClockGettimeEntryOffset", ClockGettimeEntryOffset},
 		{"GettimeofdayEntryOffset", GettimeofdayEntryOffset},
-		{"TimeEntryOffset", TimeEntryOffset},
+	}
+	if TimeEntryOffset >= 0 {
+		offsets = append(offsets, struct {
+			name   string
+			offset int
+		}{"TimeEntryOffset", TimeEntryOffset})
 	}
 	if ClockGettimeEntryOffset != 0 {
 		t.Errorf("ClockGettimeEntryOffset = %d, want 0", ClockGettimeEntryOffset)
