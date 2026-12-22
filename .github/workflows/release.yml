@@ -1,15 +1,19 @@
 name: Release
 
-# Releases two Go modules from one commit of main:
+# Releases two Go modules and the container images from one commit of main:
 #
 #   vX.Y.Z               the root module, at the commit being released
 #   pkg/faketime/vX.Y.Z  the nested module, at a follow-up commit that pins its
 #                        requirement on the root module to vX.Y.Z
 #
+#   epochd-agent:vX.Y.Z, epochd-controller:vX.Y.Z
+#                        a second name for the images CI built and tested from that
+#                        commit; nothing is rebuilt
+#
 # Both tags and the follow-up commit are published in ONE atomic push, so a failure
-# leaves nothing half-released. Only the GitHub release pages are created
-# afterwards; if that step fails, re-running the workflow with the same version
-# notices the tags exist and just finishes the pages.
+# leaves nothing half-released. The image tags and the GitHub release pages are added
+# afterwards; if either step fails, re-running the workflow with the same version
+# notices the Git tags exist and just finishes the rest.
 
 on:
   workflow_dispatch:
@@ -47,6 +51,7 @@ jobs:
     environment: release
     permissions:
       contents: write # push the tags and the follow-up commit, create releases
+      packages: write # add the version tag to the container images
       actions: read   # read the CI results for this commit
     steps:
       - name: Validate version
@@ -128,6 +133,34 @@ jobs:
               exit 1
             fi
           done
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # CI publishes each image under the SHA of the main commit it was built from. Look
+      # for them before anything is published, in a dry run too. When finishing an earlier
+      # run, the released commit is the one the tag points at, not necessarily this one.
+      - name: Images for the released commit must exist
+        id: images
+        env:
+          OWNER: ${{ github.repository_owner }}
+          RESUME: ${{ steps.state.outputs.resume }}
+        run: |
+          commit="$GITHUB_SHA"
+          if [ "$RESUME" = true ]; then
+            commit=$(git ls-remote origin "refs/tags/$VERSION^{}" | cut -f1)
+            [ -n "$commit" ] || { echo "::error::cannot tell which commit $VERSION points at"; exit 1; }
+          fi
+          for name in agent controller; do
+            docker buildx imagetools inspect "ghcr.io/$OWNER/epochd-$name:$commit" >/dev/null
+          done
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Configure git
         if: steps.state.outputs.resume != 'true'
@@ -217,6 +250,18 @@ jobs:
       - name: Remove the deploy key
         if: always()
         run: rm -rf "$RUNNER_TEMP/ssh"
+
+      # Safe to repeat: it points the version tag at the same image again.
+      - name: Tag the container images
+        if: ${{ !inputs.dry_run }}
+        env:
+          OWNER: ${{ github.repository_owner }}
+          COMMIT: ${{ steps.images.outputs.commit }}
+        run: |
+          for name in agent controller; do
+            image="ghcr.io/$OWNER/epochd-$name"
+            docker buildx imagetools create --tag "$image:$VERSION" "$image:$COMMIT"
+          done
 
       # Safe to repeat: a page that exists is left alone.
       - name: Create GitHub releases

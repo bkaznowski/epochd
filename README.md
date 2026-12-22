@@ -289,6 +289,10 @@ docker build -f Dockerfile.controller --platform linux/amd64 -t epochd-controlle
 
 Both images use `scratch` as the runtime base — no shell, no libc, ~10–50 MB total.
 
+Published images are at `ghcr.io/bkaznowski/epochd-agent` and
+`ghcr.io/bkaznowski/epochd-controller`. Each release is tagged with its version (`vX.Y.Z`);
+`latest` follows `main`.
+
 ---
 
 ## `faketimectl` — manual testing CLI
