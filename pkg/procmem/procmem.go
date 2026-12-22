@@ -71,12 +71,30 @@ type heldSignal struct {
 // NewTracer creates a Tracer with its pinned OS thread already running.
 func NewTracer() *Tracer {
 	t := &Tracer{ch: make(chan func()), quit: make(chan struct{})}
-	go t.loop()
+	go t.loop(nil)
 	return t
 }
 
-func (t *Tracer) loop() {
+// loop serves the Tracer on a thread of its own until Close. It closes locked, if
+// given, once it holds that thread.
+func (t *Tracer) loop(locked chan<- struct{}) {
 	runtime.LockOSThread()
+	if unix.Gettid() == unix.Getpid() {
+		// Go cannot end the process's main thread: it parks it for good, and
+		// anything still traced from it would stay traced. Move to another
+		// thread, holding this one until the new goroutine has its own.
+		next := make(chan struct{})
+		go t.loop(next)
+		<-next
+		runtime.UnlockOSThread()
+		if locked != nil {
+			close(locked)
+		}
+		return
+	}
+	if locked != nil {
+		close(locked)
+	}
 	for {
 		select {
 		case fn := <-t.ch:
