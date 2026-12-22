@@ -1,6 +1,6 @@
 package faketime
 
-// The real implementation (Linux on amd64) and faketime_stub.go (everything else)
+// The real implementation (Linux on amd64 and arm64) and faketime_stub.go (everything else)
 // must expose the same API, or code that builds on a Linux CI machine fails to
 // compile on a developer's laptop. The stub is written by hand, so this test parses
 // both and compares what they export: functions, methods, types, struct fields,

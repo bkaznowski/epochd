@@ -43,14 +43,25 @@ func TestLocateSelf(t *testing.T) {
 		t.Fatalf("DynamicSymbols: %v", err)
 	}
 
-	for _, tc := range []struct {
+	type symbol struct {
 		names []string
 		got   uintptr
-	}{
+	}
+	want := []symbol{
 		{[]string{"clock_gettime", "__vdso_clock_gettime"}, info.ClockGettimeAddr},
 		{[]string{"gettimeofday", "__vdso_gettimeofday"}, info.GettimeofdayAddr},
 		{[]string{"time", "__vdso_time"}, info.TimeAddr},
-	} {
+	}
+	if ef.Machine == elf.EM_AARCH64 {
+		want = []symbol{
+			{[]string{"__kernel_clock_gettime", "__kernel_clock_gettime"}, info.ClockGettimeAddr},
+			{[]string{"__kernel_gettimeofday", "__kernel_gettimeofday"}, info.GettimeofdayAddr},
+		}
+		if info.TimeAddr != 0 {
+			t.Errorf("time addr = 0x%x, want 0: the arm64 vDSO has no time()", info.TimeAddr)
+		}
+	}
+	for _, tc := range want {
 		checkResolvedSymbol(t, ef, syms, data, info.Start, tc.names, tc.got)
 	}
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Rebuilds pkg/preload/libepochd_preload.so, the library embedded by pkg/preload.
+# Rebuilds pkg/preload/libepochd_preload_{amd64,arm64}.so, the libraries embedded by
+# pkg/preload.
 # Run after editing epochd_preload.c and commit the resulting .so, the same way
-# pkg/trampoline/trampoline.bin is committed, so `go build` needs no C toolchain.
+# pkg/trampoline/trampoline_*.bin are committed, so `go build` needs no C toolchain.
 #
 # Before exporting it, the finished library is loaded into a real glibc system and
 # a real musl (Alpine) system; the build fails if either does not see it work.
@@ -10,4 +11,4 @@ cd "$(dirname "$0")"
 docker build --target verify-glibc --progress=plain .
 docker build --target verify-musl --progress=plain .
 docker build --target artifact --output type=local,dest=.. .
-echo "wrote $(cd .. && pwd)/libepochd_preload.so"
+echo "wrote $(cd .. && pwd)/libepochd_preload_{amd64,arm64}.so"

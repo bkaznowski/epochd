@@ -3,7 +3,7 @@
 ## Local processes
 
 These start a small program on a fake clock and assert on what it does. They need
-Linux on x86-64, but no root and no cluster.
+Linux on x86-64 or arm64, but no root and no cluster.
 
 | Use case | Code | What it shows |
 |----------|------|---------------|

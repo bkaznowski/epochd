@@ -49,9 +49,18 @@
 
 #include <stdint.h>
 
+#if defined(__x86_64__)
 #define SYS_clock_gettime 228
 #define SYS_gettimeofday   96
 #define SYS_time          201
+#elif defined(__aarch64__)
+/* The same source builds the arm64 blob. arm64 has no time system call and its
+ * vDSO no time(), so that hook is x86-64 only. */
+#define SYS_clock_gettime 113
+#define SYS_gettimeofday  169
+#else
+#error "unsupported architecture"
+#endif
 
 #define CLOCK_REALTIME        0
 #define CLOCK_REALTIME_COARSE 5
@@ -87,6 +96,8 @@ struct state {
 __attribute__((section(".tramp_state"), used))
 static volatile struct state g_state = { 0, 0, MASK_ENABLED, 0, 0 };
 
+#if defined(__x86_64__)
+
 /* The `syscall` instruction clobbers rcx (return rip) and r11 (rflags). */
 static inline long raw_syscall1(long nr, long a1)
 {
@@ -107,6 +118,32 @@ static inline long raw_syscall2(long nr, long a1, long a2)
                      : "rcx", "r11", "memory");
     return ret;
 }
+
+#define cpu_relax() __builtin_ia32_pause()
+
+#else /* __aarch64__ */
+
+/* The kernel preserves every register but x0, which carries the result. */
+static inline long raw_syscall1(long nr, long a1)
+{
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+
+static inline long raw_syscall2(long nr, long a1, long a2)
+{
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a1;
+    register long x1 __asm__("x1") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory");
+    return x0;
+}
+
+#define cpu_relax() __asm__ volatile("yield")
+
+#endif
 
 /* How long a reader waits for a writer to finish before it gives up and uses what
  * it last read. A live writer holds seq odd for the length of two syscalls, but it
@@ -136,7 +173,7 @@ static inline __attribute__((always_inline)) struct snap read_state(void)
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (!(before & 1u) && __atomic_load_n(&g_state.seq, __ATOMIC_RELAXED) == before)
             break;
-        __builtin_ia32_pause();
+        cpu_relax();
     }
     return s;
 }
@@ -225,6 +262,8 @@ int gettimeofday_entry(struct timeval *tv, void *tz)
     return 0;
 }
 
+#if defined(__x86_64__)
+
 /* time(time_t *tloc) -> seconds since epoch, also stored to *tloc if non-NULL.
  *
  * Deliberately does not use the time() syscall for the advancing-mode real
@@ -260,3 +299,5 @@ long time_entry(long *tloc)
         *tloc = result;
     return result;
 }
+
+#endif /* __x86_64__ */

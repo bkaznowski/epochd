@@ -1,3 +1,5 @@
+# The architecture to build and test: this machine's, unless set.
+ARCH                 ?= $(shell go env GOARCH)
 CLUSTER              := epochd-dev
 TEST_CLUSTER         := epochd-test
 IMAGE_TAG            := dev
@@ -24,10 +26,10 @@ cluster: check-deps
 delete-cluster:
 	kind delete cluster --name $(CLUSTER)
 
-# Build both images for linux/amd64.
+# Build both images for linux/$(ARCH).
 images:
-	docker build -f Dockerfile.agent      --platform linux/amd64 -t $(AGENT_IMAGE) .
-	docker build -f Dockerfile.controller --platform linux/amd64 -t $(CONTROLLER_IMAGE) .
+	docker build -f Dockerfile.agent      --platform linux/$(ARCH) -t $(AGENT_IMAGE) .
+	docker build -f Dockerfile.controller --platform linux/$(ARCH) -t $(CONTROLLER_IMAGE) .
 
 # The images the integration tests run are made from binaries compiled here, with the
 # same flags as the Dockerfiles, rather than by `docker build` compiling everything in
@@ -36,7 +38,7 @@ images:
 # for each Dockerfile's `build` stage, so the same `FROM scratch` stage and entrypoint
 # are what is tested; CI's "Build images" job still builds the Dockerfiles in full on
 # every pull request. Keep these flags in step with the Dockerfiles.
-GO_BUILD_LINUX := CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w"
+GO_BUILD_LINUX := CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w"
 
 prebuilt:
 	$(GO_BUILD_LINUX) -o bin/agent/agent ./cmd/agent
@@ -44,9 +46,9 @@ prebuilt:
 	$(GO_BUILD_LINUX) -o bin/clockprinter/clockprinter ./test/targets/clockprinter
 
 images-test: prebuilt
-	docker build -f Dockerfile.agent        --platform linux/amd64 --build-context build=bin/agent        -t $(AGENT_IMAGE) .
-	docker build -f Dockerfile.controller   --platform linux/amd64 --build-context build=bin/controller   -t $(CONTROLLER_IMAGE) .
-	docker build -f Dockerfile.clockprinter --platform linux/amd64 --build-context build=bin/clockprinter -t $(CLOCKPRINTER_IMAGE) .
+	docker build -f Dockerfile.agent        --platform linux/$(ARCH) --build-context build=bin/agent        -t $(AGENT_IMAGE) .
+	docker build -f Dockerfile.controller   --platform linux/$(ARCH) --build-context build=bin/controller   -t $(CONTROLLER_IMAGE) .
+	docker build -f Dockerfile.clockprinter --platform linux/$(ARCH) --build-context build=bin/clockprinter -t $(CLOCKPRINTER_IMAGE) .
 
 # Load the locally built images into the kind cluster so pods can use them
 # without a registry push.
@@ -153,7 +155,7 @@ test-integration: check-deps
 	$(MAKE) kind-down-test
 
 # Test coverage of both modules, merged and filtered the way CI reports it (see
-# scripts/coverage.sh). pkg/faketime's tests need Linux on amd64 and ptrace. The result
+# scripts/coverage.sh). pkg/faketime's tests need Linux on amd64 or arm64, and ptrace. The result
 # is in coverage-out/: coverage-summary.md, and coverage-root.out / coverage-faketime.out
 # for `go tool cover -html=...`.
 coverage:

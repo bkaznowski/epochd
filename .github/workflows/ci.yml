@@ -22,8 +22,18 @@ jobs:
   # the slowest one and not for the sum. This job keeps the name "Test" because the
   # ruleset on main requires it; the others are required there too.
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Test
+            runner: ubuntu-latest
+            arch: amd64
+          - name: Test (arm64)
+            runner: ubuntu-24.04-arm
+            arch: arm64
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,7 +53,9 @@ jobs:
       - name: Test (root module)
         run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-root.out -covermode=atomic
 
+      # Coverage is reported from amd64 only; both jobs would claim one artifact name.
       - name: Upload coverage profile
+        if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-root
@@ -57,8 +69,18 @@ jobs:
           mode: save
 
   test-faketime:
-    name: Test (pkg/faketime)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Test (pkg/faketime)
+            runner: ubuntu-latest
+            arch: amd64
+          - name: Test (pkg/faketime, arm64)
+            runner: ubuntu-24.04-arm
+            arch: arm64
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -82,15 +104,17 @@ jobs:
           coverpkg=$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)
           go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
 
+      # Coverage is reported from amd64 only; both jobs would claim one artifact name.
       - name: Upload coverage profile
+        if: matrix.arch == 'amd64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-faketime
           path: pkg/faketime/coverage-faketime.out
 
-  # pkg/faketime has a hand-written stub for every platform but Linux on amd64,
-  # so that code which builds on this runner also builds on a developer's Mac or on
-  # arm64. Vetting it for those targets (and the API parity test, which runs in the
+  # pkg/faketime has a hand-written stub for every platform but Linux on amd64 and
+  # arm64, so that code which builds on this runner also builds on a developer's Mac.
+  # Vetting it for those targets (and the API parity test, which runs in the
   # pkg/faketime tests) is what keeps that true.
 
       - name: Save the Go cache
@@ -117,13 +141,13 @@ jobs:
         with:
           name: vet
 
-      # The four targets are independent, so they are vetted in parallel; the step fails
+      # The targets are independent, so they are vetted in parallel; the step fails
       # if any one of them does.
       - name: Vet
         working-directory: pkg/faketime
         run: |
           fail=0
-          for target in darwin/arm64 darwin/amd64 windows/amd64 linux/arm64; do
+          for target in darwin/arm64 darwin/amd64 windows/amd64 linux/arm64 linux/riscv64; do
             (
               if GOOS="${target%/*}" GOARCH="${target#*/}" go vet ./...; then echo "ok $target"; else echo "vet failed for $target"; exit 1; fi
             ) &
@@ -145,16 +169,26 @@ jobs:
   # container is given ptrace by hand, as the tracer needs it.
   test-distros:
     name: Test on ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Alpine (musl)
+            runner: ubuntu-latest
             variant: alpine
             setup: apk add -q --no-cache gcc musl-dev
           - name: Debian bookworm (glibc 2.36)
+            runner: ubuntu-latest
+            variant: bookworm
+            setup: "true"
+          - name: Alpine (musl), arm64
+            runner: ubuntu-24.04-arm
+            variant: alpine
+            setup: apk add -q --no-cache gcc musl-dev
+          - name: Debian bookworm (glibc 2.36), arm64
+            runner: ubuntu-24.04-arm
             variant: bookworm
             setup: "true"
     steps:
@@ -427,7 +461,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.agent
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: false
           cache-from: type=gha
 
@@ -436,7 +470,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.controller
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: false
           cache-from: type=gha
 
@@ -468,7 +502,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.agent
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/epochd-agent:latest,ghcr.io/${{ github.repository_owner }}/epochd-agent:${{ github.sha }}
           cache-from: type=gha
@@ -479,7 +513,7 @@ jobs:
         with:
           context: .
           file: Dockerfile.controller
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/${{ github.repository_owner }}/epochd-controller:latest,ghcr.io/${{ github.repository_owner }}/epochd-controller:${{ github.sha }}
           cache-from: type=gha

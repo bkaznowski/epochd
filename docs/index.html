@@ -390,7 +390,7 @@ tr:last-child td { border-bottom: none; }
     <a href="https://bkaznowski.github.io/epochd/coverage/"><img src="https://bkaznowski.github.io/epochd/coverage/badge.svg" alt="Coverage"></a>
     <img src="https://img.shields.io/badge/go-1.26-blue.svg" alt="Go 1.26">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license">
-    <img src="https://img.shields.io/badge/platform-linux%20x86--64-lightgrey.svg" alt="linux x86-64">
+    <img src="https://img.shields.io/badge/platform-linux%20x86--64%20%7C%20arm64-lightgrey.svg" alt="linux x86-64 and arm64">
   </div>
 
   <div class="pill-grid">
@@ -531,7 +531,7 @@ tr:last-child td { border-bottom: none; }
   <thead><tr><th>Requirement</th><th>Notes</th></tr></thead>
   <tbody>
     <tr><td>Kubernetes 1.28+</td><td>Uses standard pod listing and informers. Any managed cluster (EKS, GKE, AKS) works.</td></tr>
-    <tr><td>Linux x86-64 nodes</td><td>The trampoline is assembled for <code>x86_64</code> only. ARM64 nodes are not supported yet.</td></tr>
+    <tr><td>Linux x86-64 or arm64 nodes</td><td>The published images cover both architectures.</td></tr>
     <tr><td>Privileged DaemonSet pods</td><td>The agent needs <code>CAP_SYS_PTRACE</code>, <code>hostPID: true</code>, and access to the containerd socket. The provided manifests set this up.</td></tr>
     <tr><td>Container runtime: containerd</td><td>The agent resolves container IDs to PIDs by scanning <code>/proc/*/cgroup</code>. Works with any runtime that uses cgroup v1 or v2 naming.</td></tr>
   </tbody>
@@ -1022,7 +1022,7 @@ s.Advance(24 * time.Hour)</code></pre>
   <div class="compare-card">
     <h3>Constraints</h3>
     <ul>
-      <li>Linux x86-64 only (same as the cluster path)</li>
+      <li>Linux x86-64 or arm64 (same as the cluster path)</li>
       <li>Requires either running the tests natively with <code>CAP_SYS_PTRACE</code>, or in Docker with <code>--cap-add SYS_PTRACE --security-opt seccomp=unconfined</code></li>
       <li>Only injects into processes you own — no injecting into arbitrary running PIDs without elevated permissions</li>
     </ul>
@@ -1729,9 +1729,9 @@ faketimectl run --mode=preload --time=2030-01-01T00:00:00Z -- postgres -D /tmp/p
   <thead><tr><th>Limitation</th><th>Impact</th><th>Workaround / notes</th></tr></thead>
   <tbody>
     <tr>
-      <td><strong>Linux x86-64 only</strong></td>
-      <td>Cannot run on ARM64, macOS, or Windows.</td>
-      <td>The trampoline's JMP patch and <code>syscall</code> sequence are specific to <code>x86_64</code>. ARM64 support is on the roadmap. Tests can be cross-compiled on macOS/Windows and run in Docker or CI.</td>
+      <td><strong>Linux x86-64 and arm64 only</strong></td>
+      <td>Cannot run on macOS, Windows, other architectures, or with 32-bit programs.</td>
+      <td>The trampoline and vDSO patch are written per architecture. Tests can be cross-compiled on macOS/Windows and run in Docker or CI.</td>
     </tr>
     <tr>
       <td><strong>Wall clock only</strong></td>
@@ -1780,11 +1780,11 @@ faketimectl run --mode=preload --time=2030-01-01T00:00:00Z -- postgres -D /tmp/p
   <thead><tr><th>Component</th><th>Requirement</th></tr></thead>
   <tbody>
     <tr><td>Go</td><td>1.26+ (for building; not required at runtime — images use scratch base)</td></tr>
-    <tr><td>Runtime OS</td><td>Linux x86-64 only</td></tr>
+    <tr><td>Runtime OS</td><td>Linux on x86-64 or arm64</td></tr>
     <tr><td>Kubernetes</td><td>1.28+ (for cluster deployment)</td></tr>
     <tr><td>Container runtime</td><td>containerd (for cluster deployment)</td></tr>
     <tr><td>Docker</td><td>Any recent version, for building images or running tests on macOS/Windows</td></tr>
-    <tr><td>Docker</td><td>Only needed to rebuild the compiled artifacts after editing their C sources (<code>pkg/trampoline/src/build.sh</code>, <code>pkg/preload/lib/build.sh</code>). The built <code>trampoline.bin</code> and <code>libepochd_preload.so</code> are committed to the repo.</td></tr>
+    <tr><td>Docker</td><td>Only needed to rebuild the compiled artifacts after editing their C sources (<code>pkg/trampoline/src/build.sh</code>, <code>pkg/preload/lib/build.sh</code>). The built <code>trampoline_*.bin</code> and <code>libepochd_preload_*.so</code> are committed to the repo.</td></tr>
   </tbody>
 </table>
 </div>

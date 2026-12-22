@@ -5,8 +5,8 @@
 # stored blobs are already LF, so this changes checkouts only.
 * text=auto eol=lf
 
-# Committed build artifacts embedded with go:embed (pkg/trampoline/trampoline.bin,
-# pkg/preload/libepochd_preload.so). Never touch their bytes; do not rely on
+# Committed build artifacts embedded with go:embed (pkg/trampoline/trampoline_*.bin,
+# pkg/preload/libepochd_preload_*.so). Never touch their bytes; do not rely on
 # git's content sniffing to leave them alone.
 *.so  binary
 *.bin binary

@@ -39,40 +39,6 @@ flag is empty, auth is disabled (useful for local development).
 
 ---
 
-## Multi-architecture support (linux/arm64)
-
-**What it unlocks**: running epochd on ARM-based nodes — AWS Graviton,
-Apple Silicon via Docker Desktop Linux VM, Raspberry Pi clusters.
-
-**What's needed**:
-
-- A new assembly payload for AArch64. The trampoline logic is the same; the
-  instruction encoding is entirely different. Key difference: AArch64's `B`
-  (unconditional branch) has only a ±128 MB range, which is often enough but
-  not guaranteed. The safe approach is an indirect branch:
-  ```asm
-  ; patch site (4 bytes at clock_gettime entry):
-  ldr  x16, #8        ; load absolute address from the literal pool (8 bytes ahead)
-  br   x16            ; indirect branch — unlimited range
-  ; literal pool (8 bytes):
-  .quad <trampoline_page_address>
-  ```
-  This requires patching 12 bytes instead of 5, and needs 12 contiguous
-  writable bytes at the vDSO entry — confirm this is available by inspecting
-  the AArch64 vDSO's `clock_gettime` prologue.
-
-- A build-time arch dispatch in `pkg/trampoline` — embed either
-  `trampoline_amd64.bin` or `trampoline_arm64.bin` based on `GOARCH`, and
-  expose the correct `StateOffset` constant for each.
-
-- A separate `pkg/inject` code path for the JMP patch (5-byte x86-64 vs
-  12-byte AArch64 sequence).
-
-- Multi-arch Docker builds in the CI workflow: add `linux/arm64` to the
-  `platforms` field in `build-push-action`.
-
----
-
 ## Helm chart
 
 **What it unlocks**: one-command install with configurable values; versioned

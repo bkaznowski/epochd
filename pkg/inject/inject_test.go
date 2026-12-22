@@ -5,7 +5,6 @@ package inject
 import (
 	"bufio"
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -151,7 +150,7 @@ func TestRemoteMmap(t *testing.T) {
 // TestInjectMechanics verifies the structural result of injectWithTracer:
 //  1. The trampoline payload is written to a new rwx page.
 //  2. The state struct at Handle.StateAddr has the expected initial field values.
-//  3. The vDSO clock_gettime entry is patched with a valid JMP rel32.
+//  3. The vDSO clock_gettime entry is patched with a valid jump.
 //  4. writeState updates the state correctly via process_vm_writev.
 //  5. The child is still alive after Detach.
 func TestInjectMechanics(t *testing.T) {
@@ -195,22 +194,17 @@ func TestInjectMechanics(t *testing.T) {
 		t.Errorf("state.generation = %d, want 0 (initial)", gotGen)
 	}
 
-	// 2 — JMP patch: first byte must be 0xE9 and displacement must target newPage.
-	var jmpBytes [5]byte
+	// 2 — the patch: clock_gettime's entry must jump to the start of the new page.
+	var jmpBytes [hookLen]byte
 	if _, err := procmem.ReadMem(pid, info.ClockGettimeAddr, jmpBytes[:]); err != nil {
-		t.Fatalf("ReadMem (JMP): %v", err)
-	}
-	if jmpBytes[0] != 0xE9 {
-		t.Errorf("vDSO byte[0] = 0x%02x, want 0xE9 (JMP rel32)", jmpBytes[0])
+		t.Fatalf("ReadMem (jump): %v", err)
 	}
 	newPage := h.StateAddr - uintptr(trampoline.StateOffset)
-	wantDisp := int32(int64(newPage) - int64(info.ClockGettimeAddr+5))
-	gotDisp := int32(binary.LittleEndian.Uint32(jmpBytes[1:]))
-	if gotDisp != wantDisp {
-		t.Errorf("JMP displacement = %d (0x%08x), want %d (0x%08x)",
-			gotDisp, uint32(gotDisp), wantDisp, uint32(wantDisp))
+	if dest, ok := decodeJump(info.ClockGettimeAddr, jmpBytes); !ok {
+		t.Errorf("vDSO entry is % x, want a jump", jmpBytes)
+	} else if dest != newPage {
+		t.Errorf("jump goes to 0x%x, want 0x%x", dest, newPage)
 	}
-	t.Logf("JMP rel32: page=0x%x disp=%d", newPage, gotDisp)
 
 	// 3 — writeState: write new values and read them back.
 	newTarget := target.Add(time.Hour)

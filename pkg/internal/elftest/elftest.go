@@ -1,4 +1,4 @@
-// Package elftest builds tiny static x86-64 Linux executables for tests, so they
+// Package elftest builds tiny static Linux executables for tests, so they
 // need no C compiler. It is only for tests.
 package elftest
 
@@ -25,39 +25,19 @@ const (
 // LD_PRELOAD and friends pass straight through), which is what a Python .pex
 // launcher does to its interpreter; the exit status is 127 if the exec fails.
 //
-// The test is skipped on anything but linux/amd64, whose machine code this is.
+// The test is skipped on anything but linux/amd64 and linux/arm64, whose machine
+// code this has.
 func Static(t testing.TB, execPath string) string {
 	t.Helper()
-	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
-		t.Skip("elftest builds linux/amd64 executables")
+	if runtime.GOOS != "linux" || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
+		t.Skip("elftest builds linux/amd64 and linux/arm64 executables")
 	}
 
-	var code []byte
-	if execPath == "" {
-		code = []byte{
-			0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60  (exit)
-			0x31, 0xff, // xor edi, edi
-			0x0f, 0x05, // syscall
-		}
+	machine, code := uint16(62), []byte(nil) // e_machine: x86-64
+	if runtime.GOARCH == "arm64" {
+		machine, code = 183, arm64Code(execPath)
 	} else {
-		// At entry: [rsp] = argc, then argv[0..argc-1], NULL, then envp.
-		code = []byte{
-			0x59,             // pop rcx           ; argc
-			0x48, 0x89, 0xe6, // mov rsi, rsp      ; argv
-			0x48, 0x8d, 0x54, 0xce, 0x08, // lea rdx,[rsi+rcx*8+8] ; envp = argv + argc + 1
-			0x48, 0x8d, 0x3d, 0x13, 0x00, 0x00, 0x00, // lea rdi,[rip+19] ; the path below
-			0xb8, 0x3b, 0x00, 0x00, 0x00, // mov eax, 59  (execve)
-			0x0f, 0x05, // syscall
-			0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60  (exit)
-			0xbf, 0x7f, 0x00, 0x00, 0x00, // mov edi, 127
-			0x0f, 0x05, // syscall
-		}
-		// The lea displacement above (19) is the distance from the end of that
-		// instruction to the path, which follows the code immediately.
-		if len(code) != 35 {
-			t.Fatalf("elftest: launcher code is %d bytes, the displacement assumes 35", len(code))
-		}
-		code = append(code, append([]byte(execPath), 0)...)
+		code = amd64Code(t, execPath)
 	}
 
 	total := uint64(hdrSize + len(code))
@@ -65,7 +45,7 @@ func Static(t testing.TB, execPath string) string {
 	w := func(v any) { binary.Write(&b, binary.LittleEndian, v) } //nolint:errcheck // a bytes.Buffer cannot fail
 	b.Write([]byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0})
 	w(uint16(2))                  // e_type: ET_EXEC
-	w(uint16(62))                 // e_machine: x86-64
+	w(machine)                    // e_machine
 	w(uint32(1))                  // e_version
 	w(uint64(loadAddr + hdrSize)) // e_entry
 	w(uint64(64))                 // e_phoff
@@ -150,4 +130,69 @@ func Foreign(t testing.TB, class byte, machine uint16) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func amd64Code(t testing.TB, execPath string) []byte {
+	t.Helper()
+	var code []byte
+	if execPath == "" {
+		code = []byte{
+			0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60  (exit)
+			0x31, 0xff, // xor edi, edi
+			0x0f, 0x05, // syscall
+		}
+	} else {
+		// At entry: [rsp] = argc, then argv[0..argc-1], NULL, then envp.
+		code = []byte{
+			0x59,             // pop rcx           ; argc
+			0x48, 0x89, 0xe6, // mov rsi, rsp      ; argv
+			0x48, 0x8d, 0x54, 0xce, 0x08, // lea rdx,[rsi+rcx*8+8] ; envp = argv + argc + 1
+			0x48, 0x8d, 0x3d, 0x13, 0x00, 0x00, 0x00, // lea rdi,[rip+19] ; the path below
+			0xb8, 0x3b, 0x00, 0x00, 0x00, // mov eax, 59  (execve)
+			0x0f, 0x05, // syscall
+			0xb8, 0x3c, 0x00, 0x00, 0x00, // mov eax, 60  (exit)
+			0xbf, 0x7f, 0x00, 0x00, 0x00, // mov edi, 127
+			0x0f, 0x05, // syscall
+		}
+		// The lea displacement above (19) is the distance from the end of that
+		// instruction to the path, which follows the code immediately.
+		if len(code) != 35 {
+			t.Fatalf("elftest: launcher code is %d bytes, the displacement assumes 35", len(code))
+		}
+		code = append(code, append([]byte(execPath), 0)...)
+	}
+	return code
+}
+
+func arm64Code(execPath string) []byte {
+	var insns []uint32
+	if execPath == "" {
+		insns = []uint32{
+			0xd2800ba8, // mov x8, #93   (exit)
+			0xd2800000, // mov x0, #0
+			0xd4000001, // svc #0
+		}
+	} else {
+		// At entry: [sp] = argc, then argv[0..argc-1], NULL, then envp.
+		insns = []uint32{
+			0xf94003e3, // ldr x3, [sp]          ; argc
+			0x910023e1, // add x1, sp, #8        ; argv
+			0x8b030c22, // add x2, x1, x3, lsl #3
+			0x91002042, // add x2, x2, #8        ; envp = argv + argc + 1
+			0x100000c0, // adr x0, #24           ; the path below
+			0xd2801ba8, // mov x8, #221          (execve)
+			0xd4000001, // svc #0
+			0xd2800ba8, // mov x8, #93           (exit)
+			0xd2800fe0, // mov x0, #127
+			0xd4000001, // svc #0
+		}
+	}
+	var code []byte
+	for _, insn := range insns {
+		code = binary.LittleEndian.AppendUint32(code, insn)
+	}
+	if execPath != "" {
+		code = append(code, append([]byte(execPath), 0)...)
+	}
+	return code
 }
