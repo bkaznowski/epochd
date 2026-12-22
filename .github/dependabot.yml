@@ -23,6 +23,16 @@ updates:
     groups:
       go-deps:
         patterns: ["*"]
+    # We support the two newest Go releases (see README.md), so the go line in go.mod
+    # must not move past the older one. The Kubernetes 0.38 libraries need Go 1.27:
+    # remove this rule when 1.27 becomes the minimum.
+    ignore:
+      - dependency-name: "k8s.io/api"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/apimachinery"
+        versions: [">=0.38.0"]
+      - dependency-name: "k8s.io/client-go"
+        versions: [">=0.38.0"]
 
   - package-ecosystem: docker
     directory: /
