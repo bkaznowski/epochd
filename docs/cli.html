@@ -16,7 +16,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#inject">Running process</a><a href="#docker">Change a container</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#action">GitHub Action</a><a href="#inject">Running process</a><a href="#docker">Change a container</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
 <main>
 <h1>faketimectl</h1>
 <p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
@@ -48,6 +48,29 @@ faketimectl scan --at=2030-06-01 -- npm test         # only this date</code></pr
 <li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
 <li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
 </ul>
+
+<h3 id="action">Every night, on GitHub</h3>
+<p>The GitHub Action runs a scan, puts the report in the job’s summary, and fails the job if it finds a time bomb. It needs a Linux runner, on x86-64 or arm64.</p>
+<pre><code class="yaml">name: Time bombs
+on:
+  schedule:
+    - cron: &#x27;17 3 * * *&#x27;
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - uses: bkaznowski/epochd@v0.16.0
+        with:
+          command: go test ./...</code></pre>
+<div class="table"><table><thead><tr><th>Input</th><th>Does</th></tr></thead><tbody><tr><td><code>command</code></td><td>What to run, as one simple command. <code>go test ./...</code> if not set. Put several commands in a script.</td></tr><tr><td><code>working-directory</code></td><td>Where to run it</td></tr><tr><td><code>at</code></td><td>Dates to use instead of the built-in ones, separated by spaces</td></tr><tr><td><code>only</code></td><td>Which built-in dates to use, separated by commas</td></tr><tr><td><code>quick</code></td><td><code>true</code> to run once per date, without the extra runs</td></tr><tr><td><code>timezone</code></td><td>Such as <code>Europe/London</code>. Runners use UTC, where the clocks never change, so the two clock-change dates are left out unless you set this.</td></tr><tr><td><code>fail</code></td><td><code>false</code> to report time bombs without failing the job</td></tr><tr><td><code>version</code></td><td>The faketimectl release to use, if not the action’s own</td></tr></tbody></table></div>
+<p>The output <code>found</code> is <code>true</code> or <code>false</code>. If the scan itself cannot run, the job fails whatever <code>fail</code> says.</p>
 
 <h2 id="inject">Change a running process</h2>
 <p>Needs <code>root</code> or <code>CAP_SYS_PTRACE</code>. Linux only.</p>

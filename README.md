@@ -39,6 +39,9 @@ Find tests that will break on a leap day, at New Year or a year from now:
 faketimectl scan -- go test ./...
 ```
 
+There is also a [GitHub Action](https://bkaznowski.github.io/epochd/cli.html#action) that does
+this every night.
+
 If it does not work, `faketimectl doctor` checks what your machine or container allows.
 
 ## Ways to use it
