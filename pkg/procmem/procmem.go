@@ -424,6 +424,27 @@ func (t *Tracer) ReleaseThreads() error {
 	})
 }
 
+// KeepThreads sets ptrace options on every thread Seize stopped except the primary
+// tracee and resumes them, still attached. It returns their ids: from here on their stops
+// are the caller's to collect, and they are the caller's to detach.
+func (t *Tracer) KeepThreads(opts int) (tids []int, err error) {
+	err = t.do(func() error {
+		for _, tid := range t.threads {
+			e := unix.PtraceSetOptions(tid, opts)
+			if e == nil {
+				e = unix.PtraceCont(tid, 0)
+			}
+			if e != nil && !isNoProcess(e) {
+				return fmt.Errorf("procmem: keeping thread %d: %w", tid, e)
+			}
+			tids = append(tids, tid) // one that was killed still has its exit to report
+		}
+		t.threads = nil
+		return nil
+	})
+	return tids, err
+}
+
 // Threads returns the thread ids the Tracer currently has stopped for its
 // primary tracee's thread group, the primary tracee first.
 func (t *Tracer) Threads() []int {

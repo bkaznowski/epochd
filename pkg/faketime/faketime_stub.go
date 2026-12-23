@@ -82,6 +82,9 @@ type TrackingFilter func(path string) bool
 // On non-Linux platforms it is accepted but has no effect.
 func WithTracking() SessionOption { return func(*Session) {} }
 
+// WithMainThreadTracking is not supported on this platform.
+func WithMainThreadTracking() SessionOption { return func(*Session) {} }
+
 // WithTrackingFilter returns a SessionOption that decides tracking per
 // process. On non-Linux platforms it is accepted but has no effect.
 func WithTrackingFilter(_ TrackingFilter) SessionOption { return func(*Session) {} }

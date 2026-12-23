@@ -115,12 +115,19 @@ forked the child is kept for its lifetime, because the signal fires when that th
 `Session.SetTime` and friends skip a process that has exited (even one not yet waited for), so
 calling `Prune` first is not needed.
 
-`faketimectl run --track` follows every thread and process the command starts. The library's
-`WithTracking` follows only the threads that exist at injection, so that a busy server is not
-stopped each time it starts a thread. A child forked from a later thread produces no ptrace
-event; the tracker finds it by sweeping `/proc` every 100 ms and gives it the
-clock's current state. A child like that that goes on to `exec` reads real time until the
-next sweep reaches it.
+`WithTracking` and `faketimectl run --track` follow every thread and process the program
+starts, so a program started from any thread is on the fake clock from its first instruction.
+What that costs:
+
+- Starting a thread takes about 0.3 ms longer, and each signal briefly stops the thread that
+  gets it. A program that reuses its threads hardly notices.
+- `strace` and debuggers cannot attach to a thread that is being followed.
+- Pausing the program with `SIGSTOP` does not work: it is resumed at once.
+
+`WithMainThreadTracking` follows only the main thread of each process, which leaves the other
+threads alone. A process started from one of those is then found by sweeping `/proc` every
+100 ms and given the clock's current state; one that goes on to `exec` reads real time until
+the next sweep reaches it.
 
 ## Absolute deadlines
 

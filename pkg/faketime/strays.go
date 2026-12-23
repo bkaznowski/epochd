@@ -22,14 +22,13 @@ import (
 // nothing for a plain fork, which starts with a copy of its parent's clock; it
 // does mean that a stray that execs (the usual way a service starts a worker)
 // reads real time until the next sweep reaches it, up to one interval later.
-// Only following every new thread (PTRACE_O_TRACECLONE) would close that gap,
-// at the price of a stop for each thread creation.
+// Following every thread, which is the default, closes that gap at the price of a stop
+// for each thread creation; what follows matters with WithMainThreadTracking.
 const strayScanInterval = 100 * time.Millisecond
 
 // A tracker learns of a new child from the PTRACE_EVENT_FORK stop of the
 // thread that forked it. That only works for threads the tracer is attached to,
-// and a thread the tracee creates after injection is not (following clones
-// would mean stopping on every thread start, which servers do constantly). A
+// and with WithMainThreadTracking that is only the main thread of each process. A
 // fork from such a thread therefore produces no event, and the child, which
 // carries a private copy of the clock's state that nothing would ever update,
 // silently stays on whatever time it was born with.
@@ -202,4 +201,19 @@ func processRunning(pid int) bool {
 		return false
 	}
 	return b[i+2] != 'Z' && b[i+2] != 'X'
+}
+
+// parentOf returns the pid of the process that started pid, or 0 if it cannot be read.
+func parentOf(pid int) int {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return 0
+	}
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		if rest, ok := bytes.CutPrefix(line, []byte("PPid:")); ok {
+			n, _ := strconv.Atoi(string(bytes.TrimSpace(rest)))
+			return n
+		}
+	}
+	return 0
 }

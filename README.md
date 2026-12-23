@@ -108,8 +108,9 @@ Images are published as `ghcr.io/bkaznowski/epochd-agent` and
 - **Absolute deadlines can misbehave.** A program that asks the kernel to wait until a
   time computed from the fake clock waits against the real one. Preload mode
   [translates most of these](docs/local-processes.md#absolute-deadlines).
-- **New children can read real time briefly** if they were forked from a thread started
-  after the clock was faked. With tracking on, they are found within about 100 ms.
+- **New processes need tracking.** Without `WithTracking()` or `--track`, a program started
+  after the clock was faked reads real time. A tracked program can't be paused with
+  `SIGSTOP`, or have a debugger attached.
 - **Short-lived programs on Kubernetes can read real time.** The agent looks for new
   processes every second (`--sync-interval`), so a program that starts and finishes between
   two checks is missed.

@@ -138,6 +138,16 @@ func StartFollowingAll(cmd *exec.Cmd, target time.Time, freeze bool) (*Handle, *
 	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskEnabled, followThreads)
 }
 
+// AttachFollowingAll is StartFollowingAll for a process that is already running. It also
+// returns the ids of the process's other threads, all attached and running.
+func AttachFollowingAll(pid int, target time.Time, freeze bool) (*Handle, *procmem.Tracer, []int, error) {
+	if freeze {
+		return injectCoreKeepTracer(pid, target.Unix(), int64(target.Nanosecond()), trampoline.MaskFrozen, true)
+	}
+	sec, nsec := diffSecNsec(target, time.Now())
+	return injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskEnabled, true)
+}
+
 // InjectAtTimeKeepTracer attaches to an already-running process, injects the
 // trampoline in advancing mode, sets PTRACE_O_TRACEFORK|PTRACE_O_TRACEVFORK|
 // PTRACE_O_TRACEEXEC, and resumes it. The caller owns the Tracer and must drive
@@ -145,7 +155,8 @@ func StartFollowingAll(cmd *exec.Cmd, target time.Time, freeze bool) (*Handle, *
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
 func InjectAtTimeKeepTracer(pid int, target time.Time) (*Handle, *procmem.Tracer, error) {
 	sec, nsec := diffSecNsec(target, time.Now())
-	return injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskEnabled)
+	h, tr, _, err := injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskEnabled, false)
+	return h, tr, err
 }
 
 // InjectFrozenKeepTracer is like InjectAtTimeKeepTracer but starts the clock
@@ -153,7 +164,8 @@ func InjectAtTimeKeepTracer(pid int, target time.Time) (*Handle, *procmem.Tracer
 func InjectFrozenKeepTracer(pid int, target time.Time) (*Handle, *procmem.Tracer, error) {
 	sec := target.Unix()
 	nsec := int64(target.Nanosecond())
-	return injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskFrozen)
+	h, tr, _, err := injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskFrozen, false)
+	return h, tr, err
 }
 
 // injectCoreKeepTracer attaches to pid via PTRACE_SEIZE+PTRACE_INTERRUPT,
@@ -168,16 +180,16 @@ func InjectFrozenKeepTracer(pid int, target time.Time) (*Handle, *procmem.Tracer
 // (see procmem.Tracer.Seize) and released once it is done; only the primary
 // thread stays attached. The caller owns the returned Tracer and must Close it
 // when finished.
-func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64) (*Handle, *procmem.Tracer, error) {
+func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64, everyThread bool) (*Handle, *procmem.Tracer, []int, error) {
 	tr := procmem.NewTracer()
 	if err := tr.Seize(pid); err != nil {
 		tr.Close()
-		return nil, nil, fmt.Errorf("inject: Seize pid %d: %w", pid, err)
+		return nil, nil, nil, fmt.Errorf("inject: Seize pid %d: %w", pid, err)
 	}
-	fail := func(err error) (*Handle, *procmem.Tracer, error) {
+	fail := func(err error) (*Handle, *procmem.Tracer, []int, error) {
 		tr.Detach() //nolint:errcheck
 		tr.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// Read maps while the process is ptrace-stopped — address space is stable.
 	info, err := vdso.Locate(pid)
@@ -188,18 +200,25 @@ func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64) (*Handle, *proc
 	if err != nil {
 		return fail(err)
 	}
-	// The patch is in: let every other thread run again, then arm fork/exec
+	// The patch is in: let every other thread run again, attached or not, then arm
 	// tracing on the primary one and resume it.
-	if err := tr.ReleaseThreads(); err != nil {
+	options := followProcesses
+	var threads []int
+	if everyThread {
+		options = followThreads
+		if threads, err = tr.KeepThreads(options); err != nil {
+			return fail(fmt.Errorf("inject: KeepThreads: %w", err))
+		}
+	} else if err := tr.ReleaseThreads(); err != nil {
 		return fail(fmt.Errorf("inject: ReleaseThreads: %w", err))
 	}
-	if err := tr.SetOptions(followProcesses); err != nil {
+	if err := tr.SetOptions(options); err != nil {
 		return fail(fmt.Errorf("inject: SetOptions: %w", err))
 	}
 	if err := tr.Cont(0); err != nil {
 		return fail(fmt.Errorf("inject: Cont parent: %w", err))
 	}
-	return h, tr, nil
+	return h, tr, threads, nil
 }
 
 func injectFollowChildKeepTracer(cmd *exec.Cmd, sec, nsec int64, mask uint64, options int) (*Handle, *procmem.Tracer, error) {

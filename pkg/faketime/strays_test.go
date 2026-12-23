@@ -60,6 +60,16 @@ func TestFaketimeForkerHelper(t *testing.T) {
 // PTRACE_EVENT_FORK, so it would keep the clock it was born with: a SetTime on
 // the tracker would reach its siblings and miss it.
 func TestTrackerFollowsChildrenForkedFromUnattachedThreads(t *testing.T) {
+	testTrackerFollowsForks(t, true)
+}
+
+// With every thread followed, the same program leaves nothing for the sweep to find.
+func TestTrackerFollowsChildrenForkedFromAnyThread(t *testing.T) {
+	testTrackerFollowsForks(t, false)
+}
+
+func testTrackerFollowsForks(t *testing.T, mainThreadOnly bool) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +88,7 @@ func TestTrackerFollowsChildrenForkedFromUnattachedThreads(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeForkerHelper", "-test.v")
 	cmd.Env = append(os.Environ(), forkerEnv+"=1")
 	cmd.Stdout = pw
-	ct, err := StartWithTracking(cmd, time.Now().Add(firstOffset))
+	ct, err := startTracked("StartWithTracking", cmd, time.Now().Add(firstOffset), false, mainThreadOnly)
 	pw.Close()
 	if err != nil {
 		t.Fatalf("StartWithTracking: %v", err)
@@ -102,7 +112,10 @@ func TestTrackerFollowsChildrenForkedFromUnattachedThreads(t *testing.T) {
 	strays := len(ct.strays)
 	ct.mu.Unlock()
 	t.Logf("%d of %d children were found by the sweep (the rest by fork events)", strays, forkerChildren)
-	if strays == 0 {
+	if !mainThreadOnly && strays > 0 {
+		t.Errorf("%d children were not reported by an event", strays)
+	}
+	if mainThreadOnly && strays == 0 {
 		t.Skip("every child happened to fork from an attached thread; nothing to exercise")
 	}
 
