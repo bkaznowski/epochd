@@ -126,6 +126,10 @@ func cmdRun(args []string) error {
 	if *modeName == modePreload {
 		return runPreload(cmdArgs, target, *freeze, info)
 	}
+	skip, passed := scanNote()
+	if skip {
+		return nil
+	}
 
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Stdin = os.Stdin
@@ -202,7 +206,9 @@ func cmdRun(args []string) error {
 	if exitCode != 0 {
 		stopForwarding()
 		exitFunc(exitCode)
+		return nil
 	}
+	passed()
 	return nil
 }
 

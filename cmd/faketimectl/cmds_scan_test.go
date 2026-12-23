@@ -134,3 +134,109 @@ func TestRunsGo(t *testing.T) {
 		t.Fatalf("exit %d, %v\n%s", exit, err, report)
 	}
 }
+
+// goModule writes a module with one test per package, and returns its directory.
+func goModule(t *testing.T, tests map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	files := map[string]string{"go.mod": "module bombs\n\ngo 1.26\n"}
+	for pkg, body := range tests {
+		files[pkg+"/x_test.go"] = "package " + pkg + `
+
+import ("os"; "testing"; "time")
+
+var _ = os.Args
+
+func Test(t *testing.T) {
+	now := time.Now()
+	_ = now
+	` + body + "\n}\n"
+	}
+	for name, text := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func TestScanFindsTheDayAFailureStarts(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	runs := filepath.Join(t.TempDir(), "runs")
+	t.Setenv("RUNS", runs)
+	dir := goModule(t, map[string]string{
+		"early": `if now.After(time.Date(2028, 7, 4, 0, 0, 0, 0, time.UTC)) { t.Fatal("early") }`,
+		"late":  `if now.After(time.Date(2028, 9, 6, 0, 0, 0, 0, time.UTC)) { t.Fatal("late") }`,
+		"leap":  `if now.Month() == 2 && now.Day() == 29 { t.Fatal("leap") }`,
+		"fine": `f, _ := os.OpenFile(os.Getenv("RUNS"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("x")
+	f.Close()`,
+	})
+	report, exit, err := runScan(t, "--at=2028-02-29", "--at=2028-06-01", "--at=2028-10-01", "--at=2028-11-01", "--", "go", "-C", dir, "test", "./...")
+	if err != nil || exit != 1 {
+		t.Errorf("exit %d, %v", exit, err)
+	}
+	for _, want := range []string{
+		"works at 2028-02-28 12:00, fails at 2028-02-29 12:00, and works again a day later\n                    in " + dir + "/leap\n",
+		"works at 2028-07-03 12:00, fails at 2028-07-04 12:00\n                    in " + dir + "/early\n",
+		"works at 2028-09-05 12:00, fails at 2028-09-06 12:00\n                    in " + dir + "/late\n",
+		"2028-11-01      still fails since",
+		"Failed at 3 of 4 dates",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("the report lacks %q", want)
+		}
+	}
+	// Once for today and once for each date: it has no part in the search.
+	if b, _ := os.ReadFile(runs); len(b) != 5 {
+		t.Errorf("the package without a failure ran %d times, want 5", len(b))
+	}
+	if t.Failed() {
+		t.Log(report)
+	}
+}
+
+func TestScanFindsTheDayForAnyCommand(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	report, exit, err := runScan(t, "--at=2031-05-01", "--", "sh", "-c", `test "$(date +%Y%m%d)" -lt 20300215`)
+	if err != nil || exit != 1 || !strings.Contains(report, "works at 2030-02-14 12:00, fails at 2030-02-15 12:00\n") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+func TestScanTellsFlakyFailuresFromTimeBombs(t *testing.T) {
+	once := filepath.Join(t.TempDir(), "once")
+	for name, command := range map[string]string{
+		"works there the next time": `test "$(date +%Y)" -lt 2030 || test -e ` + once + ` || { touch ` + once + `; exit 1; }`,
+		"fails today too":           `test "$(date +%Y)" -lt 2030 && ! test -e ` + once + `.2 || { touch ` + once + `.2; exit 1; }`,
+	} {
+		report, exit, err := runScan(t, "--at=2031-05-01", "--", "sh", "-c", command)
+		if err != nil || exit != 0 || !strings.Contains(report, "flaky  2031-05-01") || !strings.Contains(report, "No time bombs") {
+			t.Errorf("%s: exit %d, %v\n%s", name, exit, err, report)
+		}
+	}
+
+	// One package that fails by chance does not hide one that fails because of the date.
+	t.Setenv("ONCE", once+".3")
+	dir := goModule(t, map[string]string{
+		"bomb":  `if now.Year() >= 2030 { t.Fatal("bomb") }`,
+		"flaky": `if _, err := os.Stat(os.Getenv("ONCE")); err != nil && now.Year() >= 2030 { os.WriteFile(os.Getenv("ONCE"), nil, 0o600); t.Fatal("flaky") }`,
+	})
+	report, exit, err := runScan(t, "--at=2030-01-09", "--", "go", "-C", dir, "test", "./...")
+	if err != nil || exit != 1 || !strings.Contains(report, "in "+dir+"/bomb\n") || strings.Contains(report, "in "+dir+"/flaky\n") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+func TestScanQuickRunsOncePerDate(t *testing.T) {
+	runs := filepath.Join(t.TempDir(), "runs")
+	report, exit, err := runScan(t, "--quick", "--at=2031-05-01", "--", "sh", "-c", `echo >>`+runs+`; test "$(date +%Y)" -lt 2030`)
+	b, _ := os.ReadFile(runs)
+	if err != nil || exit != 1 || len(b) != 2 || !strings.Contains(report, "FAIL   2031-05-01") {
+		t.Errorf("ran %d times, exit %d, %v\n%s", len(b), exit, err, report)
+	}
+}

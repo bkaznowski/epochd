@@ -32,6 +32,7 @@ func cmdScan(args []string) error {
 	only := fs.String("only", "", "comma-separated `names` of built-in dates to use (see --list)")
 	list := fs.Bool("list", false, "print the dates and exit")
 	verbose := fs.Bool("verbose", false, "show the command's output as it runs")
+	quick := fs.Bool("quick", false, "run once per date: do not check failures again, or look for the day they start")
 	var extra []string
 	fs.Func("at", "also run at this `date`, 2030-01-31 or RFC 3339; may be repeated. Without --only, replaces the built-in dates", func(s string) error {
 		extra = append(extra, s)
@@ -68,7 +69,7 @@ func cmdScan(args []string) error {
 
 	command := fs.Args()
 	if len(command) == 0 {
-		return fmt.Errorf("scan: a command is required\nusage: faketimectl scan [--only=NAMES] [--at=DATE]... [--verbose] [--] COMMAND [ARGS]")
+		return fmt.Errorf("scan: a command is required\nusage: faketimectl scan [--only=NAMES] [--at=DATE]... [--quick] [--verbose] [--] COMMAND [ARGS]")
 	}
 	self, err := scanSelf()
 	if err != nil {
@@ -77,7 +78,7 @@ func cmdScan(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	s := &scanner{self: self, command: command, verbose: *verbose}
+	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick}
 	if err := s.prepare(); err != nil {
 		return fmt.Errorf("scan: %w", err)
 	}
@@ -99,9 +100,12 @@ type scanner struct {
 	self    string
 	command []string
 	verbose bool
+	quick   bool
 
 	goTool bool   // the command is the go tool, so only what it runs is faked
+	dir    string // holds the two below
 	cache  string // a throwaway GOCACHE for whatever runs on the fake clock
+	state  string // where go's test binaries are noted; see scanNote
 }
 
 // prepare decides how to fake the clock of the command.
@@ -135,13 +139,19 @@ func (s *scanner) prepare() error {
 	if err != nil {
 		return err
 	}
-	s.cache = dir
+	s.dir, s.cache, s.state = dir, filepath.Join(dir, "cache"), filepath.Join(dir, "state")
+	for _, d := range []string{s.cache, s.state} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			s.cleanup()
+			return err
+		}
+	}
 	return nil
 }
 
 func (s *scanner) cleanup() {
-	if s.cache != "" {
-		os.RemoveAll(s.cache) //nolint:errcheck
+	if s.dir != "" {
+		os.RemoveAll(s.dir) //nolint:errcheck
 	}
 }
 
@@ -155,7 +165,7 @@ func (s *scanner) commandAt(ctx context.Context, t time.Time) *exec.Cmd {
 	if s.goTool {
 		cmd = exec.CommandContext(ctx, s.command[0], s.command[1:]...)
 		flags := strings.TrimSpace(os.Getenv("GOFLAGS") + fmt.Sprintf(` -count=1 '-exec=env "GOCACHE=%s" "%s" run --quiet --track --time=%s --'`, s.cache, s.self, stamp))
-		cmd.Env = append(os.Environ(), "GOFLAGS="+flags)
+		cmd.Env = append(os.Environ(), "GOFLAGS="+flags, scanStateEnv+"="+s.state)
 	} else {
 		args := append([]string{"run", "--quiet", "--track", "--time=" + stamp, "--"}, s.command...)
 		cmd = exec.CommandContext(ctx, s.self, args...)
@@ -187,7 +197,8 @@ func (s *scanner) try(ctx context.Context, cmd *exec.Cmd) (ok bool, output strin
 }
 
 // scan runs the command at the current date, to be sure that it works there, and
-// then at each of dates. It returns how many failed.
+// then at each of dates. A failure is checked again, to be sure that the date is the
+// cause, and then the day it starts is looked for. It returns how many dates failed.
 func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err error) {
 	// Before anything is blamed on a date, check that a clock can be faked at all.
 	probe := exec.CommandContext(ctx, s.self, "run", "--quiet", "--track", "--time=2030-01-01T00:00:00Z", "--", s.self, "version")
@@ -196,7 +207,8 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 	}
 
 	fmt.Fprintf(stdout, "%-6s %-15s ", "", "today")
-	ok, out, err := s.try(ctx, s.commandAt(ctx, time.Now()))
+	now := time.Now()
+	ok, _, out, err := s.runAt(ctx, now, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -207,16 +219,32 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 	}
 	fmt.Fprintln(stdout, "works")
 
+	passes := []scanPass{{at: now}}
+	var failures []scanFailure
+	unsteady := 0
 	for _, d := range dates {
 		began := time.Now()
-		ok, out, err := s.try(ctx, s.commandAt(ctx, d.Time))
+		ok, dirs, out, err := s.runAt(ctx, d.Time, nil)
 		if err != nil {
 			return failed, err
 		}
+		confirmed := !ok
+		if !ok && !s.quick {
+			if confirmed, dirs, err = s.confirm(ctx, d.Time, dirs); err != nil {
+				return failed, err
+			}
+		}
 		verdict := "ok"
-		if !ok {
+		switch {
+		case ok:
+			passes = append(passes, scanPass{at: d.Time})
+		case confirmed:
 			verdict = "FAIL"
 			failed++
+			failures = append(failures, scanFailure{d, dirs})
+		default:
+			verdict = "flaky"
+			unsteady++
 		}
 		fmt.Fprintf(stdout, "%-6s %-15s %s  %s (%.1fs)\n", verdict, d.Name, d.Time.Format("2006-01-02 15:04"), d.Why, time.Since(began).Seconds())
 		if !ok {
@@ -224,6 +252,14 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 		}
 	}
 
+	if failed > 0 && !s.quick {
+		if err := s.findStarts(ctx, failures, passes); err != nil {
+			return failed, err
+		}
+	}
+	if unsteady > 0 {
+		fmt.Fprintf(stdout, "\nThe failures marked flaky are not due to the date: run again, the command worked there, or failed today too.\n")
+	}
 	if failed == 0 {
 		fmt.Fprintf(stdout, "\nNo time bombs found at %d dates.\n", len(dates))
 	} else {
