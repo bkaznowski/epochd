@@ -31,7 +31,7 @@ h2{font-size:1.45rem;letter-spacing:-.015em;margin:2.75rem 0 .9rem}
 h3{font-size:1.15rem}
 h2.center{text-align:center;margin-top:.5rem}
 p{margin:.8rem 0}
-ul{margin:.8rem 0 .8rem 1.25rem}
+ul,ol{margin:.8rem 0 .8rem 1.25rem}
 li{margin:.35rem 0}
 .lead{font-size:1.15rem;color:var(--muted)}
 

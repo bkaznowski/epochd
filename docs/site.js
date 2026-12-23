@@ -31,4 +31,4 @@ if (links.length) {
 // On narrow screens the current tab can start out of view.
 const tabs = document.querySelector('.tabs');
 const here = tabs.querySelector('[aria-current]');
-tabs.scrollLeft = here.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - here.offsetWidth) / 2;
+if (here) tabs.scrollLeft = here.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - here.offsetWidth) / 2;

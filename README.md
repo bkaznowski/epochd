@@ -108,7 +108,7 @@ Images are published as `ghcr.io/bkaznowski/epochd-agent` and
 ## More
 
 - [Debugging](DEBUGGING.md): what to do when a process does not see the fake time.
-- [How it works](docs/internals.md)
+- [How it works](https://bkaznowski.github.io/epochd/how-it-works.html) ([contributor detail](docs/internals.md))
 - [Contributing](CONTRIBUTING.md): building and testing.
 
 ## Supported Go versions

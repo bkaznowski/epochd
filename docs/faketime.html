@@ -68,7 +68,7 @@ if err := s.Start(worker); err != nil {
 }
 
 s.Advance(time.Hour) // both move together</code></pre>
-<p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. Without it, only the programs you add are faked.</p>
+<p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. Without it, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
 
 <h2 id="helpers">Test helpers</h2>
 <p>Each one sets up the fake clock, runs your function and cleans up.</p>
@@ -90,7 +90,7 @@ s.Advance(time.Hour) // both move together</code></pre>
 <p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>faketimectl doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
 <p>Complete, runnable examples (certificate expiry, a daily job, token expiry) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
 
-<footer>MIT licensed · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
 </main>
 </div>
 <script src="site.js"></script>
