@@ -8,6 +8,7 @@
 package e2e_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -165,6 +166,83 @@ func TestTimeshiftUpdate(t *testing.T) {
 			}
 			t.Logf("UpdateTimeshift verified: %d → %d", firstTarget.Year(), secondTarget.Year())
 			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("WithTime: %v", err)
+	}
+}
+
+// TestTimeshiftReachesProcessStartedLater starts a second clockprinter in a pod
+// that is already on a fake clock. A new program begins on real time, and only
+// the agent's periodic check can move it to the fake one: nothing here updates
+// the timeshift.
+func TestTimeshiftReachesProcessStartedLater(t *testing.T) {
+	controllerURL := os.Getenv("EPOCHD_URL")
+	if controllerURL == "" {
+		t.Skip("EPOCHD_URL not set — run via 'make e2e'")
+	}
+
+	ctx := context.Background()
+	client := sdk.NewClient(controllerURL).WithToken(os.Getenv("EPOCHD_TOKEN"))
+
+	const (
+		ns  = "epochd-e2e"
+		pod = "newproctest"
+	)
+
+	exec.Command("kubectl", "create", "namespace", ns).Run() //nolint:errcheck
+	t.Cleanup(func() {
+		runCmd(t, "kubectl", "delete", "pod", pod, "-n", ns, "--ignore-not-found=true")
+	})
+
+	runCmd(t, "kubectl", "run", pod,
+		"-n", ns,
+		"--image="+clockprinterImage(),
+		"--image-pull-policy=Never",
+		"--restart=Never",
+		"--labels=app=newproctest",
+	)
+	runCmd(t, "kubectl", "wait",
+		"-n", ns,
+		"pod/"+pod,
+		"--for=condition=Ready",
+		"--timeout=60s",
+	)
+
+	target := time.Now().UTC().AddDate(1, 0, 0).Truncate(time.Second)
+
+	err := sdk.WithTime(ctx, client, ns, "app=newproctest", target, 10*time.Minute,
+		func(ctx context.Context, ts *sdk.Timeshift) error {
+			// Cancelling kills kubectl, which ends the stream.
+			execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(execCtx, "kubectl", "exec", "-n", ns, pod, "--", "/clockprinter")
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				return err
+			}
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				return fmt.Errorf("kubectl exec: %w", err)
+			}
+			defer func() {
+				cancel()
+				_ = cmd.Wait()
+			}()
+
+			var seen []string
+			lines := bufio.NewScanner(stdout)
+			for lines.Scan() {
+				seen = append(seen, lines.Text())
+				if lastYear(lines.Text()) == fmt.Sprintf("%d", target.Year()) {
+					t.Logf("new process was on the fake clock after %d line(s)", len(seen))
+					return nil
+				}
+			}
+			return fmt.Errorf("the new process never printed year %d\noutput:\n%s\nstderr:\n%s",
+				target.Year(), strings.Join(seen, "\n"), stderr.String())
 		},
 	)
 	if err != nil {
