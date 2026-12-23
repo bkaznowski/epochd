@@ -106,6 +106,11 @@ type scanner struct {
 	dir    string // holds the two below
 	cache  string // a throwaway GOCACHE for whatever runs on the fake clock
 	state  string // where go's test binaries are noted; see scanNote
+
+	// Set if go test fails today, to scan the rest. See leaveOut.
+	passing []string // the package directories to scan
+	skip    []string // those whose tests fail today
+	left    int      // how many packages are left out, with those that do not build
 }
 
 // prepare decides how to fake the clock of the command.
@@ -208,16 +213,19 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 
 	fmt.Fprintf(stdout, "%-6s %-15s ", "", "today")
 	now := time.Now()
-	ok, _, out, err := s.runAt(ctx, now, nil)
+	ok, failing, out, err := s.runAt(ctx, now, nil)
 	if err != nil {
 		return 0, err
 	}
-	if !ok {
+	if ok {
+		fmt.Fprintln(stdout, "works")
+	} else if some, err := s.leaveOut(ctx, failing, out); err != nil {
+		return 0, err
+	} else if !some {
 		fmt.Fprintln(stdout, "fails")
 		s.show(out)
 		return 0, errors.New("the command fails at today's date, so the other dates would show nothing. Check that it passes on its own first")
 	}
-	fmt.Fprintln(stdout, "works")
 
 	passes := []scanPass{{at: now}}
 	var failures []scanFailure
@@ -264,6 +272,9 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 		fmt.Fprintf(stdout, "\nNo time bombs found at %d dates.\n", len(dates))
 	} else {
 		fmt.Fprintf(stdout, "\nFailed at %d of %d dates.\n", failed, len(dates))
+	}
+	if s.left > 0 {
+		fmt.Fprintf(stdout, "Not scanned: %s failing today.\n", packages(s.left))
 	}
 	return failed, nil
 }

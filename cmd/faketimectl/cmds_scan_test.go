@@ -240,3 +240,49 @@ func TestScanQuickRunsOncePerDate(t *testing.T) {
 		t.Errorf("ran %d times, exit %d, %v\n%s", len(b), exit, err, report)
 	}
 }
+
+func TestScanLeavesOutPackagesThatFailToday(t *testing.T) {
+	t.Setenv("ONCE", filepath.Join(t.TempDir(), "once"))
+	dir := goModule(t, map[string]string{
+		"fine":   ``,
+		"bomb":   `if now.Year() >= 2030 { t.Fatal("bomb") }`,
+		"broken": `t.Fatal("always")`,
+		"chance": `if _, err := os.Stat(os.Getenv("ONCE")); err != nil { os.WriteFile(os.Getenv("ONCE"), nil, 0o600); t.Fatal("once") }
+	if now.Year() >= 2030 { t.Fatal("chance") }`,
+		"unbuilt": `undefined()`,
+	})
+	report, exit, err := runScan(t, "--at=2029-12-30", "--at=2030-01-02", "--", "go", "-C", dir, "test", "./...")
+	if err != nil || exit != 1 {
+		t.Errorf("exit %d, %v", exit, err)
+	}
+	for _, want := range []string{
+		"today           fails in 2 packages, left out of the scan:\n",
+		" " + dir + "/broken\n",
+		" bombs/unbuilt (does not build)\n",
+		"ok     2029-12-30",
+		"FAIL   2030-01-02",
+		"in " + dir + "/bomb\n",
+		"in " + dir + "/chance\n",
+		"Not scanned: 2 packages failing today.",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("the report lacks %q", want)
+		}
+	}
+	if strings.Contains(report, "in "+dir+"/broken") || strings.Contains(report, "in "+dir+"/fine") {
+		t.Error("the report blames a package that does not depend on the date")
+	}
+	if t.Failed() {
+		t.Log(report)
+	}
+}
+
+func TestScanStopsIfEveryPackageFailsToday(t *testing.T) {
+	for name, body := range map[string]string{"fails": `t.Fatal("always")`, "unbuilt": `undefined()`} {
+		dir := goModule(t, map[string]string{"only": body})
+		report, _, err := runScan(t, "--at=2030-01-02", "--", "go", "-C", dir, "test", "./...")
+		if err == nil || !strings.Contains(err.Error(), "today") || strings.Contains(report, "2030-01-02") {
+			t.Errorf("%s: err = %v\n%s", name, err, report)
+		}
+	}
+}
