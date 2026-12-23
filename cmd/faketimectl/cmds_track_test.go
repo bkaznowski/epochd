@@ -172,3 +172,28 @@ func TestRunTrackLeavesSurvivorsRunning(t *testing.T) {
 		}
 	}
 }
+
+// A command can exit straight after starting a program, before that program has made the
+// first stop every new tracee makes. Letting go must not leave it stopped.
+func TestRunTrackDoesNotFreezeNewbornPrograms(t *testing.T) {
+	requireTool(t, "sh")
+	requireTool(t, "sleep")
+	dir := t.TempDir()
+	captureStderr(t)
+	const runs, each = 60, 4
+	for i := range runs {
+		out := filepath.Join(dir, strconv.Itoa(i))
+		// Each child says it ran by making a file; one left stopped never does.
+		script := `for c in 1 2 3 4; do (: > "$0.$c") & done; exit 0`
+		if err := cmdRun([]string{"--track", "--time=2030-06-01T00:00:00Z", "--", "sh", "-c", script, out}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ran []string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if ran, _ = filepath.Glob(filepath.Join(dir, "*")); len(ran) == runs*each {
+			return
+		}
+	}
+	t.Errorf("%d of %d programs ran; the rest were left stopped", len(ran), runs*each)
+}

@@ -4,6 +4,7 @@
 package procmem
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -303,7 +304,7 @@ func seizeStopAll(tids []int) (stopped []int, err error) {
 	var pending []int
 	for _, tid := range tids {
 		if e := unix.PtraceSeize(tid); e != nil {
-			if errors.Is(e, unix.ESRCH) {
+			if errors.Is(e, unix.ESRCH) || errors.Is(e, unix.EPERM) && exiting(tid) {
 				continue // exited since it was listed
 			}
 			err = fmt.Errorf("procmem: PTRACE_SEIZE pid %d: %w", tid, e)
@@ -334,6 +335,18 @@ func seizeStopAll(tids []int) (stopped []int, err error) {
 		}
 	}
 	return stopped, err
+}
+
+// exiting reports whether a thread has exited, whether or not it has been cleaned up yet.
+// The kernel refuses to attach to one that has not with EPERM.
+func exiting(tid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/stat")
+	if err != nil {
+		return true
+	}
+	// "tid (name) S ...": the name may hold spaces and parentheses.
+	i := bytes.LastIndexByte(b, ')')
+	return i+2 < len(b) && (b[i+2] == 'Z' || b[i+2] == 'X')
 }
 
 // listThreads returns the thread ids of the thread group led by pid.
@@ -422,6 +435,27 @@ func (t *Tracer) ReleaseThreads() error {
 		t.releaseThreadsLocked()
 		return nil
 	})
+}
+
+// KeepThreads sets ptrace options on every thread Seize stopped except the primary
+// tracee and resumes them, still attached. It returns their ids: from here on their stops
+// are the caller's to collect, and they are the caller's to detach.
+func (t *Tracer) KeepThreads(opts int) (tids []int, err error) {
+	err = t.do(func() error {
+		for _, tid := range t.threads {
+			e := unix.PtraceSetOptions(tid, opts)
+			if e == nil {
+				e = unix.PtraceCont(tid, 0)
+			}
+			if e != nil && !isNoProcess(e) {
+				return fmt.Errorf("procmem: keeping thread %d: %w", tid, e)
+			}
+			tids = append(tids, tid) // one that was killed still has its exit to report
+		}
+		t.threads = nil
+		return nil
+	})
+	return tids, err
 }
 
 // Threads returns the thread ids the Tracer currently has stopped for its
@@ -783,6 +817,40 @@ func (t *Tracer) WaitAnyNonBlocking() (int, unix.WaitStatus, error) {
 	return pid, ws, err
 }
 
+// DetachUnannounced lets go of every tracee the Tracer still has, and is for use after
+// DetachAll once the process the Tracer started has exited. What is left then are new
+// processes whose creation was never reported, because the thread that started them was
+// killed first. Each is about to make its first stop, or has made it.
+func (t *Tracer) DetachUnannounced() error {
+	return t.do(func() error {
+		deadline := time.Now().Add(stopWait)
+		var err error
+		for {
+			var ws unix.WaitStatus
+			pid, e := unix.Wait4(-1, &ws, unix.WNOHANG|unix.WNOTHREAD|unix.WALL, nil)
+			switch {
+			case errors.Is(e, unix.EINTR):
+			case e != nil:
+				return err // ECHILD: nothing is left
+			case pid == 0:
+				if time.Now().After(deadline) {
+					return errors.Join(err, errors.New("procmem: a new process did not make its first stop in time"))
+				}
+				time.Sleep(time.Millisecond)
+			case ws.Stopped() && ws.StopSignal() == unix.SIGSTOP:
+				err = errors.Join(err, detachErr(ptraceDetachSig(pid, 0)))
+			case ws.Stopped():
+				sig := 0
+				if ws.StopSignal() != unix.SIGTRAP {
+					sig = int(ws.StopSignal())
+				}
+				unix.PtraceCont(pid, sig) //nolint:errcheck
+				err = errors.Join(err, detachAllOf([]int{pid}))
+			}
+		}
+	})
+}
+
 // WaitAny is WaitAnyNonBlocking, but blocks until there is an event. The Tracer can do
 // nothing else meanwhile, so it suits a caller that only reacts to events.
 func (t *Tracer) WaitAny() (int, unix.WaitStatus, error) {
@@ -989,6 +1057,10 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 				// Someone else's signal: pass it on, it is not ours to eat.
 				unix.PtraceCont(t.pid, int(sig)) //nolint:errcheck
 			}
+			// The kernel forgets a PTRACE_INTERRUPT when the tracee makes another stop
+			// before getting to it, so that has to be asked for again. A SIGSTOP stays
+			// pending.
+			t.asked = t.signalled
 			return false, nil
 		}
 	}
