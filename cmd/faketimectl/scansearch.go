@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,8 +23,8 @@ const scanStateEnv = "FAKETIMECTL_SCAN_STATE"
 // one package's test binary, running in the package's directory. It reports whether to
 // skip the command because the scan is only interested in other packages.
 //
-// The note says that the package failed. It is taken back by passed, so it also stands
-// if the binary, or run itself, is killed.
+// The note says that the package failed. It is changed by passed, so it also stands if
+// the binary, or run itself, is killed.
 func scanNote() (skip bool, passed func()) {
 	passed = func() {}
 	state := os.Getenv(scanStateEnv)
@@ -35,17 +36,26 @@ func scanNote() (skip bool, passed func()) {
 	if err != nil {
 		return false, passed
 	}
-	if only, err := os.ReadFile(filepath.Join(state, "only")); err == nil && !slices.Contains(strings.Split(string(only), "\n"), dir) {
+	listed := func(name string) (exists, contains bool) {
+		b, err := os.ReadFile(filepath.Join(state, name))
+		return err == nil, slices.Contains(strings.Split(string(b), "\n"), dir)
+	}
+	if exists, contains := listed("only"); exists && !contains {
 		return true, passed
 	}
-	note := filepath.Join(state, "failed-"+strconv.Itoa(os.Getpid()))
+	if _, contains := listed("skip"); contains {
+		return true, passed
+	}
+	pid := strconv.Itoa(os.Getpid())
+	note := filepath.Join(state, "failed-"+pid)
 	if os.WriteFile(note, []byte(dir), 0o600) != nil {
 		return false, passed
 	}
-	return false, func() { os.Remove(note) } //nolint:errcheck
+	return false, func() { os.Rename(note, filepath.Join(state, "passed-"+pid)) } //nolint:errcheck
 }
 
-// setOnly makes the next runs skip the tests of every package not in dirs; nil runs all.
+// setOnly makes the next runs skip the tests of every package not in dirs; nil runs all
+// but those in s.skip.
 func (s *scanner) setOnly(dirs []string) error {
 	old, _ := filepath.Glob(filepath.Join(s.state, "*"))
 	for _, f := range old {
@@ -53,15 +63,18 @@ func (s *scanner) setOnly(dirs []string) error {
 			return err
 		}
 	}
+	name := "only"
 	if len(dirs) == 0 {
-		return nil
+		if name, dirs = "skip", s.skip; len(dirs) == 0 {
+			return nil
+		}
 	}
-	return os.WriteFile(filepath.Join(s.state, "only"), []byte(strings.Join(dirs, "\n")), 0o600)
+	return os.WriteFile(filepath.Join(s.state, name), []byte(strings.Join(dirs, "\n")), 0o600)
 }
 
-// failedDirs returns the package directories whose tests failed in the last run.
-func (s *scanner) failedDirs() []string {
-	notes, _ := filepath.Glob(filepath.Join(s.state, "failed-*"))
+// noted returns the package directories whose tests "failed" or "passed" in the last run.
+func (s *scanner) noted(result string) []string {
+	notes, _ := filepath.Glob(filepath.Join(s.state, result+"-*"))
 	var dirs []string
 	for _, n := range notes {
 		if b, err := os.ReadFile(n); err == nil {
@@ -81,9 +94,64 @@ func (s *scanner) runAt(ctx context.Context, t time.Time, dirs []string) (ok boo
 	}
 	ok, output, err = s.try(ctx, s.commandAt(ctx, t))
 	if !ok {
-		failed = s.failedDirs()
+		failed = s.noted("failed")
+		// If go already failed today, say because a package does not build, its exit
+		// status tells nothing. What counts is that every test expected to pass did.
+		if want := s.passing; len(failed) == 0 && len(want) > 0 {
+			if len(dirs) > 0 {
+				want = dirs
+			}
+			passed := s.noted("passed")
+			ok = !slices.ContainsFunc(want, func(d string) bool { return !slices.Contains(passed, d) })
+		}
 	}
 	return ok, failed, output, err
+}
+
+// unbuilt matches the lines in which go test reports a package it could not test.
+var unbuilt = regexp.MustCompile(`(?m)^FAIL\t(\S+) \[(?:build|setup) failed\]$`)
+
+// leaveOut deals with a command that failed today, printing output. If it is go test,
+// the packages that failed are left out of the scan. It reports whether any are left.
+func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) (bool, error) {
+	passing := s.noted("passed")
+	if len(failed) > 0 && !s.quick {
+		// A failure by chance is no reason to leave a package out.
+		if _, _, _, err := s.runAt(ctx, time.Now(), failed); err != nil {
+			return false, err
+		}
+		passing = append(passing, s.noted("passed")...)
+		failed = slices.DeleteFunc(failed, func(d string) bool { return slices.Contains(passing, d) })
+	}
+	if len(passing) == 0 {
+		return false, nil
+	}
+	s.passing, s.skip = passing, failed
+
+	var names []string
+	for _, d := range failed {
+		names = append(names, relative(d))
+	}
+	for _, m := range unbuilt.FindAllStringSubmatch(output, -1) {
+		names = append(names, m[1]+" (does not build)")
+	}
+	s.left = len(names)
+	if len(names) == 0 {
+		fmt.Fprintln(stdout, "works, but not every time")
+		return true, nil
+	}
+	fmt.Fprintf(stdout, "fails in %s, left out of the scan:\n", packages(len(names)))
+	for _, n := range names {
+		fmt.Fprintf(stdout, "%-24s%s\n", "", n)
+	}
+	return true, nil
+}
+
+func packages(n int) string {
+	if n == 1 {
+		return "1 package"
+	}
+	return strconv.Itoa(n) + " packages"
 }
 
 // confirm runs a command that failed at t again, at t and at today's date. The date is
