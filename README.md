@@ -246,20 +246,6 @@ go test ./pkg/trampoline/ -v
 go test ./pkg/inject/ -v
 ```
 
-### Key tests by name
-
-| Test | Package | What it checks |
-|------|---------|----------------|
-| `TestLocateSelf` | `pkg/vdso` | Resolves `clock_gettime`, `gettimeofday`, and `time` in the test process's own vDSO |
-| `TestTracerBasic` | `pkg/procmem` | Attach, ReadMem, WriteMem, PokeText, Detach |
-| `TestStateOffsetRegression` | `pkg/trampoline` | `StateOffset` constant matches actual binary layout |
-| `TestEntryOffsetRegression` | `pkg/trampoline` | Each hook stub's offset matches the assembled bytes at that address |
-| `TestEncodeDecodeRoundTrip` | `pkg/trampoline` | `EncodeState` / `DecodeState` are inverses |
-| `TestRemoteMmap` | `pkg/inject` | Remote mmap allocates a new rwx page in target |
-| `TestInjectMechanics` | `pkg/inject` | State struct fields, JMP displacement, setOffset, child survives Detach |
-| `TestInjectObserved` | `pkg/inject` | End-to-end: injected process prints timestamps ~24 h ahead |
-| `TestInjectRoundTrip` | `pkg/inject` | Full cycle: inject +24 h → verify → SetTime(now) → verify reset |
-
 ---
 
 ## Building
@@ -812,8 +798,7 @@ err = session.Advance(24 * time.Hour)
   `clock_gettime` additionally covers `CLOCK_REALTIME_COARSE`. Monotonic/boottime clock IDs
   deliberately pass through unchanged, so internal timeout/latency logic in the target
   process (e.g. PostgreSQL's `statement_timeout`, lock waits) keeps seeing real elapsed
-  time — shifting them would be surprising (see `FUTURE.md` for a design sketch if you want
-  this as an opt-in).
+  time — shifting them would be surprising.
 
 - **Resetting does not remove the hooks.** After `Reset`, the process reads real time but
   still goes through the trampoline, so each wall-clock read is a real syscall.
@@ -823,6 +808,19 @@ err = session.Advance(24 * time.Hour)
 - **Sleeps and timers are not faked.** Moving the clock does not wake a process that is
   already sleeping until a later time. See [the examples](examples/README.md#writing-your-own).
 
+- **Absolute deadlines in vDSO mode are not translated.** A program that hands the kernel a
+  `CLOCK_REALTIME` deadline computed from the fake clock waits against the real one. Preload
+  mode translates most of these, though not `mq_timedreceive`, `mq_timedsend` or a `dup()`ed
+  timerfd.
+
+- **A child forked from a thread started after injection can read real time briefly.** The
+  tracker finds it within about 100 ms.
+
+- **One controller replica.** Its state lives in a ConfigMap (1 MiB limit) and there is no
+  leader election.
+
+- **AppArmor and SELinux nodes are untested.** See [deploy/README.md](deploy/README.md).
+
 - **State reads are a seqlock.** A `SetTime` racing with a concurrent `clock_gettime`
   cannot be seen half done. Measured while the clock was flipped between two values as fast
   as possible: 0 torn reads in 310 million reads over 93,000 updates; before the seqlock,
@@ -831,54 +829,3 @@ err = session.Advance(24 * time.Hour)
 - **`process_vm_writev` on the state struct requires the kernel to allow cross-process
   writes.** On kernels with strict LSM policies beyond Yama, this may fail even with
   `CAP_SYS_PTRACE`.
-
----
-
-## Project status
-
-| Phase | Deliverable | Status |
-|-------|-------------|--------|
-| 0 | Project scaffolding | ✅ |
-| 1 | vDSO discovery (`pkg/vdso`) | ✅ |
-| 2 | ptrace primitives (`pkg/procmem`) | ✅ |
-| 3 | Remote mmap (`remoteMmap` in `pkg/inject`) | ✅ |
-| 4 | Trampoline assembly (`pkg/trampoline`) | ✅ |
-| 5 | Injection orchestration (`pkg/inject`) | ✅ |
-| 6 | Local validation harness (`faketimectl`, integration test) | ✅ |
-| 7 | Node agent gRPC service (`cmd/agent`) | ✅ |
-| 8 | Control-plane HTTP+JSON API (`cmd/controller`) | ✅ |
-| 9 | Kubernetes manifests (`deploy/`) | ✅ |
-| 10 | e2e test SDK (`pkg/sdk`) | ✅ |
-| 11 | Optional TTL | ✅ |
-| 12 | Dockerfiles | ✅ |
-| 13 | GitHub open-source setup | ✅ |
-| 14 | GitHub Actions CI | ✅ |
-| 15 | Local cluster e2e (kind + Makefile) | ✅ |
-| 16 | List timeshifts (`GET /timeshifts`) | ✅ |
-| 17 | Health endpoint + `WithTimeT` SDK helper | ✅ |
-| 18 | Handle recovery (pod/agent restarts) | ✅ |
-| 19 | Prometheus metrics | ✅ |
-| 20 | Controller restart recovery (ConfigMap persistence) | ✅ |
-| 21 | Graceful agent shutdown (SIGTERM drain) | ✅ |
-| 22 | Dry-run / resolve mode (`GET /resolve`) | ✅ |
-| 23 | Agent handle status RPC (`GetStatus`) | ✅ |
-| 25 | Local process injection (`pkg/faketime`, non-Kubernetes) | ✅ |
-| 26 | Conflict guard (reject overlapping timeshifts, `409 Conflict`) | ✅ |
-| 27 | `faketimectl` subcommand completeness (`update`, `status`) | ✅ |
-| 28 | Structured logging (`log/slog`, JSON output, `LOG_LEVEL`) | ✅ |
-| 29 | TTL expiry Kubernetes Events + `timeshift_expired_total` counter | ✅ |
-| 30 | Lease-based leader election (`coordination.k8s.io/Lease`) | 🔲 |
-| 31 | Validating webhook admission controller | 🔲 |
-| 32 | `pkg/faketime` Attach path (`CAP_SYS_PTRACE`) | ✅ |
-| 33 | Integration test harness (`make test-integration`, kind) | ✅ |
-| 34 | Freeze mode (pin clock at fixed instant, `--freeze` / `MaskFrozen`) | ✅ |
-| 35 | Advance-by-duration (`PATCH duration`, `advance --by`, `AdvanceTimeshift`, `Handle.Advance`) | ✅ |
-| 36 | Offset-based timeshift storage (live `time` in GET responses) | ✅ |
-| 37 | proto `freeze` field on `InjectRequest` / `SetTimeRequest` | ✅ |
-| 38 | `pkg/faketime`: `Handle.EffectiveTime()`, `Handle.PID()`, `Handle.IsAlive()`, `Session.Close()` | ✅ |
-| 39 | `pkg/faketime`: `StartWithTracking` / `ChildTracker` — auto-inject into forked child processes via `PTRACE_O_TRACEFORK` | ✅ |
-| 40 | `pkg/faketime`: exec-survivor injection — re-inject after `exec()` via `PTRACE_O_TRACEEXEC` so processes that self-exec (e.g. PEX bootstrap) or fork+exec retain fake time | ✅ |
-| 42 | `gettimeofday`/`time` vDSO interception (previously only `clock_gettime` was patched, silently missing e.g. PostgreSQL's `GetCurrentTimestamp()`); `CLOCK_REALTIME_COARSE` support; `time()` precision fix (was up to 1s off vs. the other two) | ✅ |
-
-See `plan.md` for the detailed specification of all phases.
-See `FUTURE.md` for longer-horizon improvements (auth, multi-arch, Helm, HA).

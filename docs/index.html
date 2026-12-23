@@ -1761,7 +1761,7 @@ faketimectl run --mode=preload --time=2030-01-01T00:00:00Z -- postgres -D /tmp/p
     <tr>
       <td><strong>No HA for the controller</strong></td>
       <td>The timeshift registry is in-memory and per-process. A controller pod restart causes all active timeshifts to reload from the ConfigMap backup, but handle state in agents is lost and must be re-injected.</td>
-      <td>Controller restart recovery (Phase 20) persists the registry to a ConfigMap. After a restart the controller re-injects via its pod watcher. Brief gaps (&lt; one sweep interval, default 30s) are possible during a restart.</td>
+      <td>Controller restart recovery persists the registry to a ConfigMap. After a restart the controller re-injects via its pod watcher. Brief gaps (&lt; one sweep interval, default 30s) are possible during a restart.</td>
     </tr>
     <tr>
       <td><strong>Single containerd runtime</strong></td>

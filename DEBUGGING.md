@@ -233,7 +233,7 @@ error would. By hand, check in this order:
 3. **Yama.** `cat /proc/sys/kernel/yama/ptrace_scope`: `0` and `1` work (`1` only for your
    own descendants), `2` needs `CAP_SYS_PTRACE`, `3` forbids it.
 4. **Security modules.** AppArmor and SELinux can deny ptrace on top of all that. This has
-   not been tested on those nodes (see CONTEXT.md, limitation 6). `dmesg` and the audit
+   not been tested on those nodes (see the README, "Known limitations"). `dmesg` and the audit
    log show denials.
 5. **Another tracer.** A process can have only one: `TracerPid` in `/proc/PID/status`
    is non-zero if a debugger, `strace` or an EDR agent already holds it.
@@ -265,7 +265,7 @@ policy allows, and the library and state file are put there.
 
 With `WithTracking`, children are followed through fork and re-injected after exec. A child
 forked from a *non-main thread* is found by a periodic `/proc` sweep within about 100 ms, so
-a program that execs immediately may read real time until then (CONTEXT.md, limitation 4).
+a program that execs immediately may read real time until then (the README, "Known limitations").
 If you need that closed, run the target in preload mode: its descendants inherit the clock
 through the environment and have no such gap.
 
@@ -368,9 +368,7 @@ and for a flaky one, run it many times in fresh processes, ideally on one CPU
 too destructive for CI.
 
 **Compare the two preload and vDSO results.** `faketimectl run --mode=preload` and
-`--mode=vdso` on the same command show which mode a discrepancy belongs to. `test/preload-probe`
-is a small C program that prints the clock it sees in several ways (`EPOCHD_PROBE_OFFSET_SEC`
-shifts its answers, to test the harness itself).
+`--mode=vdso` on the same command show which mode a discrepancy belongs to.
 
 **Use `strace`.** `strace -f -e trace=ptrace,wait4,process_vm_writev -p <pid of the epochd
 process>` shows the exact ptrace conversation. Attach it to the process that is tracing,
