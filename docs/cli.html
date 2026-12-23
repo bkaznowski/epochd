@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>faketimectl — command line</title>
+<meta name="description" content="Reference for the faketimectl command line tool.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html" aria-current="page">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#inject">Running process</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
+<main>
+<h1>faketimectl</h1>
+<p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
+
+<h2 id="install">Install</h2>
+<pre><code class="sh">go install github.com/bkaznowski/epochd/cmd/faketimectl@latest</code></pre>
+
+<h2 id="run">Run a command</h2>
+<p>No root and no cluster needed. Linux only.</p>
+<pre><code class="sh">faketimectl run --time=2030-12-31T23:59:55Z --track -- sh -c &#x27;date -u; sleep 10; date -u&#x27;
+faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
+<div class="table"><table><thead><tr><th>Flag</th><th>Does</th></tr></thead><tbody><tr><td><code>--time</code></td><td>The time to fake, in RFC 3339</td></tr><tr><td><code>--freeze</code></td><td>Pin the clock there</td></tr><tr><td><code>--track</code></td><td>Fake the processes the command starts too</td></tr><tr><td><code>--mode</code></td><td><code>vdso</code> (default) or <code>preload</code>. See <a href="faketime.html#modes">modes</a>.</td></tr></tbody></table></div>
+
+<h2 id="inject">Change a running process</h2>
+<p>Needs <code>root</code> or <code>CAP_SYS_PTRACE</code>. Linux only.</p>
+<pre><code class="sh">sudo faketimectl inject --pid=1234 --time=2030-01-01T00:00:00Z
+sudo faketimectl reset --pid=1234</code></pre>
+
+<h2 id="cluster">Manage a cluster</h2>
+<p>Needs <a href="epochd.html#install">epochd installed</a>, with <code>EPOCHD_URL</code> and <code>EPOCHD_TOKEN</code> set.</p>
+<pre><code class="sh">faketimectl create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
+faketimectl advance &lt;id&gt; --by=24h
+faketimectl delete &lt;id&gt;</code></pre>
+<div class="table"><table><thead><tr><th>Command</th><th>Does</th></tr></thead><tbody><tr><td><code>create --namespace --selector --time [--ttl] [--freeze]</code></td><td>Fake the clock of matching pods</td></tr><tr><td><code>list</code>, <code>get &lt;id&gt;</code></td><td>Show timeshifts</td></tr><tr><td><code>update &lt;id&gt; --time [--freeze]</code></td><td>Move to a new time</td></tr><tr><td><code>advance &lt;id&gt; --by</code></td><td>Move by a duration</td></tr><tr><td><code>delete &lt;id&gt;</code></td><td>Back to the real clock</td></tr><tr><td><code>status &lt;id&gt;</code></td><td>Per-container state</td></tr><tr><td><code>resolve --namespace --selector</code></td><td>Preview matching pods</td></tr></tbody></table></div>
+
+<h2 id="doctor">Check a machine</h2>
+<p><code>doctor</code> reports whether this machine, user and container can fake a clock, and what to change if not. Include its output in bug reports.</p>
+<pre><code class="sh">faketimectl doctor</code></pre>
+
+<footer>MIT licensed · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
