@@ -100,6 +100,9 @@ Images are published as `ghcr.io/bkaznowski/epochd-agent` and
   [translates most of these](docs/local-processes.md#absolute-deadlines).
 - **New children can read real time briefly** if they were forked from a thread started
   after the clock was faked. With tracking on, they are found within about 100 ms.
+- **Short-lived programs on Kubernetes can read real time.** The agent looks for new
+  processes every second (`--sync-interval`), so a program that starts and finishes between
+  two checks is missed.
 - **One controller replica.** Its state lives in a ConfigMap (1 MiB limit) and there is no
   leader election.
 - **AppArmor and SELinux nodes are untested.** See [deploy/README.md](deploy/README.md).

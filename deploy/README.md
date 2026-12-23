@@ -72,6 +72,13 @@ The agent listens on **9433**, not 9100: 9100 is Prometheus node-exporter's defa
 under `hostNetwork` the two would fight over it. The controller's `--agent-port` and the
 DaemonSet's `containerPort`/`hostPort` must agree; `go test ./deploy` checks that.
 
+## New processes
+
+The agent checks each faked container every second and puts processes started since the
+last check on the fake clock. Change this with `--sync-interval` in `daemonset.yaml` (`0`
+turns it off). A shorter interval narrows the window at the cost of more work on the node.
+A program that starts and finishes between two checks reads real time.
+
 ## What the agent can do
 
 The agent is **not** a privileged container. It runs as root with every capability

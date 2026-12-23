@@ -31,6 +31,8 @@ type hook interface {
 	SetTime(target time.Time) error
 	Freeze(target time.Time) error
 	Uninstall() error
+	// Verify reports whether the process is still there and still hooked.
+	Verify() error
 	Generation() uint32
 	StateAddr() uintptr
 }
@@ -58,6 +60,13 @@ type handleEntry struct {
 	procs       []hook // injected processes, in the order they were hooked
 	lastTarget  time.Time
 	containerID string // bare container ID, for Status and for finding new processes
+
+	// State for sync, which keeps processes started later on the same clock.
+	appliedAt time.Time   // when lastTarget was written; an advancing clock runs on from there
+	frozen    bool        // lastTarget is a fixed instant
+	onReal    bool        // Reset put the processes back on the real clock
+	stopped   bool        // released, forgotten or superseded: sync leaves it alone
+	failures  map[int]int // consecutive failed hook attempts, by pid
 	// resetFn overrides reset behaviour; nil means set every process to the real time.
 	// Populated by tests to avoid needing a real PID for process_vm_writev.
 	resetFn func() error
@@ -218,7 +227,7 @@ func (s *server) Inject(ctx context.Context, req *agentpb.InjectRequest) (*agent
 		return nil, status.Errorf(codes.NotFound, "resolve container %q: %v", req.ContainerId, err)
 	}
 
-	entry := &handleEntry{lastTarget: target, containerID: req.ContainerId}
+	entry := &handleEntry{lastTarget: target, appliedAt: time.Now(), frozen: freeze, containerID: req.ContainerId}
 	var firstErr error
 	for _, pid := range pids {
 		// Attaches via PTRACE_SEIZE, writes the trampoline, patches the vDSO, and
@@ -240,6 +249,15 @@ func (s *server) Inject(ctx context.Context, req *agentpb.InjectRequest) (*agent
 	}
 
 	id := newHandleID()
+	// An older handle for this container must not hook new processes with its
+	// own, now stale, time.
+	for _, old := range s.snapshot() {
+		old.mu.Lock()
+		if old.containerID == entry.containerID {
+			old.stopped = true
+		}
+		old.mu.Unlock()
+	}
 	s.mu.Lock()
 	s.handles[id] = entry
 	s.mu.Unlock()
@@ -284,7 +302,8 @@ func (s *server) SetTime(ctx context.Context, req *agentpb.SetTimeRequest) (*age
 	if err := entry.apply(target, freeze, s.reinjector(target, freeze), s.log); err != nil {
 		return nil, s.applyError(req.HandleId, "SetTime", err)
 	}
-	entry.lastTarget = target
+	entry.lastTarget, entry.appliedAt, entry.frozen, entry.onReal = target, time.Now(), freeze, false
+	entry.failures = nil
 	return &agentpb.SetTimeResponse{}, nil
 }
 
@@ -305,7 +324,7 @@ func (s *server) Reset(ctx context.Context, req *agentpb.ResetRequest) (*agentpb
 	if err := entry.apply(now, false, s.reinjector(now, false), s.log); err != nil {
 		return nil, s.applyError(req.HandleId, "Reset", err)
 	}
-	entry.lastTarget = now
+	entry.lastTarget, entry.appliedAt, entry.frozen, entry.onReal = now, now, false, true
 
 	s.log.Info("reset", "handle", req.HandleId[:8], "pids", pidList(entry.procs))
 	return &agentpb.ResetResponse{}, nil
@@ -327,6 +346,9 @@ func (s *server) Release(ctx context.Context, req *agentpb.ReleaseRequest) (*age
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	// From here on sync must not hook anything again, even if this call fails
+	// part of the way and is retried.
+	entry.stopped = true
 
 	// A process that forked from a hooked one carries its own copy of the hook
 	// and was never tracked. Find those too, or they would keep it.
@@ -402,6 +424,114 @@ func (s *server) Status(ctx context.Context, req *agentpb.StatusRequest) (*agent
 // Helpers
 // ---------------------------------------------------------------------------
 
+// syncLoop runs syncAll every interval until ctx is done.
+func (s *server) syncLoop(ctx context.Context, interval time.Duration) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			s.syncAll(ctx)
+		}
+	}
+}
+
+// syncAll brings every handle's container up to date: processes forked or
+// exec'd since the last pass are put on the handle's clock. A process that
+// starts and finishes between two passes is missed.
+func (s *server) syncAll(ctx context.Context) {
+	for _, e := range s.snapshot() {
+		if ctx.Err() != nil {
+			return
+		}
+		e.mu.Lock()
+		s.sync(e)
+		e.mu.Unlock()
+	}
+}
+
+// maxHookAttempts bounds how often sync pauses a process it cannot hook.
+const maxHookAttempts = 3
+
+// sync is one pass over one handle. The caller holds e.mu.
+func (s *server) sync(e *handleEntry) {
+	if e.stopped {
+		return
+	}
+	pids, err := s.inj.pids(e.containerID)
+	if err != nil {
+		return // the container is gone; the next SetTime reports it
+	}
+
+	// Drop processes that exited or exec'd. The latter are picked up again below.
+	known := make(map[int]bool, len(e.procs))
+	kept := e.procs[:0:0]
+	for _, h := range e.procs {
+		if err := h.Verify(); errors.Is(err, inject.ErrHooksLost) || errors.Is(err, unix.ESRCH) {
+			continue
+		}
+		kept = append(kept, h)
+		known[h.Pid()] = true
+	}
+	e.procs = kept
+
+	target := e.lastTarget
+	if !e.frozen {
+		target = time.Now().Add(e.lastTarget.Sub(e.appliedAt))
+	}
+	failures := make(map[int]int)
+	for _, pid := range pids {
+		if known[pid] {
+			continue
+		}
+		if n := e.failures[pid]; n >= maxHookAttempts {
+			failures[pid] = n
+			continue
+		}
+		h, err := s.hookNew(e, pid, target)
+		if err != nil {
+			// Nothing to do for a process without hooks once the clock is real.
+			if errors.Is(err, inject.ErrNotInjected) {
+				continue
+			}
+			failures[pid] = e.failures[pid] + 1
+			if failures[pid] == maxHookAttempts {
+				s.log.Warn("giving up on a process the container started", "container", shortID(e.containerID), "pid", pid, "err", err)
+			}
+			continue
+		}
+		e.procs = append(e.procs, h)
+		s.log.Info("hooked a process the container started", "container", shortID(e.containerID), "pid", pid)
+	}
+	e.failures = failures
+}
+
+// hookNew puts a process the handle does not know about on its clock. After a
+// Reset only a process that carries a copy of the hooks, and so may still hold
+// a fake time, is touched.
+func (s *server) hookNew(e *handleEntry, pid int, target time.Time) (hook, error) {
+	if !e.onReal {
+		return s.inj.inject(pid, target, e.frozen)
+	}
+	h, err := s.inj.adopt(pid)
+	if err != nil {
+		return nil, err
+	}
+	return h, h.SetTime(target)
+}
+
+func (s *server) snapshot() []*handleEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*handleEntry, 0, len(s.handles))
+	for _, e := range s.handles {
+		out = append(out, e)
+	}
+	return out
+}
+
 // adoptNewProcesses hooks processes the container has started since the handle
 // was last touched. Anything that fails is skipped: it may have exited already,
 // and the next call tries again. The caller holds entry.mu.
@@ -436,6 +566,9 @@ func (s *server) reinjector(target time.Time, freeze bool) func(pid int) (hook, 
 func (s *server) applyError(handleID, op string, err error) error {
 	if errors.Is(err, errGone) {
 		s.mu.Lock()
+		if e := s.handles[handleID]; e != nil {
+			e.stopped = true // the caller holds e.mu
+		}
 		delete(s.handles, handleID)
 		s.mu.Unlock()
 		return status.Errorf(codes.NotFound, "%s: handle %q: %v", op, handleID, err)

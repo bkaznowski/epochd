@@ -52,5 +52,6 @@ func (r realHook) Pid() int                       { return r.h.PID }
 func (r realHook) SetTime(target time.Time) error { return r.h.SetTime(target) }
 func (r realHook) Freeze(target time.Time) error  { return r.h.Freeze(target) }
 func (r realHook) Uninstall() error               { return r.h.Uninstall() }
+func (r realHook) Verify() error                  { return r.h.Verify() }
 func (r realHook) Generation() uint32             { return r.h.Generation() }
 func (r realHook) StateAddr() uintptr             { return r.h.StateAddr }

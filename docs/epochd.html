@@ -110,7 +110,7 @@ if err := client.WaitForActive(ctx, ts.ID); err != nil {
 <ul>
 <li>One controller replica. Its state is kept in a ConfigMap, so it survives restarts.</li>
 <li>Two timeshifts cannot target the same container. The second is refused with <code>409 Conflict</code>.</li>
-<li>Processes started after a timeshift is applied may not follow it. See <a href="how-it-works.html#children">new processes</a>.</li>
+<li>Processes started after a timeshift is applied are picked up within about a second, so very short-lived programs can read real time. See <a href="how-it-works.html#children">new processes</a>.</li>
 <li>There is no Helm chart.</li>
 </ul>
 
