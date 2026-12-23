@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -100,7 +101,7 @@ type scanner struct {
 	verbose bool
 
 	goTool bool   // the command is the go tool, so only what it runs is faked
-	cache  string // a throwaway GOCACHE for any other command
+	cache  string // a throwaway GOCACHE for whatever runs on the fake clock
 }
 
 // prepare decides how to fake the clock of the command.
@@ -109,6 +110,9 @@ type scanner struct {
 // cache, which knows nothing of the date, and it deletes build cache entries that
 // look old, which is all of them once it believes it is 2038. So go stays on real
 // time, and its -exec flag puts each test binary on the fake clock.
+//
+// What runs on the fake clock may run go in turn, as make does and as some tests do.
+// It gets a cache of its own, to keep it away from the real one.
 func (s *scanner) prepare() error {
 	switch filepath.Base(s.command[0]) {
 	case "go", "gotestsum":
@@ -120,19 +124,18 @@ func (s *scanner) prepare() error {
 				return errors.New("scan uses go's -exec flag itself, so it cannot be combined with another one")
 			}
 		}
-		if strings.ContainsAny(s.self, `"'`) {
-			return fmt.Errorf("the path of faketimectl must not contain quotes: %s", s.self)
+		for _, path := range []string{s.self, os.TempDir()} {
+			if strings.ContainsAny(path, `"'`) {
+				return fmt.Errorf("the paths of faketimectl and of the temporary directory must not contain quotes: %s", path)
+			}
 		}
 		s.goTool = true
-	default:
-		// The command may run go somewhere inside, as make does. Keep that away from
-		// the real cache for the same reason.
-		dir, err := os.MkdirTemp("", "faketimectl-scan-")
-		if err != nil {
-			return err
-		}
-		s.cache = dir
 	}
+	dir, err := os.MkdirTemp("", "faketimectl-scan-")
+	if err != nil {
+		return err
+	}
+	s.cache = dir
 	return nil
 }
 
@@ -145,10 +148,13 @@ func (s *scanner) cleanup() {
 // commandAt builds the command with its clock starting at t.
 func (s *scanner) commandAt(ctx context.Context, t time.Time) *exec.Cmd {
 	stamp := t.Format(time.RFC3339)
+	// Say that the cache was cleaned at t. Otherwise the first go to run there cleans it,
+	// and deletes what others running at the same time have just written.
+	os.WriteFile(filepath.Join(s.cache, "trim.txt"), strconv.AppendInt(nil, t.Unix(), 10), 0o600) //nolint:errcheck // at worst it is cleaned
 	var cmd *exec.Cmd
 	if s.goTool {
 		cmd = exec.CommandContext(ctx, s.command[0], s.command[1:]...)
-		flags := strings.TrimSpace(os.Getenv("GOFLAGS") + fmt.Sprintf(` -count=1 '-exec="%s" run --quiet --track --time=%s --'`, s.self, stamp))
+		flags := strings.TrimSpace(os.Getenv("GOFLAGS") + fmt.Sprintf(` -count=1 '-exec=env "GOCACHE=%s" "%s" run --quiet --track --time=%s --'`, s.cache, s.self, stamp))
 		cmd.Env = append(os.Environ(), "GOFLAGS="+flags)
 	} else {
 		args := append([]string{"run", "--quiet", "--track", "--time=" + stamp, "--"}, s.command...)

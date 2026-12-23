@@ -89,3 +89,48 @@ func TestScanRefusesWhatItCannotFake(t *testing.T) {
 		}
 	}
 }
+
+// A test may run go itself. On a fake clock that deletes whatever looks old from the
+// build cache, so it must neither get the real cache nor clean its own.
+func TestScanKeepsGoRunByATestOffTheBuildCache(t *testing.T) {
+	requireTool(t, "go")
+	b, err := exec.Command("go", "env", "GOCACHE").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	test := `package runsgo
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestRunsGo(t *testing.T) {
+	b, err := exec.Command("go", "env", "GOCACHE").Output()
+	cache := strings.TrimSpace(string(b))
+	if err != nil || cache == "" || cache == os.Getenv("REAL_CACHE") {
+		t.Fatalf("go uses the cache %q, %v", cache, err)
+	}
+	b, err = os.ReadFile(filepath.Join(cache, "trim.txt"))
+	cleaned, _ := strconv.ParseInt(string(b), 10, 64)
+	if ago := time.Since(time.Unix(cleaned, 0)); err != nil || ago < -time.Minute || ago > time.Hour {
+		t.Fatalf("the cache was last cleaned %v ago, %v; go would clean it now", ago, err)
+	}
+}
+`
+	for name, text := range map[string]string{"go.mod": "module runsgo\n\ngo 1.26\n", "a_test.go": test} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("REAL_CACHE", strings.TrimSpace(string(b)))
+	if report, exit, err := runScan(t, "--only=new-year,year-2038", "--", "go", "-C", dir, "test", "."); err != nil || exit != 0 {
+		t.Fatalf("exit %d, %v\n%s", exit, err, report)
+	}
+}
