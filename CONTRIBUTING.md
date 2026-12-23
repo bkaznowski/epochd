@@ -15,7 +15,11 @@ them after editing their C sources (`pkg/trampoline/src/build.sh`,
 
 ## Tests
 
-There are two Go modules, so run both:
+Before pushing, run `make check`. It lints, vets for other platforms and runs the tests
+of both modules. It needs
+[golangci-lint](https://golangci-lint.run/docs/welcome/install/).
+
+To run only the tests, remember that there are two Go modules:
 
 ```bash
 go test ./...

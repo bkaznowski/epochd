@@ -7,11 +7,15 @@ AGENT_IMAGE          := epochd-agent:$(IMAGE_TAG)
 CONTROLLER_IMAGE     := epochd-controller:$(IMAGE_TAG)
 CLOCKPRINTER_IMAGE   := epochd-clockprinter:$(IMAGE_TAG)
 
-.PHONY: coverage check-deps cluster delete-cluster images load deploy secret e2e \
+.PHONY: check coverage check-deps cluster delete-cluster images load deploy secret e2e \
         test-integration _integration-inner kind-up-test kind-down-test prebuilt images-test
 
 # kubectl context flags for the secret target; empty means the current context.
 KCTX ?=
+
+# Lint, vet and test both modules. Run it before pushing.
+check:
+	@bash scripts/check.sh
 
 check-deps:
 	@command -v kind    >/dev/null || (echo "ERROR: kind not found.    Install: https://kind.sigs.k8s.io"; exit 1)
