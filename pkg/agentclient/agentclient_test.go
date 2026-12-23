@@ -44,6 +44,9 @@ func (f *fakeAgent) Inject(ctx context.Context, _ *agentpb.InjectRequest) (*agen
 		select {
 		case <-time.After(f.hang):
 		case <-ctx.Done():
+			// Not a success: the server sees the deadline too, and its answer can
+			// reach the client before the client's own timer fires.
+			return nil, ctx.Err()
 		}
 	}
 	if f.injectErr != nil {

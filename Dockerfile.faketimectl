@@ -1,0 +1,10 @@
+# Made from the binaries scripts/build-faketimectl.sh leaves in DIST, so the image and
+# the downloads of a release are the same build:
+#
+#   docker build -f Dockerfile.faketimectl DIST/image
+FROM scratch
+ARG TARGETARCH
+LABEL org.opencontainers.image.source=https://github.com/bkaznowski/epochd
+LABEL org.opencontainers.image.licenses=MIT
+COPY ${TARGETARCH}/faketimectl /faketimectl
+ENTRYPOINT ["/faketimectl"]

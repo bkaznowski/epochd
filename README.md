@@ -24,11 +24,14 @@ Kubernetes cluster.
 `faketimectl run` starts a command on a fake clock. It needs no root and no cluster.
 
 ```bash
-go install github.com/bkaznowski/epochd/cmd/faketimectl@latest
+curl -fsSL https://github.com/bkaznowski/epochd/releases/latest/download/faketimectl_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin faketimectl
 
 faketimectl run --time=2030-01-01T00:00:00Z -- date -u
 faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u
 ```
+
+On an arm64 machine, use `faketimectl_linux_arm64.tar.gz`. With Go, you can instead run
+`go install github.com/bkaznowski/epochd/cmd/faketimectl@latest`.
 
 Find tests that will break on a leap day, at New Year or a year from now:
 

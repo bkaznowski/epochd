@@ -64,7 +64,14 @@ docker build -f Dockerfile.agent --platform linux/arm64 -t epochd-agent:dev .
 docker build -f Dockerfile.controller --platform linux/arm64 -t epochd-controller:dev .
 ```
 
-Both images use `scratch` as the runtime base — no shell, no libc, ~10–50 MB total.
+The `faketimectl` image and downloads are only published by a release. To build them:
+
+```bash
+scripts/build-faketimectl.sh /tmp/dist
+docker build -f Dockerfile.faketimectl -t faketimectl:dev /tmp/dist/image
+```
+
+All images use `scratch` as the runtime base — no shell, no libc, ~10–50 MB each.
 
 ## Package layout
 
