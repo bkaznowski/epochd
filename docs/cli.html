@@ -16,7 +16,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#inject">Running process</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#inject">Running process</a><a href="#docker">Change a container</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
 <main>
 <h1>faketimectl</h1>
 <p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
@@ -47,6 +47,18 @@ faketimectl scan --at=2030-06-01 -- npm test         # only this date</code></pr
 <p>Needs <code>root</code> or <code>CAP_SYS_PTRACE</code>. Linux only.</p>
 <pre><code class="sh">sudo faketimectl inject --pid=1234 --time=2030-01-01T00:00:00Z
 sudo faketimectl reset --pid=1234</code></pre>
+
+<h2 id="docker">Change a Docker container</h2>
+<p>Works on a container that is already running, with no change to its image. Give a container name or ID, or the name of a Compose service. Needs <code>root</code>, and Docker on the same Linux machine.</p>
+<pre><code class="sh">sudo faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z
+sudo faketimectl docker reset my-postgres</code></pre>
+<p>This covers the processes running at that moment. Programs started afterwards, by <code>docker exec</code> or a shell script, read real time. To cover those too, add <code>--watch</code>. It keeps running, checks twice a second, follows the container through a restart, and puts the clock back when you press Ctrl-C. A program that finishes between two checks is still missed.</p>
+<aside class="note"><strong>Without root, or inside a virtual machine</strong><p>faketimectl can also run in a helper container that shares the host’s process list:</p></aside>
+<pre><code class="sh">CGO_ENABLED=0 GOBIN=&quot;$PWD&quot; go install github.com/bkaznowski/epochd/cmd/faketimectl@latest
+docker run --rm --pid=host --cap-add SYS_PTRACE \
+  -v /var/run/docker.sock:/var/run/docker.sock -v &quot;$PWD/faketimectl:/faketimectl:ro&quot; \
+  alpine /faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z</code></pre>
+<p>This may also work with Docker Desktop on Mac and Windows, using a Linux build of faketimectl, but that has not been tested.</p>
 
 <h2 id="cluster">Manage a cluster</h2>
 <p>Needs <a href="epochd.html#install">epochd installed</a>, with <code>EPOCHD_URL</code> and <code>EPOCHD_TOKEN</code> set.</p>

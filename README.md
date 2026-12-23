@@ -43,6 +43,7 @@ If it does not work, `faketimectl doctor` checks what your machine or container 
 | You want to | Use | Docs |
 |-------------|-----|------|
 | Run a command, or change the clock of a running process | `faketimectl` | [Local processes](docs/local-processes.md) |
+| Change the clock of a running Docker container | `faketimectl docker` | [CLI](https://bkaznowski.github.io/epochd/cli.html#docker) |
 | Control the clock from Go tests on one machine | `pkg/faketime` | [Local processes](docs/local-processes.md#from-go) |
 | Control the clock of pods in a cluster | the controller and agent | [Below](#kubernetes) |
 
