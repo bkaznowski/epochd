@@ -42,6 +42,8 @@ faketimectl scan --at=2030-06-01 -- npm test         # only this date</code></pr
 <p>It covers the 31st, New Year, 29 February, both clock changes in your time zone, a year from now, and 2038. It exits with status 1 if any date fails, so it can run as a nightly job.</p>
 <ul>
 <li>The command runs once per date, plus once at today’s date to check that it works.</li>
+<li>If a date fails, <code>scan</code> runs the command again there and at today’s date. If it then works there, or fails today too, the failure is marked <code>flaky</code> and does not count.</li>
+<li>For the rest, it looks for the day the failure starts, by halving the days in between: about 15 more runs for a date ten years away. With <code>go test</code>, those runs skip the packages that did not fail. If the result changes back and forth, it finds one of the changes, not always the first. <code>--quick</code> leaves out all these extra runs.</li>
 <li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
 <li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
 </ul>
