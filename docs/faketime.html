@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>faketime — fake time in Go tests</title>
+<meta name="description" content="Control the clock of processes from Go tests, without a cluster.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html" aria-current="page">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#handle">One process</a><a href="#session">Sessions</a><a href="#helpers">Test helpers</a><a href="#modes">Modes</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a></nav>
+<main>
+<h1>faketime</h1>
+<p class="lead">A Go library that fakes the clock of processes on the machine your tests run on. No cluster and no daemon.</p>
+
+<h2 id="quickstart">Quickstart</h2>
+<p><code>faketime</code> is its own module. It needs Linux on x86-64 or arm64.</p>
+<pre><code class="sh">go get github.com/bkaznowski/epochd/pkg/faketime</code></pre>
+<p>Start a program on a fake clock, then move the clock while it runs:</p>
+<pre><code class="go">func TestRenewal(t *testing.T) {
+    cmd := exec.Command(&quot;./myservice&quot;)
+    target := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+
+    faketime.WithProcess(t, cmd, target, func(t *testing.T, h *faketime.Handle) {
+        // myservice now believes it is 2030.
+
+        if err := h.Advance(24 * time.Hour); err != nil {
+            t.Fatal(err)
+        }
+        // ...and now it is 2 January.
+    })
+}</code></pre>
+<p><code>WithProcess</code> starts the command, and puts the clock back when the function returns, even if the test fails. It needs no special permissions.</p>
+<aside class="note "><strong>It fakes other processes, not your test</strong><p>Put the code under test in a program you start. The test process itself keeps real time.</p></aside>
+
+<h2 id="handle">Controlling one process</h2>
+<p><code>Start</code> and <code>StartFrozen</code> give you a <code>Handle</code>. <code>Attach</code> and <code>AttachFrozen</code> do the same for a process that is already running.</p>
+<pre><code class="go">h, err := faketime.Start(cmd, target) // or StartFrozen
+if err != nil {
+    t.Fatal(err)
+}
+defer h.Reset()
+
+h.SetTime(target.Add(time.Hour))  // advancing from here
+h.Freeze(target)                  // pinned
+h.Advance(-30 * time.Minute)      // move it, keeping the mode</code></pre>
+<div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>SetTime(t)</code></td><td>Advancing clock starting at <code>t</code></td></tr><tr><td><code>Freeze(t)</code></td><td>Clock pinned at <code>t</code></td></tr><tr><td><code>Advance(d)</code></td><td>Moves the clock by <code>d</code>, which may be negative</td></tr><tr><td><code>Reset()</code></td><td>Back to the real clock</td></tr><tr><td><code>EffectiveTime()</code></td><td>What the process currently reads</td></tr><tr><td><code>IsFrozen()</code>, <code>IsAlive()</code>, <code>PID()</code></td><td>State of the handle</td></tr></tbody></table></div>
+
+<h2 id="session">Several processes, one clock</h2>
+<p>A <code>Session</code> keeps a group of processes on the same time.</p>
+<pre><code class="go">s := faketime.NewSession(target, faketime.WithTracking())
+defer s.Reset()
+defer s.Close()
+
+if err := s.Start(server); err != nil {
+    t.Fatal(err)
+}
+if err := s.Start(worker); err != nil {
+    t.Fatal(err)
+}
+
+s.Advance(time.Hour) // both move together</code></pre>
+<p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. Without it, only the programs you add are faked.</p>
+
+<h2 id="helpers">Test helpers</h2>
+<p>Each one sets up the fake clock, runs your function and cleans up.</p>
+<div class="table"><table><thead><tr><th>Helper</th><th>Use it for</th><th>Needs <code>CAP_SYS_PTRACE</code></th></tr></thead><tbody><tr><td><code>WithProcess</code>, <code>WithFrozenProcess</code></td><td>A command the test starts</td><td>No</td></tr><tr><td><code>WithChildTracker</code>, <code>WithFrozenChildTracker</code></td><td>A command and everything it starts</td><td>No</td></tr><tr><td><code>WithSession</code></td><td>Several commands on one clock</td><td>No</td></tr><tr><td><code>WithPID</code>, <code>WithFrozenPID</code></td><td>A process that is already running</td><td>Yes</td></tr></tbody></table></div>
+
+<h2 id="modes">vDSO and preload modes</h2>
+<p>There are two ways to fake the clock. The default works on any binary; the other needs no <code>ptrace</code>.</p>
+<div class="table"><table><thead><tr><th></th><th>vDSO (default)</th><th>Preload</th></tr></thead><tbody><tr><td>How</td><td><code>ptrace</code> and a patched vDSO</td><td>An <code>LD_PRELOAD</code> library</td></tr><tr><td>Works on</td><td>Any binary, including Go and static</td><td>Dynamically linked, non-Go binaries (glibc and musl)</td></tr><tr><td>Child processes</td><td>With <code>WithTracking()</code></td><td>Inherit it through the environment</td></tr><tr><td>Absolute deadlines</td><td>Not translated</td><td>Mostly translated</td></tr></tbody></table></div>
+<p>Let a session choose for each program:</p>
+<pre><code class="go">s := faketime.NewSession(target, faketime.WithAutoMode())</code></pre>
+<p><code>WithAutoMode</code> uses preload only for a binary it can tell is dynamically linked and not Go. <code>WithAutoModeLenient</code> prefers preload unless it is known not to work, which suits launchers such as Python <code>.pex</code> files. You can also pick per program with <code>Session.StartMode</code> or <code>WithModeFilter</code>.</p>
+
+<h2 id="permissions">Permissions</h2>
+<p>Processes your test starts need no special permissions. Attaching to one that is already running needs <code>root</code> or <code>CAP_SYS_PTRACE</code>, and a <code>ptrace_scope</code> of 1 or lower:</p>
+<pre><code class="sh">echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope</code></pre>
+<p>In Docker, add <code>--cap-add SYS_PTRACE --security-opt seccomp=unconfined</code>.</p>
+
+<h2 id="problems">When it does not work</h2>
+<p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>faketimectl doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
+<p>Complete, runnable examples (certificate expiry, a daily job, token expiry) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
+
+<footer>MIT licensed · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

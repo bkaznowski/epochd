@@ -14,6 +14,8 @@ A faked clock can either:
 - **advance** from the time you set, at the normal rate, or
 - stay **frozen** at that instant.
 
+**[Read the documentation](https://bkaznowski.github.io/epochd/)**
+
 It runs on **Linux, x86-64 and arm64**, and works on your own machine or on pods in a
 Kubernetes cluster.
 

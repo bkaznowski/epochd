@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>epochd — fake time for Kubernetes pods</title>
+<meta name="description" content="Change the clock of running pods from your end-to-end tests.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html" aria-current="page">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#test">Write a test</a><a href="#sdk">Go SDK</a><a href="#api">HTTP API</a><a href="#security">Security</a><a href="#operating">Good to know</a></nav>
+<main>
+<h1>epochd on Kubernetes</h1>
+<p class="lead">Change the clock of selected pods while they keep running. Your tests talk to a controller; an agent on each node does the work.</p>
+<div class="flow" role="img" aria-label="Your test calls the controller, which calls the agent on each node, which fakes the clock in the matching pods">
+  <div>Your test<small>SDK, HTTP or CLI</small></div><i>→</i><div>Controller<small>one Deployment</small></div><i>→</i><div>Agent<small>one per node</small></div><i>→</i><div>Your pods<small>fake clock</small></div>
+</div>
+<aside class="note warn"><strong>For test clusters only</strong><p>The agent can attach to any process on its node, which is close to root on that node. Do not install it where you would not give its users root.</p></aside>
+
+<h2 id="install">Install</h2>
+<p>You need Linux nodes on x86-64 or arm64. From a clone of the repository:</p>
+<pre><code class="sh">kubectl apply -f deploy/rbac.yaml
+
+# The agent and controller will not start without credentials.
+kubectl -n epochd create secret generic epochd-auth \
+  --from-literal=api-token=&quot;$(openssl rand -hex 32)&quot; \
+  --from-literal=agent-token=&quot;$(openssl rand -hex 32)&quot;
+
+kubectl apply -f deploy/daemonset.yaml
+kubectl apply -f deploy/controller-deployment.yaml
+kubectl -n epochd rollout status daemonset/epochd-agent
+kubectl -n epochd rollout status deployment/epochd-controller</code></pre>
+<p>The manifests use the <code>latest</code> images, which follow <code>main</code>. To stay on a release, change the image tags to its version before applying them.</p>
+<p>Then point your tests at the controller. Inside the cluster it is <code>http://epochd-controller.epochd.svc</code>. From your machine:</p>
+<pre><code class="sh">kubectl -n epochd port-forward svc/epochd-controller 8080:80 &amp;
+export EPOCHD_URL=http://localhost:8080
+export EPOCHD_TOKEN=&quot;$(kubectl -n epochd get secret epochd-auth -o jsonpath=&#x27;{.data.api-token}&#x27; | base64 -d)&quot;</code></pre>
+
+<h2 id="test">Write a test</h2>
+<pre><code class="sh">go get github.com/bkaznowski/epochd</code></pre>
+<pre><code class="go">func TestMonthEnd(t *testing.T) {
+    client := sdk.NewClient(os.Getenv(&quot;EPOCHD_URL&quot;)).WithToken(os.Getenv(&quot;EPOCHD_TOKEN&quot;))
+    monthEnd := time.Date(2030, 1, 31, 23, 59, 0, 0, time.UTC)
+
+    sdk.WithTimeT(t, client, &quot;default&quot;, &quot;app=my-service&quot;, monthEnd, 10*time.Minute,
+        func(t *testing.T, ts *sdk.Timeshift) {
+            // Every matching pod is now on the fake clock.
+
+            _, err := client.AdvanceTimeshift(context.Background(), ts.ID, 2*time.Minute)
+            if err != nil {
+                t.Fatal(err)
+            }
+            // Assert on what happens in the new month.
+        })
+}</code></pre>
+<p><code>WithTimeT</code> waits until every container has the fake time, runs your function, then deletes the timeshift. It skips the test when <code>EPOCHD_URL</code> is not set. The last-but-one argument is a time limit, after which the controller removes the timeshift even if the test process died.</p>
+
+<h2 id="sdk">Go SDK</h2>
+<p>The package is <code>github.com/bkaznowski/epochd/pkg/sdk</code>.</p>
+<pre><code class="go">// ns and sel choose the pods; ttl is the time limit (0 for none).
+ts, err := client.CreateTimeshift(ctx, ns, sel, target, ttl) // or CreateFrozenTimeshift
+if err != nil {
+    t.Fatal(err)
+}
+defer client.DeleteTimeshift(ctx, ts.ID)
+
+if err := client.WaitForActive(ctx, ts.ID); err != nil {
+    t.Fatal(err)
+}</code></pre>
+<div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>UpdateTimeshift</code></td><td>Move to a new time, advancing</td></tr><tr><td><code>FreezeTimeshift</code></td><td>Move to a new time and pin it</td></tr><tr><td><code>AdvanceTimeshift</code></td><td>Move by a duration, keeping the mode</td></tr><tr><td><code>ListTimeshifts</code>, <code>GetTimeshift</code></td><td>See what is active</td></tr><tr><td><code>TimeshiftStatus</code></td><td>Per-container state from the agents</td></tr><tr><td><code>Resolve</code></td><td>Preview which pods a selector matches</td></tr><tr><td><code>WithTime</code>, <code>WithFrozenTime</code></td><td>Helpers for code outside a <code>*testing.T</code></td></tr></tbody></table></div>
+
+<h2 id="api">HTTP API</h2>
+<p>For other languages. Every request except <code>/healthz</code> and <code>/metrics</code> needs <code>Authorization: Bearer &lt;api-token&gt;</code>.</p>
+<div class="table"><table><thead><tr><th>Request</th><th>Does</th></tr></thead><tbody><tr><td><code class="m post">POST</code> <code>/timeshifts</code></td><td>Create</td></tr><tr><td><code class="m get">GET</code> <code>/timeshifts</code></td><td>List</td></tr><tr><td><code class="m get">GET</code> <code>/timeshifts/{id}</code></td><td>Get one</td></tr><tr><td><code class="m patch">PATCH</code> <code>/timeshifts/{id}</code></td><td>Set <code>time</code> or add <code>duration</code></td></tr><tr><td><code class="m delete">DELETE</code> <code>/timeshifts/{id}</code></td><td>Put the pods back on the real clock</td></tr><tr><td><code class="m get">GET</code> <code>/timeshifts/{id}/status</code></td><td>Per-container state</td></tr><tr><td><code class="m get">GET</code> <code>/resolve?namespace=…&amp;selector=…</code></td><td>Preview matching pods</td></tr><tr><td><code class="m get">GET</code> <code>/healthz</code>, <code>/metrics</code></td><td>Health and Prometheus metrics</td></tr></tbody></table></div>
+<p>Create a timeshift:</p>
+<pre><code class="json">{
+  &quot;namespace&quot;: &quot;default&quot;,
+  &quot;labelSelector&quot;: &quot;app=my-service&quot;,
+  &quot;time&quot;: &quot;2030-01-01T00:00:00Z&quot;,
+  &quot;ttl&quot;: &quot;1h&quot;,
+  &quot;freeze&quot;: false
+}</code></pre>
+<p><code>ttl</code> and <code>freeze</code> are optional. The response:</p>
+<pre><code class="json">{
+  &quot;id&quot;: &quot;b3f5c2d1&quot;,
+  &quot;namespace&quot;: &quot;default&quot;,
+  &quot;time&quot;: &quot;2030-01-01T00:00:00Z&quot;,
+  &quot;expiresAt&quot;: &quot;2026-06-21T11:00:00Z&quot;,
+  &quot;appliedTo&quot;: [&quot;my-service-abc/app&quot;, &quot;my-service-def/app&quot;]
+}</code></pre>
+<p><code>time</code> is what the pods read now. Check <code>warnings</code> if it is present. To change a timeshift, send <code>{"time": "…"}</code> or <code>{"duration": "24h"}</code>, not both.</p>
+
+<h2 id="security">Security</h2>
+<ul>
+<li>The agent is not a privileged container. It runs as root with only <code>CAP_SYS_PTRACE</code>, but with <code>hostPID</code> and <code>hostNetwork</code>.</li>
+<li>Clients use <code>api-token</code>. Only the controller holds the token the agents accept.</li>
+<li><strong>TLS is off unless you configure it</strong>, so tokens cross the network in clear text. <a href="https://github.com/bkaznowski/epochd/blob/main/deploy/README.md#tls">Set up TLS or mutual TLS</a> on a shared network.</li>
+<li>AppArmor and SELinux nodes are untested and may need <a href="https://github.com/bkaznowski/epochd/blob/main/deploy/README.md#what-the-agent-can-do">a different security context</a>.</li>
+</ul>
+
+<h2 id="operating">Good to know</h2>
+<ul>
+<li>One controller replica. Its state is kept in a ConfigMap, so it survives restarts.</li>
+<li>Two timeshifts cannot target the same container. The second is refused with <code>409 Conflict</code>.</li>
+<li>There is no Helm chart.</li>
+</ul>
+
+<footer>MIT licensed · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
