@@ -26,19 +26,17 @@
 <aside class="note warn"><strong>For test clusters only</strong><p>The agent can attach to any process on its node, which is close to root on that node. Do not install it where you would not give its users root.</p></aside>
 
 <h2 id="install">Install</h2>
-<p>You need Linux nodes on x86-64 or arm64. From a clone of the repository:</p>
-<pre><code class="sh">kubectl apply -f deploy/rbac.yaml
+<p>You need Linux nodes on x86-64 or arm64. This installs the newest release:</p>
+<pre><code class="sh">kubectl apply -f https://github.com/bkaznowski/epochd/releases/latest/download/install.yaml
 
 # The agent and controller will not start without credentials.
 kubectl -n epochd create secret generic epochd-auth \
   --from-literal=api-token=&quot;$(openssl rand -hex 32)&quot; \
   --from-literal=agent-token=&quot;$(openssl rand -hex 32)&quot;
 
-kubectl apply -f deploy/daemonset.yaml
-kubectl apply -f deploy/controller-deployment.yaml
 kubectl -n epochd rollout status daemonset/epochd-agent
 kubectl -n epochd rollout status deployment/epochd-controller</code></pre>
-<p>The manifests use the <code>latest</code> images, which follow <code>main</code>. To stay on a release, change the image tags to its version before applying them.</p>
+<p>To install a particular version, replace <code>latest/download</code> in the address with <code>download/vX.Y.Z</code>.</p>
 <p>Then point your tests at the controller. Inside the cluster it is <code>http://epochd-controller.epochd.svc</code>. From your machine:</p>
 <pre><code class="sh">kubectl -n epochd port-forward svc/epochd-controller 8080:80 &amp;
 export EPOCHD_URL=http://localhost:8080
