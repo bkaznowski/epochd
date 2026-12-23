@@ -332,6 +332,87 @@ jobs:
           name: lint
           mode: save
 
+  # The action in action.yml, with the faketimectl of this commit.
+  scan-action:
+    name: Scan action${{ matrix.suffix }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+          - runner: ubuntu-24.04-arm
+            suffix: " (arm64)"
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Set up
+        run: |
+          go build -o "$RUNNER_TEMP/faketimectl" ./cmd/faketimectl
+          mkdir "$RUNNER_TEMP/bomb"
+          cd "$RUNNER_TEMP/bomb"
+          printf 'module bomb\n\ngo 1.26\n' > go.mod
+          cat > bomb_test.go <<'EOF'
+          package bomb
+
+          import (
+          	"testing"
+          	"time"
+          )
+
+          func TestFine(t *testing.T) {}
+
+          func TestBomb(t *testing.T) {
+          	if time.Now().After(time.Date(2030, 2, 15, 0, 0, 0, 0, time.UTC)) {
+          		t.Fatal("expired")
+          	}
+          }
+          EOF
+
+      - id: bomb
+        uses: ./
+        continue-on-error: true
+        env:
+          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+        with:
+          working-directory: ${{ runner.temp }}/bomb
+          at: 2029-01-01 2031-01-01
+
+      - id: report
+        uses: ./
+        env:
+          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+        with:
+          working-directory: ${{ runner.temp }}/bomb
+          at: 2031-01-01
+          quick: true
+          fail: false
+
+      # With the published faketimectl, to test the download.
+      - id: fine
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/bomb
+          command: go test -run 'TestFine|TestNone' ./...
+          only: leap-day,year-2038
+          timezone: Europe/London
+
+      - name: Check the results
+        env:
+          GOT: >-
+            ${{ steps.bomb.outcome }} ${{ steps.bomb.outputs.found }},
+            ${{ steps.report.outcome }} ${{ steps.report.outputs.found }},
+            ${{ steps.fine.outcome }} ${{ steps.fine.outputs.found }}
+        run: |
+          echo "$GOT"
+          [ "$GOT" = "failure true, success true, success false" ]
+
   coverage-pages:
     name: Coverage pages
     needs: coverage

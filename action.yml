@@ -1,0 +1,56 @@
+name: Find time bombs in tests
+description: Runs your tests at awkward future dates, such as 29 February and 2038, and reports which fail and from what day.
+author: bkaznowski
+branding:
+  icon: clock
+  color: orange
+
+inputs:
+  command:
+    description: The command to run at each date, as one simple shell command.
+    default: go test ./...
+  working-directory:
+    description: Where to run it.
+    default: .
+  at:
+    description: Dates to use instead of the built-in ones, separated by spaces, such as "2030-01-31 2031-06-01".
+    default: ""
+  only:
+    description: Built-in dates to use, separated by commas, such as "leap-day,year-2038". The default is all.
+    default: ""
+  quick:
+    description: Set to true to run once per date, without checking failures again or looking for the day they start.
+    default: "false"
+  timezone:
+    description: The time zone to run in, such as "Europe/London". The runner's own, UTC, has no clock changes to test.
+    default: ""
+  fail:
+    description: Set to false to only report time bombs, without failing the job.
+    default: "true"
+  version:
+    description: The faketimectl release to use. The default is the version of this action, or the latest if it is not used by a release tag.
+    default: ""
+
+outputs:
+  found:
+    description: "'true' if the command fails at a date, and 'false' if not."
+    value: ${{ steps.scan.outputs.found }}
+
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      # Inputs are passed in the environment, and never pasted into a script.
+      env:
+        SCAN_COMMAND: ${{ inputs.command }}
+        SCAN_AT: ${{ inputs.at }}
+        SCAN_ONLY: ${{ inputs.only }}
+        SCAN_QUICK: ${{ inputs.quick }}
+        SCAN_TIMEZONE: ${{ inputs.timezone }}
+        SCAN_FAIL: ${{ inputs.fail }}
+        SCAN_VERSION: ${{ inputs.version }}
+        SCAN_REF: ${{ github.action_ref }}
+        SCAN_SCRIPT: ${{ github.action_path }}/scripts/scan-action.sh
+      run: bash "$SCAN_SCRIPT"

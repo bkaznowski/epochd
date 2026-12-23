@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# What the GitHub Action in action.yml runs: download faketimectl, run its scan, and put
+# the report in the job's summary. The SCAN_ variables are the action's inputs.
+#
+# SCAN_FAKETIMECTL names a faketimectl to use instead of downloading one. CI sets it, to
+# test the action with the code of a pull request.
+set -euo pipefail
+
+error() {
+  echo "::error::$*"
+  exit 1
+}
+
+[ "$(uname -s)" = Linux ] || error "faketimectl scan needs a Linux runner, such as ubuntu-latest"
+[ -n "${SCAN_COMMAND// /}" ] || error "the command input is empty"
+
+tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/faketimectl-XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+bin=${SCAN_FAKETIMECTL:-}
+if [ -z "$bin" ]; then
+  case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) error "there is no faketimectl for $(uname -m)" ;;
+  esac
+  version=${SCAN_VERSION:-}
+  if [ -z "$version" ] && [[ "${SCAN_REF:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    version=$SCAN_REF
+  fi
+  releases=https://github.com/bkaznowski/epochd/releases
+  case "$version" in
+    "" | latest) from=$releases/latest/download ;;
+    *) from=$releases/download/$version ;;
+  esac
+  file=faketimectl_linux_$arch.tar.gz
+  for f in "$file" SHA256SUMS; do
+    curl -fsSL --retry 3 -o "$tmp/$f" "$from/$f" || error "cannot download $from/$f"
+  done
+  (cd "$tmp" && grep " $file\$" SHA256SUMS | sha256sum --check --quiet) || error "the checksum of $file is wrong"
+  tar -xzf "$tmp/$file" -C "$tmp" faketimectl
+  bin=$tmp/faketimectl
+fi
+"$bin" version
+
+flags=()
+for date in ${SCAN_AT:-}; do flags+=("--at=$date"); done
+[ -z "${SCAN_ONLY:-}" ] || flags+=("--only=$SCAN_ONLY")
+[ "${SCAN_QUICK:-false}" != true ] || flags+=(--quick)
+[ -z "${SCAN_TIMEZONE:-}" ] || export TZ=$SCAN_TIMEZONE
+
+# A YAML block ends with a newline. More lines than one would be ignored, so refuse them.
+command=${SCAN_COMMAND%"${SCAN_COMMAND##*[![:space:]]}"}
+[[ "$command" != *$'\n'* ]] || error "the command input must be one line. To run several commands, use a script"
+fail=${SCAN_FAIL:-true}
+unset "${!SCAN_@}" # the command does not need them
+
+# The shell splits the command into words, so quotes in it work.
+status=0
+bash -c 'bin=$1; shift; exec "$bin" scan "$@" -- '"$command" scan "$bin" "${flags[@]}" 2>&1 | tee "$tmp/report" || status=$?
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "### Time bomb scan"
+    echo "<pre>"
+    head -c 500000 "$tmp/report" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+    echo "</pre>"
+  } >>"$GITHUB_STEP_SUMMARY"
+fi
+
+# scan exits with 1 both for a time bomb and if it could not do its work.
+found=false
+if [ "$status" != 0 ]; then
+  grep -qE '^Failed at [0-9]+ of [0-9]+ dates' "$tmp/report" || error "the scan did not finish; see its output above"
+  found=true
+fi
+[ -z "${GITHUB_OUTPUT:-}" ] || echo "found=$found" >>"$GITHUB_OUTPUT"
+
+if [ "$found" = true ]; then
+  level=error
+  [ "$fail" != false ] || level=warning
+  starts=$(sed -nE 's/^  \S+ +(works at .*, fails at .*)$/\1/p' "$tmp/report")
+  if [ -n "$starts" ]; then
+    while read -r line; do echo "::$level title=Time bomb::$line"; done <<<"$starts"
+  else
+    echo "::$level title=Time bomb::$(grep -E '^Failed at' "$tmp/report")"
+  fi
+  [ "$fail" = false ] || exit 1
+fi
