@@ -4,6 +4,7 @@
 package procmem
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -303,7 +304,7 @@ func seizeStopAll(tids []int) (stopped []int, err error) {
 	var pending []int
 	for _, tid := range tids {
 		if e := unix.PtraceSeize(tid); e != nil {
-			if errors.Is(e, unix.ESRCH) {
+			if errors.Is(e, unix.ESRCH) || errors.Is(e, unix.EPERM) && exiting(tid) {
 				continue // exited since it was listed
 			}
 			err = fmt.Errorf("procmem: PTRACE_SEIZE pid %d: %w", tid, e)
@@ -334,6 +335,18 @@ func seizeStopAll(tids []int) (stopped []int, err error) {
 		}
 	}
 	return stopped, err
+}
+
+// exiting reports whether a thread has exited, whether or not it has been cleaned up yet.
+// The kernel refuses to attach to one that has not with EPERM.
+func exiting(tid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/stat")
+	if err != nil {
+		return true
+	}
+	// "tid (name) S ...": the name may hold spaces and parentheses.
+	i := bytes.LastIndexByte(b, ')')
+	return i+2 < len(b) && (b[i+2] == 'Z' || b[i+2] == 'X')
 }
 
 // listThreads returns the thread ids of the thread group led by pid.
@@ -1044,6 +1057,10 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 				// Someone else's signal: pass it on, it is not ours to eat.
 				unix.PtraceCont(t.pid, int(sig)) //nolint:errcheck
 			}
+			// The kernel forgets a PTRACE_INTERRUPT when the tracee makes another stop
+			// before getting to it, so that has to be asked for again. A SIGSTOP stays
+			// pending.
+			t.asked = t.signalled
 			return false, nil
 		}
 	}
