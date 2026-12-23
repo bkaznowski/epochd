@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How epochd works</title>
+<meta name="description" content="What epochd changes inside a process to fake its clock.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#vdso">The vDSO</a><a href="#patch">What gets patched</a><a href="#update">Changing the time</a><a href="#children">New processes</a><a href="#undo">Putting it back</a><a href="#preload">Preload mode</a><a href="#access">Access</a></nav>
+<main>
+<h1>How it works</h1>
+<p class="lead">What epochd changes inside a process, how the time is updated and what access that takes.</p>
+
+<h2 id="vdso">Where programs get the time</h2>
+<p>Linux maps a small library, the <strong>vDSO</strong>, into every process. Programs usually read the clock by calling into it, without making a system call. epochd redirects those calls, so it does not have to stop the process each time it asks for the time.</p>
+
+<h2 id="patch">What gets patched</h2>
+<p>When epochd first fakes a process's clock, it pauses the process briefly with <code>ptrace</code> and:</p>
+<ol>
+<li>finds the clock functions in the vDSO;</li>
+<li>has the process allocate one page of memory near them;</li>
+<li>writes a little code there, with the fake time next to it;</li>
+<li>overwrites the start of each clock function with a jump to that code.</li>
+</ol>
+<p>Only the process's memory changes. The program file on disk is not touched.</p>
+<div class="flow" role="img" aria-label="The program calls the vDSO, which jumps to the epochd code, which returns the fake time">
+  <div>Your program<small>asks for the time</small></div><i>→</i><div>vDSO<small>now a jump</small></div><i>→</i><div>epochd code<small>works out the time</small></div><i>→</i><div>Fake time<small>returned</small></div>
+</div>
+<div class="table"><table><thead><tr><th>Function</th><th>x86-64</th><th>arm64</th></tr></thead><tbody><tr><td><code>clock_gettime</code></td><td>Patched</td><td>Patched</td></tr><tr><td><code>gettimeofday</code></td><td>Patched</td><td>Patched</td></tr><tr><td><code>time</code></td><td>Patched</td><td>Not in the vDSO; goes through <code>clock_gettime</code></td></tr></tbody></table></div>
+<p>Only the wall clock is changed. Monotonic and boot-time clocks pass straight through, so the program's timeouts keep working on real time.</p>
+
+<h2 id="update">Changing the time</h2>
+<p>The new code adds an offset to the real time, or returns a fixed instant if the clock is frozen. Moving the clock only rewrites those few bytes, so the process is not paused again. A sequence number stops the process from reading a half-written value.</p>
+<p>An advancing clock makes a real system call for every read, so reading the time is slower than usual.</p>
+
+<h2 id="children">New processes</h2>
+<p>A forked child gets its own copy of the patch, with the time as it was at the fork. A program started with <code>exec</code> gets a fresh, unpatched vDSO.</p>
+<ul>
+<li><strong>faketime with tracking</strong> (<code>--track</code> on the command line) follows both, so later changes reach them and new programs are patched.</li>
+<li><strong>Without tracking</strong>, later changes do not reach forked children, and new programs read real time.</li>
+<li><strong>On Kubernetes</strong>, the processes running when the timeshift is applied are patched. Ones forked or started after that do not follow later changes, and new programs read real time.</li>
+</ul>
+
+<h2 id="undo">Putting it back</h2>
+<p>Deleting a timeshift on Kubernetes restores the original code. <code>faketime</code> and <code>faketimectl reset</code> return the process to real time but leave the jump in place.</p>
+
+<h2 id="preload">Preload mode</h2>
+<p><code>faketime</code> and <code>faketimectl run</code> also offer a mode that patches nothing. A library loaded with <code>LD_PRELOAD</code> replaces the clock functions in dynamically linked programs. It does not work for Go or static binaries. See <a href="faketime.html#modes">the two modes</a>.</p>
+
+<h2 id="access">Access it needs</h2>
+<div class="table"><table><thead><tr><th>Case</th><th>Needs</th></tr></thead><tbody><tr><td>A command you start</td><td>No special permissions</td></tr><tr><td>A process already running</td><td><code>root</code> or <code>CAP_SYS_PTRACE</code>, and <code>ptrace_scope</code> of 1 or lower</td></tr><tr><td>Kubernetes</td><td>An agent on each node with <code>CAP_SYS_PTRACE</code> and <code>hostPID</code>. See <a href="epochd.html#security">security</a>.</td></tr></tbody></table></div>
+<p>For the code-level detail, read <a href="https://github.com/bkaznowski/epochd/blob/main/docs/internals.md">the contributor notes</a>.</p>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
