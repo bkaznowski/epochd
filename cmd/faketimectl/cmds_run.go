@@ -332,14 +332,24 @@ func runWatchLoop(
 ) (parentStatus unix.WaitStatus, known bool, err error) {
 	// The threads that are traced and past their first stop.
 	seen := map[int]bool{parentPID: true}
+	// Those that have been announced, but whose first stop has not been reported. They
+	// must be let go as well: the stop is on its way, and with no tracer to swallow it
+	// they would stay stopped for good.
+	born := map[int]bool{}
 
 	defer func() {
-		tids := make([]int, 0, len(seen))
+		tids := make([]int, 0, len(seen)+len(born))
 		for tid := range seen {
 			tids = append(tids, tid)
 		}
+		for tid := range born {
+			tids = append(tids, tid)
+		}
 		tr.DetachAll(tids) //nolint:errcheck
-		tr.Close()         // release the tracer's pinned goroutine and OS thread
+		if known {
+			tr.DetachUnannounced() //nolint:errcheck
+		}
+		tr.Close() // release the tracer's pinned goroutine and OS thread
 	}()
 
 	for {
@@ -353,6 +363,7 @@ func runWatchLoop(
 
 		if ws.Exited() || ws.Signaled() {
 			delete(seen, tid)
+			delete(born, tid)
 			if tid == parentPID {
 				return ws, true, nil
 			}
@@ -372,10 +383,17 @@ func runWatchLoop(
 			// Every new thread and process starts with this stop. It can be reported
 			// before the event of the thread that started it.
 			seen[tid] = true
+			delete(born, tid)
 
-		case event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK:
-			if child, err := tr.GetEventMsgPID(tid); err == nil {
-				fmt.Fprintf(info, "faketimectl: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), child)
+		case event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK || event == unix.PTRACE_EVENT_CLONE:
+			if msg, err := tr.GetEventMsgPID(tid); err == nil {
+				child := int(msg) //nolint:gosec // a pid fits in int
+				if !seen[child] {
+					born[child] = true
+				}
+				if event != unix.PTRACE_EVENT_CLONE {
+					fmt.Fprintf(info, "faketimectl: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), child)
+				}
 			}
 
 		case event == unix.PTRACE_EVENT_EXEC:

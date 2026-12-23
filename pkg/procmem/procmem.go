@@ -783,6 +783,40 @@ func (t *Tracer) WaitAnyNonBlocking() (int, unix.WaitStatus, error) {
 	return pid, ws, err
 }
 
+// DetachUnannounced lets go of every tracee the Tracer still has, and is for use after
+// DetachAll once the process the Tracer started has exited. What is left then are new
+// processes whose creation was never reported, because the thread that started them was
+// killed first. Each is about to make its first stop, or has made it.
+func (t *Tracer) DetachUnannounced() error {
+	return t.do(func() error {
+		deadline := time.Now().Add(stopWait)
+		var err error
+		for {
+			var ws unix.WaitStatus
+			pid, e := unix.Wait4(-1, &ws, unix.WNOHANG|unix.WNOTHREAD|unix.WALL, nil)
+			switch {
+			case errors.Is(e, unix.EINTR):
+			case e != nil:
+				return err // ECHILD: nothing is left
+			case pid == 0:
+				if time.Now().After(deadline) {
+					return errors.Join(err, errors.New("procmem: a new process did not make its first stop in time"))
+				}
+				time.Sleep(time.Millisecond)
+			case ws.Stopped() && ws.StopSignal() == unix.SIGSTOP:
+				err = errors.Join(err, detachErr(ptraceDetachSig(pid, 0)))
+			case ws.Stopped():
+				sig := 0
+				if ws.StopSignal() != unix.SIGTRAP {
+					sig = int(ws.StopSignal())
+				}
+				unix.PtraceCont(pid, sig) //nolint:errcheck
+				err = errors.Join(err, detachAllOf([]int{pid}))
+			}
+		}
+	})
+}
+
 // WaitAny is WaitAnyNonBlocking, but blocks until there is an event. The Tracer can do
 // nothing else meanwhile, so it suits a caller that only reacts to events.
 func (t *Tracer) WaitAny() (int, unix.WaitStatus, error) {
