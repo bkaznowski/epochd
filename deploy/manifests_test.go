@@ -3,6 +3,7 @@ package deploy_test
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -296,5 +297,32 @@ func TestAgentIsNotPrivileged(t *testing.T) {
 	}
 	if len(add) != 1 || add[0] != "SYS_PTRACE" {
 		t.Errorf("capabilities.add = %v, want exactly [SYS_PTRACE]", add)
+	}
+}
+
+// The release attaches this file, and the install instructions apply it.
+func TestReleaseInstallManifestPinsTheImages(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	out, err := exec.Command("bash", "../scripts/install-manifest.sh", "v1.2.3").Output()
+	if err != nil {
+		t.Fatalf("install-manifest.sh: %v", err)
+	}
+	s := string(out)
+	for _, want := range []string{
+		"image: ghcr.io/bkaznowski/epochd-agent:v1.2.3",
+		"image: ghcr.io/bkaznowski/epochd-controller:v1.2.3",
+		"kind: Namespace",
+		"kind: DaemonSet",
+		"kind: Deployment",
+		"kind: Service\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("the install manifest lacks %q", want)
+		}
+	}
+	if strings.Index(s, "kind: Namespace") > strings.Index(s, "kind: ServiceAccount") {
+		t.Error("the Namespace must come before what goes in it")
 	}
 }

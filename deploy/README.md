@@ -1,23 +1,24 @@
 # Deploying epochd
 
+To install the newest release:
+
 ```bash
-kubectl apply -f deploy/rbac.yaml            # namespace, service account, RBAC
+kubectl apply -f https://github.com/bkaznowski/epochd/releases/latest/download/install.yaml
 
 # Credentials come first: the agent and the controller refuse to start without them.
 kubectl -n epochd create secret generic epochd-auth \
   --from-literal=api-token="$(openssl rand -hex 32)" \
   --from-literal=agent-token="$(openssl rand -hex 32)"
-
-kubectl apply -f deploy/daemonset.yaml       # one agent per node (CAP_SYS_PTRACE only, not privileged)
-kubectl apply -f deploy/controller-deployment.yaml
 ```
 
 `make deploy` does the same for a local cluster (and `make secret` creates just the
 Secret, leaving an existing one alone).
 
-The manifests run `:latest`, which follows `main`. To stay on a release, change the tag in
-`daemonset.yaml` and `controller-deployment.yaml` to its version (`vX.Y.Z`) before applying
-them.
+`install.yaml` holds the manifests in this directory with the images pinned to that release:
+one agent per node (`CAP_SYS_PTRACE` only, not privileged) and one controller. For a
+particular version, replace `latest/download` in the address with `download/vX.Y.Z`. The
+files here use `:latest`, which follows `main`; apply them directly only to run unreleased
+code.
 
 ## Why there are two tokens
 
