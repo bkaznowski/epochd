@@ -106,7 +106,7 @@ func InjectFrozenFollowChild(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 // drive the event loop, calling tr.InterruptDetach() when done.
 func InjectAtTimeFollowChildKeepTracer(cmd *exec.Cmd, target time.Time) (*Handle, *procmem.Tracer, error) {
 	sec, nsec := diffSecNsec(target, time.Now())
-	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskEnabled)
+	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskEnabled, followProcesses)
 }
 
 // InjectFrozenFollowChildKeepTracer is like InjectFrozenFollowChild but keeps
@@ -114,7 +114,28 @@ func InjectAtTimeFollowChildKeepTracer(cmd *exec.Cmd, target time.Time) (*Handle
 func InjectFrozenFollowChildKeepTracer(cmd *exec.Cmd, target time.Time) (*Handle, *procmem.Tracer, error) {
 	sec := target.Unix()
 	nsec := int64(target.Nanosecond())
-	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskFrozen)
+	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskFrozen, followProcesses)
+}
+
+// The ptrace options that make the kernel attach the tracer to what a tracee starts.
+// They apply to the thread they are set on, and to whatever it starts in turn.
+// Following threads as well catches a fork from any thread, at the price of a stop for
+// each thread started and for each signal any thread receives.
+const (
+	followProcesses = unix.PTRACE_O_TRACEFORK | unix.PTRACE_O_TRACEVFORK | unix.PTRACE_O_TRACEEXEC
+	followThreads   = followProcesses | unix.PTRACE_O_TRACECLONE
+)
+
+// StartFollowingAll starts cmd on a fake clock, frozen at target or advancing from it,
+// and keeps ptrace active on it and on every thread and process it goes on to start.
+// The caller owns the Tracer and must drive the event loop until cmd exits, then detach
+// from what is left. cmd is running when this returns.
+func StartFollowingAll(cmd *exec.Cmd, target time.Time, freeze bool) (*Handle, *procmem.Tracer, error) {
+	if freeze {
+		return injectFollowChildKeepTracer(cmd, target.Unix(), int64(target.Nanosecond()), trampoline.MaskFrozen, followThreads)
+	}
+	sec, nsec := diffSecNsec(target, time.Now())
+	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskEnabled, followThreads)
 }
 
 // InjectAtTimeKeepTracer attaches to an already-running process, injects the
@@ -172,7 +193,7 @@ func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64) (*Handle, *proc
 	if err := tr.ReleaseThreads(); err != nil {
 		return fail(fmt.Errorf("inject: ReleaseThreads: %w", err))
 	}
-	if err := tr.SetOptions(unix.PTRACE_O_TRACEFORK | unix.PTRACE_O_TRACEVFORK | unix.PTRACE_O_TRACEEXEC); err != nil {
+	if err := tr.SetOptions(followProcesses); err != nil {
 		return fail(fmt.Errorf("inject: SetOptions: %w", err))
 	}
 	if err := tr.Cont(0); err != nil {
@@ -181,7 +202,7 @@ func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64) (*Handle, *proc
 	return h, tr, nil
 }
 
-func injectFollowChildKeepTracer(cmd *exec.Cmd, sec, nsec int64, mask uint64) (*Handle, *procmem.Tracer, error) {
+func injectFollowChildKeepTracer(cmd *exec.Cmd, sec, nsec int64, mask uint64, options int) (*Handle, *procmem.Tracer, error) {
 	tr := procmem.NewTracer()
 	pid, err := tr.StartAndFollowChild(cmd)
 	if err != nil {
@@ -201,7 +222,7 @@ func injectFollowChildKeepTracer(cmd *exec.Cmd, sec, nsec int64, mask uint64) (*
 	if err != nil {
 		return fail(err)
 	}
-	if err := tr.SetOptions(unix.PTRACE_O_TRACEFORK | unix.PTRACE_O_TRACEVFORK | unix.PTRACE_O_TRACEEXEC); err != nil {
+	if err := tr.SetOptions(options); err != nil {
 		return fail(fmt.Errorf("inject: SetOptions: %w", err))
 	}
 	// Resume the parent so it can run and fork.

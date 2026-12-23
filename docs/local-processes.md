@@ -115,8 +115,10 @@ forked the child is kept for its lifetime, because the signal fires when that th
 `Session.SetTime` and friends skip a process that has exited (even one not yet waited for), so
 calling `Prune` first is not needed.
 
-With `--track`, a child forked from a thread that was created after injection produces no
-ptrace event; the tracker finds it by sweeping `/proc` every 100 ms and gives it the
+`faketimectl run --track` follows every thread and process the command starts. The library's
+`WithTracking` follows only the threads that exist at injection, so that a busy server is not
+stopped each time it starts a thread. A child forked from a later thread produces no ptrace
+event; the tracker finds it by sweeping `/proc` every 100 ms and gives it the
 clock's current state. A child like that that goes on to `exec` reads real time until the
 next sweep reaches it.
 

@@ -1,0 +1,174 @@
+//go:build linux
+
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// threadsProgram starts programs from threads other than its main one, as any Go
+// program may. Its first argument says what to do, its second names the output file.
+const threadsProgram = `package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+func main() {
+	out := os.Args[2]
+	switch os.Args[1] {
+	case "children": // start a program from each of 40 threads
+		var wg sync.WaitGroup
+		years := make([]string, 40)
+		for i := range years {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.LockOSThread() // never unlocked: the thread ends with the goroutine
+				b, err := exec.Command("date", "-u", "+%Y").CombinedOutput()
+				years[i] = strings.TrimSpace(string(b))
+				if err != nil {
+					years[i] = err.Error()
+				}
+			}()
+		}
+		wg.Wait()
+		os.WriteFile(out, []byte(strings.Join(years, "\n")), 0o600)
+	case "exec": // replace the whole program from a thread that is not the main one
+		runtime.LockOSThread()
+		go func() {
+			runtime.LockOSThread()
+			syscall.Exec("/bin/sh", []string{"sh", "-c", "date -u +%Y > " + out}, os.Environ())
+		}()
+		select {}
+	case "daemon": // leave a program with several threads running
+		c := exec.Command(os.Args[0], "tick", out)
+		if err := c.Start(); err != nil {
+			panic(err)
+		}
+		time.Sleep(300 * time.Millisecond)
+	case "tick":
+		for range 4 {
+			go func() {
+				runtime.LockOSThread()
+				select {}
+			}()
+		}
+		for i := range 40 {
+			os.WriteFile(out+".new", fmt.Appendf(nil, "%d %d %d", os.Getpid(), i, time.Now().UTC().Year()), 0o600)
+			os.Rename(out+".new", out)
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+}
+`
+
+func buildThreadsProgram(t *testing.T) (program, out string) {
+	t.Helper()
+	requireTool(t, "go")
+	requireTool(t, "date")
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(threadsProgram), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	program = filepath.Join(dir, "threads")
+	if b, err := exec.Command("go", "build", "-o", program, src).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, b)
+	}
+	return program, filepath.Join(dir, "out")
+}
+
+func runTracked(t *testing.T, args ...string) {
+	t.Helper()
+	stderr := captureStderr(t)
+	if err := cmdRun(append([]string{"--track", "--time=2030-06-01T00:00:00Z", "--"}, args...)); err != nil {
+		t.Fatalf("run: %v\n%s", err, stderr)
+	}
+}
+
+// Only a traced thread reports a fork. When only the main thread was traced, most of
+// the programs a Go program started read real time.
+func TestRunTrackReachesChildrenOfEveryThread(t *testing.T) {
+	program, out := buildThreadsProgram(t)
+	runTracked(t, program, "children", out)
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	years := strings.Split(string(b), "\n")
+	for i, y := range years {
+		if y != "2030" {
+			t.Errorf("child %d of %d printed %q, want 2030", i, len(years), y)
+		}
+	}
+}
+
+// exec from another thread ends every other thread, and the caller takes over the pid.
+func TestRunTrackFollowsExecFromAnotherThread(t *testing.T) {
+	program, out := buildThreadsProgram(t)
+	for range 10 {
+		runTracked(t, program, "exec", out)
+		if b, err := os.ReadFile(out); err != nil || strings.TrimSpace(string(b)) != "2030" {
+			t.Fatalf("after exec, date printed %q, %v; want 2030", b, err)
+		}
+		os.Remove(out) //nolint:errcheck
+	}
+}
+
+// A program that outlives the command is let go: every thread of it must run on, and
+// none may be left stopped.
+func TestRunTrackLeavesSurvivorsRunning(t *testing.T) {
+	program, out := buildThreadsProgram(t)
+	runTracked(t, program, "daemon", out)
+
+	read := func() (pid, tick int, year string) {
+		b, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := strings.Fields(string(b))
+		pid, _ = strconv.Atoi(f[0])
+		tick, _ = strconv.Atoi(f[1])
+		return pid, tick, f[2]
+	}
+	pid, first, _ := read()
+	t.Cleanup(func() {
+		if p, err := os.FindProcess(pid); err == nil {
+			p.Kill() //nolint:errcheck
+		}
+	})
+	time.Sleep(time.Second)
+	_, later, year := read()
+	if later <= first || year != "2030" {
+		t.Errorf("the program left running went from tick %d to %d in a second and reads year %s; want progress, and 2030", first, later, year)
+	}
+	tasks, err := filepath.Glob("/proc/" + strconv.Itoa(pid) + "/task/*/status")
+	if err != nil || len(tasks) < 5 {
+		t.Fatalf("found %d threads, %v; want at least 5", len(tasks), err)
+	}
+	for _, task := range tasks {
+		b, _ := os.ReadFile(task) // a thread may have ended
+		for _, l := range strings.Split(string(b), "\n") {
+			if state, ok := strings.CutPrefix(l, "State:"); ok && strings.ContainsAny(strings.TrimSpace(state)[:1], "Tt") {
+				t.Errorf("%s is left stopped: %s", task, l)
+			}
+			if tracer, ok := strings.CutPrefix(l, "TracerPid:"); ok && strings.TrimSpace(tracer) != "0" {
+				t.Errorf("%s is still traced", task)
+			}
+		}
+	}
+}
