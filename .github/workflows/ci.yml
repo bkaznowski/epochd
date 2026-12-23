@@ -53,6 +53,13 @@ jobs:
       - name: Test (root module)
         run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-root.out -covermode=atomic
 
+      # Needs root to reach a container's processes, so the step above skips it.
+      - name: Test (a Docker container's clock)
+        run: |
+          go test -c -o "$RUNNER_TEMP/faketimectl.test" ./cmd/faketimectl
+          cd cmd/faketimectl
+          sudo env "PATH=$PATH" EPOCHD_REQUIRE_DOCKER=1 "$RUNNER_TEMP/faketimectl.test" -test.run '^TestDockerContainer$' -test.v
+
       # Coverage is reported from amd64 only; both jobs would claim one artifact name.
       - name: Upload coverage profile
         if: matrix.arch == 'amd64'

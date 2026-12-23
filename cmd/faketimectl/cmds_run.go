@@ -96,9 +96,14 @@ func cmdRun(args []string) error {
 	track := fs.Bool("track", false, "track forked children and re-inject after exec() (vdso mode only; preload mode always covers children)")
 	modeName := fs.String("mode", modeVDSO, "how to fake the clock: "+modeVDSO+" (ptrace + vDSO patch; works on any binary, including Go and static ones) "+
 		"or "+modePreload+" (LD_PRELOAD; no ptrace, children inherit it, but dynamically linked non-Go binaries only)")
+	quiet := fs.Bool("quiet", false, "do not report the clock, forks and execs on stderr; warnings and errors are still shown")
 	debug := fs.Bool("debug", false, debugUsage)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	info := stderr
+	if *quiet {
+		info = io.Discard
 	}
 
 	cmdArgs := fs.Args()
@@ -119,7 +124,7 @@ func cmdRun(args []string) error {
 		return fmt.Errorf("run: --time: %v", err)
 	}
 	if *modeName == modePreload {
-		return runPreload(cmdArgs, target, *freeze)
+		return runPreload(cmdArgs, target, *freeze, info)
 	}
 
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
@@ -167,10 +172,10 @@ func cmdRun(args []string) error {
 		mode = "frozen"
 	}
 	if *track {
-		fmt.Fprintf(stderr, "faketimectl: pid %d: clock set to %s (%s, tracking children)\n",
+		fmt.Fprintf(info, "faketimectl: pid %d: clock set to %s (%s, tracking children)\n",
 			pid, target.Format(time.RFC3339), mode)
 	} else {
-		fmt.Fprintf(stderr, "faketimectl: pid %d: clock set to %s (%s)\n",
+		fmt.Fprintf(info, "faketimectl: pid %d: clock set to %s (%s)\n",
 			pid, target.Format(time.RFC3339), mode)
 	}
 
@@ -182,7 +187,7 @@ func cmdRun(args []string) error {
 		// and end the run there. injectedAt records the moment of injection, so that
 		// re-injections after exec() use the correct effective fake time rather than
 		// the original snapshot.
-		ws, known, watchErr := runWatchLoop(tr, pid, h, target, time.Now(), *freeze)
+		ws, known, watchErr := runWatchLoop(tr, pid, h, target, time.Now(), *freeze, info)
 		cmd.Process.Release() //nolint:errcheck // the tracer has already reaped it
 		if watchErr != nil {
 			fmt.Fprintf(stderr, "faketimectl: watch: %v\n", watchErr)
@@ -242,7 +247,7 @@ func exitCodeFor(waitErr error) (code int, ok bool) {
 // descendant that keeps the environment inherits the clock across fork and
 // exec on its own. Binaries LD_PRELOAD cannot affect (Go, static) are refused
 // up front rather than silently left on real time.
-func runPreload(cmdArgs []string, target time.Time, freeze bool) error {
+func runPreload(cmdArgs []string, target time.Time, freeze bool, info io.Writer) error {
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
@@ -271,7 +276,7 @@ func runPreload(cmdArgs []string, target time.Time, freeze bool) error {
 	if freeze {
 		clockMode = "frozen"
 	}
-	fmt.Fprintf(stderr, "faketimectl: pid %d: clock set to %s (%s, preload; children inherit it)\n",
+	fmt.Fprintf(info, "faketimectl: pid %d: clock set to %s (%s, preload; children inherit it)\n",
 		cmd.Process.Pid, target.Format(time.RFC3339), clockMode)
 
 	exitCode := 0
@@ -330,6 +335,7 @@ func runWatchLoop(
 	target time.Time,
 	injectedAt time.Time,
 	frozen bool,
+	info io.Writer,
 ) (parentStatus unix.WaitStatus, known bool, err error) {
 	childHandles := make(map[int]*inject.Handle)
 	pendingStop := make(map[int]bool)
@@ -395,7 +401,7 @@ func runWatchLoop(
 
 			childHandles[childPID] = inject.ChildHandle(srcHandle, childPID)
 			pendingStop[childPID] = true
-			fmt.Fprintf(stderr, "faketimectl: fork: pid %d -> child %d\n", pid, childPID)
+			fmt.Fprintf(info, "faketimectl: fork: pid %d -> child %d\n", pid, childPID)
 			tr.ContPID(pid, 0) //nolint:errcheck
 			continue
 		}
@@ -427,7 +433,7 @@ func runWatchLoop(
 			} else {
 				childHandles[pid] = newIH
 			}
-			fmt.Fprintf(stderr, "faketimectl: exec: re-injected pid %d\n", pid)
+			fmt.Fprintf(info, "faketimectl: exec: re-injected pid %d\n", pid)
 			tr.ContPID(pid, 0) //nolint:errcheck
 			continue
 		}

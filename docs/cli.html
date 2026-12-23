@@ -16,7 +16,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#inject">Running process</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#inject">Running process</a><a href="#docker">Change a container</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
 <main>
 <h1>faketimectl</h1>
 <p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
@@ -30,10 +30,35 @@
 faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
 <div class="table"><table><thead><tr><th>Flag</th><th>Does</th></tr></thead><tbody><tr><td><code>--time</code></td><td>The time to fake, in RFC 3339</td></tr><tr><td><code>--freeze</code></td><td>Pin the clock there</td></tr><tr><td><code>--track</code></td><td>Fake the processes the command starts too</td></tr><tr><td><code>--mode</code></td><td><code>vdso</code> (default) or <code>preload</code>. See <a href="faketime.html#modes">modes</a>.</td></tr></tbody></table></div>
 
+<h2 id="scan">Find time bombs</h2>
+<p>Some tests pass today and fail on 29 February, or a year from now when a test certificate expires. <code>scan</code> runs a command at a set of awkward dates and reports where it fails. No root and no cluster needed. Linux only.</p>
+<pre><code class="sh">faketimectl scan -- go test ./...
+faketimectl scan --list                              # show the dates
+faketimectl scan --only=leap-day,year-2038 -- ./check.sh
+faketimectl scan --at=2030-06-01 -- npm test         # only this date</code></pre>
+<p>It covers the 31st, New Year, 29 February, both clock changes in your time zone, a year from now, and 2038. It exits with status 1 if any date fails, so it can run as a nightly job.</p>
+<ul>
+<li>The command runs once per date, plus once at today’s date to check that it works.</li>
+<li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
+<li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
+</ul>
+
 <h2 id="inject">Change a running process</h2>
 <p>Needs <code>root</code> or <code>CAP_SYS_PTRACE</code>. Linux only.</p>
 <pre><code class="sh">sudo faketimectl inject --pid=1234 --time=2030-01-01T00:00:00Z
 sudo faketimectl reset --pid=1234</code></pre>
+
+<h2 id="docker">Change a Docker container</h2>
+<p>Works on a container that is already running, with no change to its image. Give a container name or ID, or the name of a Compose service. Needs <code>root</code>, and Docker on the same Linux machine.</p>
+<pre><code class="sh">sudo faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z
+sudo faketimectl docker reset my-postgres</code></pre>
+<p>This covers the processes running at that moment. Programs started afterwards, by <code>docker exec</code> or a shell script, read real time. To cover those too, add <code>--watch</code>. It keeps running, checks twice a second, follows the container through a restart, and puts the clock back when you press Ctrl-C. A program that finishes between two checks is still missed.</p>
+<aside class="note"><strong>Without root, or inside a virtual machine</strong><p>faketimectl can also run in a helper container that shares the host’s process list:</p></aside>
+<pre><code class="sh">CGO_ENABLED=0 GOBIN=&quot;$PWD&quot; go install github.com/bkaznowski/epochd/cmd/faketimectl@latest
+docker run --rm --pid=host --cap-add SYS_PTRACE \
+  -v /var/run/docker.sock:/var/run/docker.sock -v &quot;$PWD/faketimectl:/faketimectl:ro&quot; \
+  alpine /faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z</code></pre>
+<p>This may also work with Docker Desktop on Mac and Windows, using a Linux build of faketimectl, but that has not been tested.</p>
 
 <h2 id="cluster">Manage a cluster</h2>
 <p>Needs <a href="epochd.html#install">epochd installed</a>, with <code>EPOCHD_URL</code> and <code>EPOCHD_TOKEN</code> set.</p>

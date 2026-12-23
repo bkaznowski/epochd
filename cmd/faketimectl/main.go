@@ -21,7 +21,9 @@
 //
 //	inject   --pid=PID --time=RFC3339 [--freeze] [--debug]
 //	reset    --pid=PID [--debug]
-//	run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--debug] [--] COMMAND [ARGS]
+//	docker   set CONTAINER --time=RFC3339 [--freeze] [--watch] | reset CONTAINER
+//	run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--quiet] [--debug] [--] COMMAND [ARGS]
+//	scan     [--only=NAMES] [--at=DATE]... [--list] [--verbose] [--] COMMAND [ARGS]
 //
 // Diagnosis:
 //
@@ -82,6 +84,10 @@ func run(args []string) error {
 		return cmdReset(args[1:])
 	case "run":
 		return cmdRun(args[1:])
+	case "scan":
+		return cmdScan(args[1:])
+	case "docker":
+		return cmdDocker(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "version", "--version", "-version":
@@ -106,11 +112,18 @@ Controller subcommands (require --url flag or EPOCHD_URL environment variable):
 Local injection subcommands (Linux only, requires CAP_SYS_PTRACE or root):
   inject   --pid=PID --time=RFC3339 [--freeze] [--debug]
   reset    --pid=PID [--debug]
-  run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--debug] [--] COMMAND [ARGS]
+  docker   set CONTAINER --time=RFC3339 [--freeze] [--watch]
+  docker   reset CONTAINER
+           Changes the clock of a running Docker container or Compose service. --watch keeps running
+           and covers processes the container starts later.
+  run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--quiet] [--debug] [--] COMMAND [ARGS]
            --mode=vdso (default) uses ptrace and works on any binary, including Go and static ones.
            --mode=preload uses LD_PRELOAD: no ptrace or privileges, and children inherit the clock,
            but only for dynamically linked non-Go binaries.
            --debug traces the ptrace steps to stderr (the same as EPOCHD_PTRACE_DEBUG=1).
+  scan     [--only=NAMES] [--at=DATE]... [--list] [--verbose] [--] COMMAND [ARGS]
+           Runs a command, such as go test ./..., at dates that often break things (leap day, new
+           year, clock changes, 2038...) and reports where it fails. Exits 1 if it fails at any.
 
 Diagnosis:
   version
