@@ -16,7 +16,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#inject">Running process</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#inject">Running process</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
 <main>
 <h1>faketimectl</h1>
 <p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
@@ -29,6 +29,19 @@
 <pre><code class="sh">faketimectl run --time=2030-12-31T23:59:55Z --track -- sh -c &#x27;date -u; sleep 10; date -u&#x27;
 faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
 <div class="table"><table><thead><tr><th>Flag</th><th>Does</th></tr></thead><tbody><tr><td><code>--time</code></td><td>The time to fake, in RFC 3339</td></tr><tr><td><code>--freeze</code></td><td>Pin the clock there</td></tr><tr><td><code>--track</code></td><td>Fake the processes the command starts too</td></tr><tr><td><code>--mode</code></td><td><code>vdso</code> (default) or <code>preload</code>. See <a href="faketime.html#modes">modes</a>.</td></tr></tbody></table></div>
+
+<h2 id="scan">Find time bombs</h2>
+<p>Some tests pass today and fail on 29 February, or a year from now when a test certificate expires. <code>scan</code> runs a command at a set of awkward dates and reports where it fails. No root and no cluster needed. Linux only.</p>
+<pre><code class="sh">faketimectl scan -- go test ./...
+faketimectl scan --list                              # show the dates
+faketimectl scan --only=leap-day,year-2038 -- ./check.sh
+faketimectl scan --at=2030-06-01 -- npm test         # only this date</code></pre>
+<p>It covers the 31st, New Year, 29 February, both clock changes in your time zone, a year from now, and 2038. It exits with status 1 if any date fails, so it can run as a nightly job.</p>
+<ul>
+<li>The command runs once per date, plus once at today’s date to check that it works.</li>
+<li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
+<li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
+</ul>
 
 <h2 id="inject">Change a running process</h2>
 <p>Needs <code>root</code> or <code>CAP_SYS_PTRACE</code>. Linux only.</p>

@@ -30,6 +30,12 @@ faketimectl run --time=2030-01-01T00:00:00Z -- date -u
 faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u
 ```
 
+Find tests that will break on a leap day, at New Year or a year from now:
+
+```bash
+faketimectl scan -- go test ./...
+```
+
 If it does not work, `faketimectl doctor` checks what your machine or container allows.
 
 ## Ways to use it
