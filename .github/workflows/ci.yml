@@ -481,6 +481,29 @@ jobs:
           push: false
           cache-from: type=gha
 
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      # As the release builds them, then used as the docs say.
+      - name: Build and try the faketimectl downloads and image
+        run: |
+          dist="$RUNNER_TEMP/dist"
+          bash scripts/build-faketimectl.sh "$dist"
+          (cd "$dist" && sha256sum --check SHA256SUMS)
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$dist/faketimectl_linux_amd64.tar.gz" -C "$RUNNER_TEMP/bin" faketimectl
+          "$RUNNER_TEMP/bin/faketimectl" run --time=2030-01-01T00:00:00Z -- date -u +%Y | tee /dev/stderr | grep -qx 2030
+
+          docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.faketimectl "$dist/image"
+          docker buildx build --load --tag faketimectl --file Dockerfile.faketimectl "$dist/image"
+          docker run -d --name target redis:7-alpine
+          docker run --rm --pid=host --cap-add SYS_PTRACE -v /var/run/docker.sock:/var/run/docker.sock \
+            faketimectl docker set target --time=2040-01-01T00:00:00Z
+          now=$(docker exec target redis-cli time | head -n 1)
+          [ "$now" -ge 2208988800 ] || { echo "::error::the container's clock reads $now"; exit 1; }
+
   publish-images:
     name: Publish images
     # The images are published as :latest from main, and the deployment manifests

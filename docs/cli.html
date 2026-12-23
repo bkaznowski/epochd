@@ -22,6 +22,9 @@
 <p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
 
 <h2 id="install">Install</h2>
+<p>For Linux on x86-64. On arm64, use <code>faketimectl_linux_arm64.tar.gz</code>.</p>
+<pre><code class="sh">curl -fsSL https://github.com/bkaznowski/epochd/releases/latest/download/faketimectl_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin faketimectl</code></pre>
+<p>Checksums are on the <a href="https://github.com/bkaznowski/epochd/releases/latest">release page</a>. There is also a container image, <code>ghcr.io/bkaznowski/epochd-faketimectl</code>. With Go:</p>
 <pre><code class="sh">go install github.com/bkaznowski/epochd/cmd/faketimectl@latest</code></pre>
 
 <h2 id="run">Run a command</h2>
@@ -54,11 +57,10 @@ sudo faketimectl reset --pid=1234</code></pre>
 sudo faketimectl docker reset my-postgres</code></pre>
 <p>This covers the processes running at that moment. Programs started afterwards, by <code>docker exec</code> or a shell script, read real time. To cover those too, add <code>--watch</code>. It keeps running, checks twice a second, follows the container through a restart, and puts the clock back when you press Ctrl-C. A program that finishes between two checks is still missed.</p>
 <aside class="note"><strong>Without root, or inside a virtual machine</strong><p>faketimectl can also run in a helper container that shares the host’s process list:</p></aside>
-<pre><code class="sh">CGO_ENABLED=0 GOBIN=&quot;$PWD&quot; go install github.com/bkaznowski/epochd/cmd/faketimectl@latest
-docker run --rm --pid=host --cap-add SYS_PTRACE \
-  -v /var/run/docker.sock:/var/run/docker.sock -v &quot;$PWD/faketimectl:/faketimectl:ro&quot; \
-  alpine /faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z</code></pre>
-<p>This may also work with Docker Desktop on Mac and Windows, using a Linux build of faketimectl, but that has not been tested.</p>
+<pre><code class="sh">docker run --rm --pid=host --cap-add SYS_PTRACE \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  ghcr.io/bkaznowski/epochd-faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z</code></pre>
+<p>This may also work with Docker Desktop on Mac and Windows, but that has not been tested.</p>
 
 <h2 id="cluster">Manage a cluster</h2>
 <p>Needs <a href="epochd.html#install">epochd installed</a>, with <code>EPOCHD_URL</code> and <code>EPOCHD_TOKEN</code> set.</p>
