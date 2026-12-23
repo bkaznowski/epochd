@@ -866,7 +866,33 @@ func ptraceDetachSig(pid, sig int) error {
 type detachTarget struct {
 	pid   int
 	asked bool // the request to stop has been sent
-	done  bool
+	// signalled means that request was a real SIGSTOP, which may still be pending
+	// when a different stop is collected.
+	signalled bool
+	done      bool
+}
+
+// sigstopPending reports whether a SIGSTOP is queued for pid and not yet delivered,
+// to the thread or to its process.
+func sigstopPending(pid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		return false
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		v, ok := strings.CutPrefix(l, "SigPnd:")
+		if !ok {
+			v, ok = strings.CutPrefix(l, "ShdPnd:")
+		}
+		if !ok {
+			continue
+		}
+		set, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+		if err == nil && set&(1<<(uint(unix.SIGSTOP)-1)) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // stepDetach makes one non-blocking attempt to stop and detach t.pid, and reports
@@ -911,6 +937,13 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 			case sig == unix.SIGSTOP:
 				// The stop we asked for, or the initial stop of a child that was never
 				// handled. Swallow it (detach with no signal) and the process runs on.
+				// A child asked to stop before its initial stop was reported has both
+				// coming: detaching from the first would leave ours to stop it for good,
+				// so resume it and detach from the second.
+				if t.signalled && sigstopPending(t.pid) {
+					unix.PtraceCont(t.pid, 0) //nolint:errcheck
+					return false, nil
+				}
 				return true, detachErr(ptraceDetachSig(t.pid, 0))
 			case sig == unix.SIGTRAP:
 				unix.PtraceCont(t.pid, 0) //nolint:errcheck
@@ -930,6 +963,7 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 			case needsSigstopFallback(e):
 				// PTRACE_INTERRUPT only works on a PTRACE_SEIZEd tracee.
 				unix.Kill(t.pid, unix.SIGSTOP) //nolint:errcheck
+				t.signalled = true
 			case isNoProcess(e):
 				return true, nil
 			}
