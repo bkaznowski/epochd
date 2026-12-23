@@ -39,6 +39,7 @@ type fakeHook struct {
 	setErr       error // returned by SetTime/Freeze while non-nil
 	uninstalled  bool
 	uninstallErr error
+	verifyErr    error
 }
 
 func (h *fakeHook) Pid() int { return h.pid }
@@ -63,6 +64,11 @@ func (h *fakeHook) Uninstall() error {
 	return nil
 }
 func (h *fakeHook) Generation() uint32 { return 3 }
+func (h *fakeHook) Verify() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.verifyErr
+}
 func (h *fakeHook) StateAddr() uintptr { return 0x1000 + uintptr(h.pid) }
 
 func (h *fakeHook) lastTime() (time.Time, bool) {

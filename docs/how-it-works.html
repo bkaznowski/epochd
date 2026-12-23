@@ -48,7 +48,7 @@
 <ul>
 <li><strong>faketime with tracking</strong> (<code>--track</code> on the command line) follows both, so later changes reach them and new programs are patched.</li>
 <li><strong>Without tracking</strong>, later changes do not reach forked children, and new programs read real time.</li>
-<li><strong>On Kubernetes</strong>, the processes running when the timeshift is applied are patched. Ones forked or started after that do not follow later changes, and new programs read real time.</li>
+<li><strong>On Kubernetes</strong>, the agent checks each targeted container every second and puts new processes on the fake clock. A new program reads real time until then, so one that finishes within a second may never see the fake time.</li>
 </ul>
 
 <h2 id="undo">Putting it back</h2>

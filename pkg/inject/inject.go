@@ -577,6 +577,19 @@ func Adopt(pid int) (*Handle, error) {
 	return adoptTrampoline(pid, info, page)
 }
 
+// Verify reports whether the process still carries the hooks, without changing
+// its clock or stopping it. It returns ErrHooksLost if the process has exec'd,
+// an error wrapping unix.ESRCH if it has exited, and ErrUninstalled after
+// Uninstall.
+func (h *Handle) Verify() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.uninstalled {
+		return ErrUninstalled
+	}
+	return h.verifyTrampoline()
+}
+
 // writeState writes new trampoline state via process_vm_writev without stopping
 // the target process. mask controls advancing vs freeze mode.
 func (h *Handle) writeState(sec, nsec int64, mask uint64) error {

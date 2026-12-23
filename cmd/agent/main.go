@@ -50,6 +50,7 @@ func main() {
 	flag.StringVar(&cfg.TLSKeyFile, "tls-key-file", "", "private key for --tls-cert-file")
 	flag.StringVar(&cfg.TLSClientCAFile, "tls-client-ca-file", "", "require client certificates signed by this CA (mutual TLS)")
 	flag.BoolVar(&cfg.AllowUnauthenticated, "allow-unauthenticated", false, "run without any authentication (development only)")
+	syncInterval := flag.Duration("sync-interval", time.Second, "how often to look for processes a faked container has started (0 disables)")
 	flag.Parse()
 
 	logger := applog.New().With("component", "agent")
@@ -76,6 +77,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	synced := make(chan struct{})
+	go func() {
+		defer close(synced)
+		if *syncInterval > 0 {
+			svc.syncLoop(ctx, *syncInterval)
+		}
+	}()
+
 	go func() {
 		<-ctx.Done()
 		logger.Info("received shutdown signal")
@@ -90,6 +99,8 @@ func main() {
 
 	// GracefulStop has drained in-flight RPCs; now reset all injected handles so
 	// target processes are not left running with a stale fake clock.
+	stop()
+	<-synced // sync must not re-apply a fake time while drain removes it
 	drainCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	svc.drain(drainCtx)
