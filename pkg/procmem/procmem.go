@@ -783,6 +783,27 @@ func (t *Tracer) WaitAnyNonBlocking() (int, unix.WaitStatus, error) {
 	return pid, ws, err
 }
 
+// WaitAny is WaitAnyNonBlocking, but blocks until there is an event. The Tracer can do
+// nothing else meanwhile, so it suits a caller that only reacts to events.
+func (t *Tracer) WaitAny() (int, unix.WaitStatus, error) {
+	var ws unix.WaitStatus
+	var pid int
+	err := t.do(func() error {
+		for {
+			p, e := unix.Wait4(-1, &ws, unix.WNOTHREAD|unix.WALL, nil)
+			if errors.Is(e, unix.EINTR) {
+				continue
+			}
+			if e != nil {
+				return fmt.Errorf("procmem: wait4(-1, WNOTHREAD): %w", e)
+			}
+			pid = p
+			return nil
+		}
+	})
+	return pid, ws, err
+}
+
 // WaitPIDNonBlocking checks for a stop or exit event on one specific,
 // already-known pid without blocking. ok is false if no event is pending for
 // pid right now.
@@ -895,6 +916,23 @@ func sigstopPending(pid int) bool {
 	return false
 }
 
+// ThreadGroup returns the pid of the process that thread tid belongs to, or tid itself
+// if that cannot be read.
+func ThreadGroup(tid int) int {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/status")
+	if err != nil {
+		return tid
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(l, "Tgid:"); ok {
+			if tgid, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+				return tgid
+			}
+		}
+	}
+	return tid
+}
+
 // stepDetach makes one non-blocking attempt to stop and detach t.pid, and reports
 // whether it is finished with (detached, or gone). Any child the tracee forks (already
 // attached to us, and starting stopped) is appended to found.
@@ -962,7 +1000,10 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 			switch {
 			case needsSigstopFallback(e):
 				// PTRACE_INTERRUPT only works on a PTRACE_SEIZEd tracee.
-				unix.Kill(t.pid, unix.SIGSTOP) //nolint:errcheck
+				// To this thread alone: any other thread of the process may be a tracee
+				// of its own waiting for its own SIGSTOP, or untraced, and then the
+				// signal would stop the process for good.
+				unix.Tgkill(ThreadGroup(t.pid), t.pid, unix.SIGSTOP) //nolint:errcheck
 				t.signalled = true
 			case isNoProcess(e):
 				return true, nil

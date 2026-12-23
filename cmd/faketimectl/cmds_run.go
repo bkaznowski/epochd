@@ -141,20 +141,15 @@ func cmdRun(args []string) error {
 	// fork (which performs PTRACE_TRACEME) must happen on that same thread as
 	// the ptrace requests that follow it, or they intermittently fail with
 	// ESRCH depending on Go scheduler behavior.
-	var h *inject.Handle
 	var tr *procmem.Tracer
 
 	if *track {
-		if *freeze {
-			h, tr, err = inject.InjectFrozenFollowChildKeepTracer(cmd, target)
-		} else {
-			h, tr, err = inject.InjectAtTimeFollowChildKeepTracer(cmd, target)
-		}
+		_, tr, err = inject.StartFollowingAll(cmd, target, *freeze)
 	} else {
 		if *freeze {
-			h, err = inject.InjectFrozenFollowChild(cmd, target)
+			_, err = inject.InjectFrozenFollowChild(cmd, target)
 		} else {
-			h, err = inject.InjectAtTimeFollowChild(cmd, target)
+			_, err = inject.InjectAtTimeFollowChild(cmd, target)
 		}
 	}
 	if err != nil {
@@ -187,7 +182,7 @@ func cmdRun(args []string) error {
 		// and end the run there. injectedAt records the moment of injection, so that
 		// re-injections after exec() use the correct effective fake time rather than
 		// the original snapshot.
-		ws, known, watchErr := runWatchLoop(tr, pid, h, target, time.Now(), *freeze, info)
+		ws, known, watchErr := runWatchLoop(tr, pid, target, time.Now(), *freeze, info)
 		cmd.Process.Release() //nolint:errcheck // the tracer has already reaped it
 		if watchErr != nil {
 			fmt.Fprintf(stderr, "faketimectl: watch: %v\n", watchErr)
@@ -314,16 +309,15 @@ func warnIfNeverLoaded(w io.Writer, h *preload.Handle, command string) {
 		"  or a noexec $TMPDIR. Try --mode=%s.\n", command, modeVDSO)
 }
 
-// runWatchLoop handles PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, and
-// PTRACE_EVENT_EXEC notifications for all processes under tr.
+// runWatchLoop handles the stops of every process and thread started under tr, which
+// must follow threads too (inject.StartFollowingAll): a fork is only reported by a
+// traced thread, and a Go program forks from any of its threads.
 //
-// For forks: a Handle is registered for the child using inject.ChildHandle
-// (no re-injection needed — fork inherits the trampoline page).
-//
-// For execs: the process is fully re-injected (new mmap, new trampoline, new
-// vDSO patch) before user code runs. effectiveTarget for advancing mode is
-// target.Add(time.Since(injectedAt)) so the fake clock continues smoothly (and a
-// far-away target is not squeezed through a time.Duration).
+// A forked child needs nothing but resuming: it has a copy of its parent's patched
+// memory. A process that execs has lost it, and is injected again before its new
+// program runs. effectiveTarget for advancing mode is target.Add(time.Since(injectedAt))
+// so the fake clock continues smoothly (and a far-away target is not squeezed through a
+// time.Duration).
 //
 // Runs until the parent process (parentPID) has exited, and returns the status it
 // exited with; known is false if the loop ended without seeing that (the parent was
@@ -331,128 +325,85 @@ func warnIfNeverLoaded(w io.Writer, h *preload.Handle, command string) {
 func runWatchLoop(
 	tr *procmem.Tracer,
 	parentPID int,
-	parentIH *inject.Handle,
 	target time.Time,
 	injectedAt time.Time,
 	frozen bool,
 	info io.Writer,
 ) (parentStatus unix.WaitStatus, known bool, err error) {
-	childHandles := make(map[int]*inject.Handle)
-	pendingStop := make(map[int]bool)
+	// The threads that are traced and past their first stop.
+	seen := map[int]bool{parentPID: true}
 
 	defer func() {
-		pids := make([]int, 0, len(childHandles))
-		for pid := range childHandles {
-			pids = append(pids, pid)
+		tids := make([]int, 0, len(seen))
+		for tid := range seen {
+			tids = append(tids, tid)
 		}
-		tr.DetachAll(pids)   //nolint:errcheck
-		tr.InterruptDetach() //nolint:errcheck
-		tr.Close()           // release the tracer's pinned goroutine and OS thread
+		tr.DetachAll(tids) //nolint:errcheck
+		tr.Close()         // release the tracer's pinned goroutine and OS thread
 	}()
 
 	for {
-		pid, ws, werr := tr.WaitAnyNonBlocking()
+		tid, ws, werr := tr.WaitAny()
 		if werr != nil {
 			if errors.Is(werr, syscall.ECHILD) {
 				return 0, false, nil
 			}
 			return 0, false, fmt.Errorf("wait: %w", werr)
 		}
-		if pid == 0 {
-			time.Sleep(5 * time.Millisecond)
-			continue
-		}
 
 		if ws.Exited() || ws.Signaled() {
-			if pid == parentPID {
+			delete(seen, tid)
+			if tid == parentPID {
 				return ws, true, nil
 			}
-			delete(childHandles, pid)
-			delete(pendingStop, pid)
 			continue
 		}
 		if !ws.Stopped() {
 			continue
 		}
 
-		ptraceEvent := (int(ws) >> 16) & 0xFF
-		isSIGTRAP := ws.StopSignal() == syscall.SIGTRAP
-		isFork := isSIGTRAP && (ptraceEvent == unix.PTRACE_EVENT_FORK || ptraceEvent == unix.PTRACE_EVENT_VFORK)
-		isExec := isSIGTRAP && ptraceEvent == unix.PTRACE_EVENT_EXEC
-
-		if isFork {
-			childPIDMsg, forkErr := tr.GetEventMsgPID(pid)
-			if forkErr != nil {
-				tr.ContPID(pid, 0) //nolint:errcheck
-				continue
-			}
-			childPID := int(childPIDMsg) //nolint:gosec // PID fits in int on x86-64
-
-			var srcHandle *inject.Handle
-			if pid == parentPID {
-				srcHandle = parentIH
-			} else {
-				srcHandle = childHandles[pid]
-			}
-			if srcHandle == nil {
-				tr.ContPID(pid, 0) //nolint:errcheck
-				continue
-			}
-
-			childHandles[childPID] = inject.ChildHandle(srcHandle, childPID)
-			pendingStop[childPID] = true
-			fmt.Fprintf(info, "faketimectl: fork: pid %d -> child %d\n", pid, childPID)
-			tr.ContPID(pid, 0) //nolint:errcheck
-			continue
+		event := 0
+		if ws.StopSignal() == syscall.SIGTRAP {
+			event = (int(ws) >> 16) & 0xFF
 		}
-
-		if isExec {
-			var effectiveTarget time.Time
-			if frozen {
-				effectiveTarget = target
-			} else {
-				// Advancing: current fake time = time.Now() + original offset.
-				effectiveTarget = target.Add(time.Since(injectedAt))
-			}
-
-			var newIH *inject.Handle
-			var injErr error
-			if frozen {
-				newIH, injErr = inject.ReInjectFrozenAfterExec(tr, parentPID, pid, effectiveTarget)
-			} else {
-				newIH, injErr = inject.ReInjectAtTimeAfterExec(tr, parentPID, pid, effectiveTarget)
-			}
-			if injErr != nil {
-				fmt.Fprintf(stderr, "faketimectl: exec re-inject pid %d: %v\n", pid, injErr)
-				tr.ContPID(pid, 0) //nolint:errcheck
-				continue
-			}
-
-			if pid == parentPID {
-				parentIH = newIH
-			} else {
-				childHandles[pid] = newIH
-			}
-			fmt.Fprintf(info, "faketimectl: exec: re-injected pid %d\n", pid)
-			tr.ContPID(pid, 0) //nolint:errcheck
-			continue
-		}
-
-		// Child's initial implicit SIGSTOP (auto-attached by PTRACE_O_TRACEFORK).
-		// Arm fork/exec tracking on it then resume.
-		if pendingStop[pid] {
-			delete(pendingStop, pid)
-			tr.SetOptionsPID(pid, //nolint:errcheck
-				unix.PTRACE_O_TRACEFORK|unix.PTRACE_O_TRACEVFORK|unix.PTRACE_O_TRACEEXEC)
-			tr.ContPID(pid, 0) //nolint:errcheck
-			continue
-		}
-
-		// Any other stop — forward real signals, suppress SIGTRAP ptrace events.
 		sig := 0
-		if ws.StopSignal() != syscall.SIGTRAP {
-			sig = int(ws.StopSignal())
+		switch {
+		case !seen[tid] && ws.StopSignal() == syscall.SIGSTOP:
+			// Every new thread and process starts with this stop. It can be reported
+			// before the event of the thread that started it.
+			seen[tid] = true
+
+		case event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK:
+			if child, err := tr.GetEventMsgPID(tid); err == nil {
+				fmt.Fprintf(info, "faketimectl: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), child)
+			}
+
+		case event == unix.PTRACE_EVENT_EXEC:
+			// Whichever thread called exec, the process now has one, whose id is the
+			// pid. The id that thread had is gone without an exit being reported.
+			if former, err := tr.GetEventMsgPID(tid); err == nil && int(former) != tid { //nolint:gosec // a pid fits in int
+				delete(seen, int(former)) //nolint:gosec // a pid fits in int
+			}
+			seen[tid] = true
+			if err := reinject(tr, parentPID, tid, target, injectedAt, frozen); err != nil {
+				fmt.Fprintf(stderr, "faketimectl: exec re-inject pid %d: %v\n", tid, err)
+			} else {
+				fmt.Fprintf(info, "faketimectl: exec: re-injected pid %d\n", tid)
+			}
+
+		case ws.StopSignal() != syscall.SIGTRAP:
+			sig = int(ws.StopSignal()) // a real signal: pass it on
 		}
-		tr.ContPID(pid, sig) //nolint:errcheck
+		tr.ContPID(tid, sig) //nolint:errcheck // it may have been killed meanwhile
 	}
+}
+
+// reinject puts the clock back into pid, which is stopped having just called exec.
+func reinject(tr *procmem.Tracer, parentPID, pid int, target, injectedAt time.Time, frozen bool) error {
+	if frozen {
+		_, err := inject.ReInjectFrozenAfterExec(tr, parentPID, pid, target)
+		return err
+	}
+	_, err := inject.ReInjectAtTimeAfterExec(tr, parentPID, pid, target.Add(time.Since(injectedAt)))
+	return err
 }
