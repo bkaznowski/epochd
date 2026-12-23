@@ -59,8 +59,13 @@
 
 <h2>Before you rely on it</h2>
 <div class="table"><table><thead><tr><th>Limitation</th><th>What it means</th></tr></thead><tbody><tr><td>Linux only</td><td>x86-64 and arm64. No 32-bit programs.</td></tr><tr><td>Wall clock only</td><td><code>CLOCK_MONOTONIC</code> and <code>CLOCK_BOOTTIME</code> are left alone, so timeouts and latency measurements use real time.</td></tr><tr><td>Sleeps are not faked</td><td>Moving the clock does not wake a program that is already sleeping.</td></tr><tr><td>Absolute deadlines</td><td>A program that asks the kernel to wait until a time taken from the fake clock waits against the real one. The preload mode of <a href="faketime.html#modes">faketime</a> translates most of these.</td></tr><tr><td>Go monotonic readings</td><td><code>time.Since(start)</code> measures real elapsed time. Use <code>Round(0)</code> for a deadline that should follow the wall clock.</td></tr></tbody></table></div>
-<p>Wondering what it does to your process? Read <a href="how-it-works.html">how it works</a>.</p>
-<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+<h2>Read more</h2>
+<ul>
+<li><a href="moving-time.html">What breaks when time moves</a>: certificates, tokens, databases, timers and cron.</li>
+<li><a href="alternatives.html">Which tool to use</a>: epochd compared with libfaketime, <code>testing/synctest</code> and others.</li>
+<li><a href="how-it-works.html">How it works</a>: what epochd does to your process.</li>
+</ul>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
 </main>
 </div>
 <script src="site.js"></script>

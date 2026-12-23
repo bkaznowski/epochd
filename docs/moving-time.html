@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What breaks when time moves</title>
+<meta name="description" content="How certificates, tokens, databases, caches, timers and cron behave when a program’s clock jumps.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#rule">The two clocks</a><a href="#tls">Certificates</a><a href="#tokens">Tokens</a><a href="#databases">Databases</a><a href="#caches">Caches</a><a href="#timers">Timers</a><a href="#schedules">Cron</a><a href="#files">Files and logs</a><a href="#checklist">Checklist</a></nav>
+<main>
+<h1>What breaks when time moves</h1>
+<p class="lead">A program’s clock can jump in a test, or in production after a bad time sync. This is what to expect when the date moves and the monotonic clock does not, as with epochd.</p>
+
+<h2 id="rule">The one rule to remember</h2>
+<p>Computers have two kinds of clock. Most surprises come from mixing them up.</p>
+<div class="pair">
+  <div><h3>Wall clock</h3><p>The date and time. It can jump. Expiry dates, logs and schedules use it.</p></div>
+  <div><h3>Monotonic clock</h3><p>Counts up steadily. It never jumps. Timers, sleeps and timeouts use it.</p></div>
+</div>
+<p>When the date moves, anything that <em>compares dates</em> notices. Anything that is <em>waiting</em> usually does not.</p><div class="table"><table><thead><tr><th>What</th><th>After jumping past the date</th></tr></thead><tbody><tr><td>TLS certificate</td><td>Rejected, if the side <em>checking</em> it moved</td></tr><tr><td>JWT or signed URL</td><td>Rejected, if the service checking it moved</td></tr><tr><td>Database <code>now()</code></td><td>Unchanged, unless the database moved</td></tr><tr><td>Redis key with a TTL</td><td>Expired, if Redis moved</td></tr><tr><td>Sleep or timer already running</td><td>Finishes on real time</td></tr><tr><td>File modification time</td><td>Real time, set by the kernel</td></tr><tr><td>Kubernetes CronJob</td><td>Unchanged; the cluster decides when it runs</td></tr></tbody></table></div>
+
+<h2 id="tls">TLS certificates</h2>
+<p><strong>The side that checks the certificate is the one whose clock matters.</strong> We moved only a server 40 days ahead, past the expiry of its 30-day certificate:</p><div class="table"><table><thead><tr><th>Clocks</th><th>What the client says</th></tr></thead><tbody><tr><td>Server moved, client on real time</td><td><code>0 (ok)</code></td></tr><tr><td>Both moved past expiry</td><td><code>10 (certificate has expired)</code></td></tr><tr><td>Client moved to before the certificate was issued</td><td><code>9 (certificate is not yet valid)</code></td></tr></tbody></table></div>
+<ul>
+<li>To test expiry, move the <strong>client</strong>. To test renewal, move whatever does the <strong>renewing</strong>. With mutual TLS, each side checks the other.</li>
+<li>A connection that is already open normally stays open. Reconnect to see the failure.</li>
+<li>A faked program can no longer call real services once its date is past <em>their</em> certificates’ expiry. Stub them, or keep jumps small.</li>
+</ul>
+
+<h2 id="tokens">Tokens and signed requests</h2>
+<ul>
+<li><strong>JWTs</strong> are checked against the clock of the service that receives them. If the issuer moves ahead and the receiver does not, a new token can be rejected as issued in the future.</li>
+<li><strong>Allowed clock skew</strong> means a token may still work shortly after it expires. Move well past the limit.</li>
+<li><strong>Signed requests</strong>, such as those to AWS, include a timestamp and are refused when it is too far from the real time. A faked program will lose access to them.</li>
+<li><strong>One-time codes</strong> only match when both sides agree on the time.</li>
+</ul>
+
+<h2 id="databases">Databases</h2>
+<p>A query that uses <code>now()</code> uses the <strong>database server’s</strong> clock. Moving only your application changes nothing there. In PostgreSQL, with a row that expires in 30 days:</p><div class="table"><table><thead><tr><th>Moved 40 days ahead</th><th><code>now()</code></th><th>Row expired?</th></tr></thead><tbody><tr><td>Only the client</td><td>Real time</td><td>No</td></tr><tr><td>The server, then a new session</td><td>40 days ahead</td><td>Yes</td></tr></tbody></table></div>
+<ul>
+<li>Decide which clock your rule depends on, then move that one, or both.</li>
+<li>PostgreSQL runs a process for each session. With <code>faketime</code>, sessions already open when you move only the main process keep the old time, so reconnect or track children.</li>
+<li>Rows written during the test carry future dates. Use a database you can throw away.</li>
+</ul>
+
+<h2 id="caches">Caches and expiry</h2>
+<ul>
+<li><strong>Redis</strong> stores the date a key expires. A key with an hour left was gone as soon as we moved Redis two hours ahead.</li>
+<li><strong>In-process caches</strong> vary. Those that store a date expire at once; those that use a timer or the monotonic clock do not.</li>
+<li><strong>Jumping back</strong> makes entries live longer than intended. It can also break anything that assumes newer means larger, such as time-based IDs and “last updated wins”.</li>
+</ul>
+
+<h2 id="timers">Timers, sleeps and timeouts</h2>
+<p>Moving the wall clock does not make a waiting program wake early. We set a timer of 3 or 4 seconds, then jumped 40 days ahead while it ran. Each program saw the new date, and each timer still took its full time:</p><div class="table"><table><thead><tr><th>Runtime</th><th>Timer</th><th>Fired after</th></tr></thead><tbody><tr><td>Node.js</td><td><code>setTimeout</code>, 3 s</td><td>3.0 s</td></tr><tr><td>Python</td><td><code>time.sleep</code>, 3 s</td><td>3.0 s</td></tr><tr><td>Ruby</td><td><code>sleep</code>, 3 s</td><td>3.0 s</td></tr><tr><td>Java</td><td><code>ScheduledExecutorService</code>, 4 s</td><td>4.0 s</td></tr></tbody></table></div>
+<p>So “renew in 23 hours” written as one long sleep will not react. Code that wakes every minute and compares dates will, and it also copes better with real clock changes.</p>
+<h3>Go deadlines</h3>
+<p>A Go <code>time.Now()</code> carries both clocks, and comparisons prefer the monotonic one. This deadline does not expire when the date moves:</p>
+<pre><code class="go">deadline := time.Now().Add(time.Hour)          // follows the monotonic clock
+deadline = time.Now().Add(time.Hour).Round(0)  // follows the wall clock</code></pre>
+<p>A time that was parsed, or read from a database, has no monotonic part and already follows the wall clock.</p>
+
+<h2 id="schedules">Cron and scheduled jobs</h2>
+<ul>
+<li><strong>Kubernetes CronJobs</strong> are started by the cluster’s control plane. Moving your pods does not trigger one. Run the job by hand, with its own clock moved.</li>
+<li><strong>Debian and Ubuntu’s <code>cron</code></strong> treats jumps differently by size. According to its manual, jobs set for a particular time that fall in a skipped period of under 3 hours run soon after. Longer jumps skip them. Move to just before the job instead.</li>
+<li><strong>Schedulers inside your app</strong> often sleep until the next run, so they will not notice a jump until that sleep ends.</li>
+<li>Test the awkward dates: the end of a month, 29 February, New Year, and the days the clocks change.</li>
+</ul>
+
+<h2 id="files">Files and logs</h2>
+<ul>
+<li><strong>File times come from the kernel</strong>, so they stay real. A program that believed it was 2030 created a file dated 2026, and at once found it to be more than 100 days old. Clean-up jobs can delete new files this way.</li>
+<li><strong>Logs</strong> show the fake time where the program writes it, and the real time where the platform adds it, as with <code>kubectl logs --timestamps</code>.</li>
+<li><strong>Metrics and traces</strong> stamped in the future may be dropped or hidden by the system that stores them.</li>
+</ul>
+
+<h2 id="checklist">Before you move the clock</h2>
+<ol>
+<li>Find which program <strong>compares</strong> the dates, and move that one.</li>
+<li>Move everything that must agree, such as the app and its database, to the same time.</li>
+<li>Check the program looks at the date again, and is not just sleeping.</li>
+<li>Stub outside services that check dates.</li>
+<li>Test just before the date as well as after it.</li>
+<li>Use data you can throw away, and put the clock back at the end.</li>
+</ol>
+<p>To try it, use <a href="faketime.html">faketime</a> in Go tests or <a href="epochd.html">epochd</a> on Kubernetes. Not sure either fits? See <a href="alternatives.html">the alternatives</a>.</p>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>

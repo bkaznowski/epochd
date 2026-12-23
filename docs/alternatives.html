@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>epochd and the alternatives</title>
+<meta name="description" content="When to use epochd, libfaketime, Go synctest, an injected clock or Chaos Mesh TimeChaos to test time.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#choose">Which to pick</a><a href="#compare">Side by side</a><a href="#synctest">testing/synctest</a><a href="#clock">An injected clock</a><a href="#libfaketime">libfaketime</a><a href="#timechaos">TimeChaos</a><a href="#system">The system clock</a></nav>
+<main>
+<h1>Which tool to use</h1>
+<p class="lead">There are several good ways to test code that depends on time. epochd is often not the simplest one.</p>
+
+<h2 id="choose">Which to pick</h2>
+<div class="table"><table><thead><tr><th>Your situation</th><th>Use</th></tr></thead><tbody><tr><td>Testing your own Go functions, timers and goroutines</td><td><a href="#synctest"><code>testing/synctest</code></a></td></tr><tr><td>Testing your own code in any language, and you can change it</td><td><a href="#clock">A clock you pass in</a></td></tr><tr><td>Running one dynamically linked program at another date, or on macOS</td><td><a href="#libfaketime">libfaketime</a></td></tr><tr><td>Testing how a cluster copes with clocks that disagree</td><td><a href="#timechaos">Chaos Mesh TimeChaos</a></td></tr><tr><td>Moving the clock of a real program while it runs, including Go and static binaries</td><td><a href="faketime.html">faketime</a> or <a href="cli.html">faketimectl</a></td></tr><tr><td>Moving pods to an exact date from an end-to-end test</td><td><a href="epochd.html">epochd on Kubernetes</a></td></tr></tbody></table></div><p>These work well together: unit tests with a fake clock in the code, and a few end-to-end tests that move the clock of the real service.</p>
+
+<h2 id="compare">Side by side</h2>
+<div class="table"><table><thead><tr><th></th><th>epochd</th><th>libfaketime</th><th>synctest</th><th>Injected clock</th><th>TimeChaos</th></tr></thead><tbody><tr><td>Works on</td><td>64-bit Linux programs</td><td>Dynamically linked programs</td><td>Go tests</td><td>Code you wrote</td><td>Pods</td></tr><tr><td>Code changes</td><td>None</td><td>None</td><td>Test only</td><td>Yes</td><td>None</td></tr><tr><td>Can join a running program</td><td>Yes</td><td>No</td><td>No</td><td>No</td><td>Yes</td></tr><tr><td>Go and static binaries</td><td>Yes</td><td>No</td><td>Go only</td><td>Yes</td><td>Yes</td></tr><tr><td>Set an exact date</td><td>Yes</td><td>Yes</td><td>By sleeping from 2000-01-01</td><td>Yes</td><td>Offset only</td></tr><tr><td>Freeze the clock</td><td>Yes</td><td>Yes</td><td>Moves only when all goroutines wait</td><td>Yes</td><td>No</td></tr><tr><td>Moving the clock fires timers</td><td>No</td><td>No, but a faster clock shortens sleeps</td><td>Yes</td><td>If timers use it</td><td>No</td></tr><tr><td>Monotonic clock</td><td>Real</td><td>Faked by default</td><td>Faked</td><td>Up to you</td><td>Optional</td></tr><tr><td>Platforms</td><td>Linux</td><td>Linux, macOS</td><td>Any Go platform</td><td>Any</td><td>Kubernetes</td></tr></tbody></table></div>
+
+<h2 id="synctest">Go’s testing/synctest</h2>
+<p>Part of the standard library since Go 1.25. Code runs in a “bubble” with its own clock, which jumps ahead whenever every goroutine is waiting. A test of a one-hour timeout finishes at once.</p>
+<p><strong>Better than epochd when</strong> the code under test is Go and can run inside the test. It moves timers and sleeps, which epochd cannot do.</p>
+<p><strong>Not enough when</strong> the test needs a real network connection, another process or a real database. The <a href="https://pkg.go.dev/testing/synctest">package documentation</a> advises against all of those in a bubble.</p>
+
+<h2 id="clock">A clock you pass in</h2>
+<p>Your code asks an interface for the time instead of calling the system directly, and tests supply a fake one. It works in every language, on every platform, with no special permissions.</p>
+<p><strong>Better than epochd when</strong> you own the code and can change it. Tests are fast and exact.</p>
+<p><strong>Not enough when</strong> the time is read somewhere you do not control, such as a TLS library, a database or a vendor’s image.</p>
+
+<h2 id="libfaketime">libfaketime</h2>
+<p>The long-established tool. It uses <code>LD_PRELOAD</code> to replace the time functions of a program as it starts. It can also run the clock faster or slower, fake file timestamps, and work on macOS. epochd does none of those.</p>
+<p><strong>Better than epochd when</strong> you start the program yourself, it is dynamically linked, and you want those extras or a mature tool that your Linux distribution probably packages.</p>
+<p><strong>Not enough when</strong> the program is static, is a typical Go binary, or is already running. Its <a href="https://github.com/wolfcw/libfaketime#compatibility-and-troubleshooting">compatibility notes</a> explain why. They also cover the monotonic clock, which it fakes by default and which can make JVM programs hang unless you turn that off.</p>
+<p>epochd’s <a href="faketime.html#modes">preload mode</a> uses the same technique and has the same limit on Go and static binaries.</p>
+
+<h2 id="timechaos">Chaos Mesh TimeChaos</h2>
+<p>The closest to epochd on Kubernetes. It also patches the vDSO of processes in running pods. It is one experiment in a larger chaos-testing platform, so it comes with schedules, a dashboard and ways to pick random pods.</p>
+<p><strong>Better than epochd when</strong> you want to know whether a system survives clock skew, or you already run Chaos Mesh.</p>
+<p><strong>epochd fits better when</strong> a test needs an exact date, a frozen clock, or to step through several dates and check something at each. TimeChaos takes an offset from the real time. Its <a href="https://chaos-mesh.org/docs/simulate-time-chaos-on-kubernetes/">documentation</a> also says it does not reach processes started with <code>kubectl exec</code>.</p>
+
+<h2 id="system">Changing the system clock</h2>
+<p>Setting the machine’s own date affects everything on it. Containers share the host’s clock, and Linux time namespaces cover only the monotonic and boot-time clocks, so one container cannot have its own date this way. It is reasonable in a throwaway virtual machine, with time synchronisation switched off.</p>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
