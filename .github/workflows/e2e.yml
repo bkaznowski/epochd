@@ -10,6 +10,8 @@ on:
       - "pkg/**"
       - "deploy/**"
       - "e2e/**"
+      - "examples/kubernetes/**"
+      - "scripts/install-manifest.sh"
       - "Makefile"
       - "Dockerfile.*"
 

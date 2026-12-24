@@ -33,11 +33,12 @@ go build -o faketimectl ./cmd/faketimectl
 
 ## Kubernetes
 
-[`kubernetes`](kubernetes) is a template for an end-to-end test that moves the
-clock of running pods. Deploy epochd first ([deploy/README.md](../deploy/README.md)),
-then:
+[`kubernetes`](kubernetes) is an end-to-end test that moves the clock of a running pod
+past the end of a month, to adapt to your own service. Deploy epochd first
+([deploy/README.md](../deploy/README.md)), then:
 
 ```bash
+kubectl apply -f examples/kubernetes/my-service.yaml   # a small service to try it on
 EPOCHD_URL=http://localhost:8080 EPOCHD_TOKEN=... go test ./examples/kubernetes/ -v
 ```
 

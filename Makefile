@@ -64,8 +64,7 @@ load: images
 # the controller, and the one the controller presents to the agents. The agent and
 # the controller refuse to start without them. It is created once and left alone
 # afterwards, so re-running deploy keeps working tokens. It needs the epochd
-# namespace (deploy/rbac.yaml creates it) and must exist before the DaemonSet is
-# applied, or the agent pods wait forever for a volume.
+# namespace (deploy/rbac.yaml creates it). Pods applied before it wait for it.
 secret:
 	@kubectl $(KCTX) -n epochd get secret epochd-auth >/dev/null 2>&1 || \
 	  kubectl $(KCTX) -n epochd create secret generic epochd-auth \
@@ -119,35 +118,40 @@ kind-down-test:
 
 # Build, load, deploy, and test inside the ephemeral cluster.
 # Separated so that test-integration can always run kind-down-test after it.
-# Manifests are applied one-by-one in dependency order (rbac first so the
-# namespace exists before namespace-scoped resources are created). kubectl
-# set image patches each workload to use the locally built :dev images rather
-# than the ghcr.io tags in the production manifests.
+#
+# It installs epochd as the docs tell users to: the install.yaml that a release
+# builds, and only then the Secret, which the pods have to wait for. The images have
+# the names install.yaml pins, but come from this checkout; that version is not in
+# the registry, so a wrong name fails instead of being pulled.
+TEST_VERSION          := v0.0.0-test
+TEST_AGENT_IMAGE      := ghcr.io/bkaznowski/epochd-agent:$(TEST_VERSION)
+TEST_CONTROLLER_IMAGE := ghcr.io/bkaznowski/epochd-controller:$(TEST_VERSION)
+TEST_KUBECTL          := kubectl --context kind-$(TEST_CLUSTER)
+
 _integration-inner: images-test
-	kind load docker-image $(AGENT_IMAGE)          --name $(TEST_CLUSTER)
-	kind load docker-image $(CONTROLLER_IMAGE)     --name $(TEST_CLUSTER)
-	kind load docker-image $(CLOCKPRINTER_IMAGE)   --name $(TEST_CLUSTER)
-	kubectl apply -f deploy/rbac.yaml --context kind-$(TEST_CLUSTER)
+	docker tag $(AGENT_IMAGE)      $(TEST_AGENT_IMAGE)
+	docker tag $(CONTROLLER_IMAGE) $(TEST_CONTROLLER_IMAGE)
+	kind load docker-image $(TEST_AGENT_IMAGE)      --name $(TEST_CLUSTER)
+	kind load docker-image $(TEST_CONTROLLER_IMAGE) --name $(TEST_CLUSTER)
+	kind load docker-image $(CLOCKPRINTER_IMAGE)    --name $(TEST_CLUSTER)
+	bash scripts/install-manifest.sh $(TEST_VERSION) > bin/install.yaml
+	$(TEST_KUBECTL) apply -f bin/install.yaml
 	$(MAKE) secret KCTX="--context kind-$(TEST_CLUSTER)"
-	kubectl apply -f deploy/daemonset.yaml --context kind-$(TEST_CLUSTER)
-	kubectl set image --context kind-$(TEST_CLUSTER) \
-	    daemonset/epochd-agent agent=$(AGENT_IMAGE) -n epochd
-	kubectl rollout status --context kind-$(TEST_CLUSTER) \
-	    daemonset/epochd-agent -n epochd --timeout=60s
-	kubectl apply -f deploy/controller-deployment.yaml --context kind-$(TEST_CLUSTER)
-	kubectl set image --context kind-$(TEST_CLUSTER) \
-	    deployment/epochd-controller controller=$(CONTROLLER_IMAGE) -n epochd
-	kubectl rollout status --context kind-$(TEST_CLUSTER) \
-	    deployment/epochd-controller -n epochd --timeout=60s
+	$(TEST_KUBECTL) -n epochd rollout status daemonset/epochd-agent --timeout=180s || \
+	  { $(TEST_KUBECTL) -n epochd describe pods; exit 1; }
+	$(TEST_KUBECTL) -n epochd rollout status deployment/epochd-controller --timeout=180s || \
+	  { $(TEST_KUBECTL) -n epochd describe pods; exit 1; }
+	$(TEST_KUBECTL) apply -f examples/kubernetes/my-service.yaml
+	$(TEST_KUBECTL) rollout status deployment/my-service --timeout=120s
 	@echo "Starting port-forward to epochd-controller in kind-$(TEST_CLUSTER)..."
-	kubectl --context kind-$(TEST_CLUSTER) \
-	    port-forward svc/epochd-controller 18080:80 -n epochd & \
+	$(TEST_KUBECTL) port-forward svc/epochd-controller 18080:80 -n epochd & \
 	PF_PID=$$!; \
 	sleep 2; \
-	EPOCHD_URL=http://localhost:18080 CLOCKPRINTER_IMAGE=$(CLOCKPRINTER_IMAGE) \
-	EPOCHD_TOKEN=$$(kubectl --context kind-$(TEST_CLUSTER) -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d) \
-	go test ./e2e/... -v -tags=e2e -timeout=5m; \
-	TEST_EXIT=$$?; \
+	export EPOCHD_URL=http://localhost:18080 CLOCKPRINTER_IMAGE=$(CLOCKPRINTER_IMAGE); \
+	export EPOCHD_TOKEN=$$($(TEST_KUBECTL) -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d); \
+	TEST_EXIT=0; \
+	go test ./examples/kubernetes -v -count=1 -timeout=3m || TEST_EXIT=1; \
+	go test ./e2e/... -v -tags=e2e -timeout=5m || TEST_EXIT=1; \
 	kill $$PF_PID 2>/dev/null || true; \
 	exit $$TEST_EXIT
 
