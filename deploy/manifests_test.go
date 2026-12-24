@@ -326,3 +326,40 @@ func TestReleaseInstallManifestPinsTheImages(t *testing.T) {
 		t.Error("the Namespace must come before what goes in it")
 	}
 }
+
+// The release workflow runs this on the real page, so it has to find the example there.
+func TestDocsVersionUpdatesTheActionExample(t *testing.T) {
+	page, err := os.ReadFile("../docs/cli.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(version, content string) (string, error) {
+		file := t.TempDir() + "/page.html"
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runErr := exec.Command("bash", "../scripts/docs-version.sh", version, file).Run()
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b), runErr
+	}
+
+	got, err := set("v12.34.56", string(page))
+	if err != nil {
+		t.Fatalf("docs-version.sh: %v", err)
+	}
+	if !strings.Contains(got, "uses: bkaznowski/epochd@v12.34.56\n") {
+		t.Error("the example does not have the new version")
+	}
+	if a, b := strings.Count(got, "\n"), strings.Count(string(page), "\n"); a != b {
+		t.Errorf("the page went from %d lines to %d", b, a)
+	}
+	if _, err := set("v1.2.3", "no example here"); err == nil {
+		t.Error("want an error for a page without the example")
+	}
+	if _, err := set("latest", string(page)); err == nil {
+		t.Error("want an error for something that is not a version")
+	}
+}
