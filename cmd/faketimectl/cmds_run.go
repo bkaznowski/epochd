@@ -126,15 +126,22 @@ func cmdRun(args []string) error {
 	if *modeName == modePreload {
 		return runPreload(cmdArgs, target, *freeze, info)
 	}
-	skip, passed := scanNote()
-	if skip {
+	note, err := newScanNote()
+	if err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
+	if note.skip {
 		return nil
 	}
+	cmdArgs = note.args(cmdArgs)
 
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	if note.output != nil {
+		cmd.Stdout, cmd.Stderr = note.output, note.output
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 
 	startForwarding, stopForwarding := forwardSignals()
@@ -203,12 +210,11 @@ func cmdRun(args []string) error {
 		exitCode = code
 	}
 
+	note.done(exitCode == 0)
 	if exitCode != 0 {
 		stopForwarding()
 		exitFunc(exitCode)
-		return nil
 	}
-	passed()
 	return nil
 }
 

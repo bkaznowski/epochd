@@ -394,6 +394,16 @@ jobs:
           quick: true
           fail: false
 
+      # The bomb is in 2030, so this breaks once that is less than 30 days away.
+      - id: later
+        uses: ./
+        env:
+          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+        with:
+          working-directory: ${{ runner.temp }}/bomb
+          at: 2031-01-01
+          within: 30d
+
       # With the published faketimectl, to test the download.
       - id: fine
         uses: ./
@@ -408,10 +418,11 @@ jobs:
           GOT: >-
             ${{ steps.bomb.outcome }} ${{ steps.bomb.outputs.found }},
             ${{ steps.report.outcome }} ${{ steps.report.outputs.found }},
+            ${{ steps.later.outcome }} ${{ steps.later.outputs.found }},
             ${{ steps.fine.outcome }} ${{ steps.fine.outputs.found }}
         run: |
           echo "$GOT"
-          [ "$GOT" = "failure true, success true, success false" ]
+          [ "$GOT" = "failure true, success true, success true, success false" ]
 
   coverage-pages:
     name: Coverage pages

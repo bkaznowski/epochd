@@ -46,6 +46,7 @@ fi
 flags=()
 for date in ${SCAN_AT:-}; do flags+=("--at=$date"); done
 [ -z "${SCAN_ONLY:-}" ] || flags+=("--only=$SCAN_ONLY")
+[ -z "${SCAN_WITHIN:-}" ] || flags+=("--within=$SCAN_WITHIN")
 [ "${SCAN_QUICK:-false}" != true ] || flags+=(--quick)
 [ -z "${SCAN_TIMEZONE:-}" ] || export TZ=$SCAN_TIMEZONE
 
@@ -69,21 +70,28 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
 fi
 
 # scan exits with 1 both for a time bomb and if it could not do its work.
+# With --within, it exits with 0 if all it found is far away.
 found=false
-if [ "$status" != 0 ]; then
-  grep -qE '^Failed at [0-9]+ of [0-9]+ dates' "$tmp/report" || error "the scan did not finish; see its output above"
+if grep -qE '^Failed at [0-9]+ of [0-9]+ dates' "$tmp/report"; then
   found=true
+elif [ "$status" != 0 ]; then
+  error "the scan did not finish; see its output above"
 fi
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "found=$found" >>"$GITHUB_OUTPUT"
 
 if [ "$found" = true ]; then
   level=error
-  [ "$fail" != false ] || level=warning
+  [ "$fail" != false ] && [ "$status" != 0 ] || level=warning
   starts=$(sed -nE 's/^  \S+ +(works at .*, fails at .*)$/\1/p' "$tmp/report")
   if [ -n "$starts" ]; then
-    while read -r line; do echo "::$level title=Time bomb::$line"; done <<<"$starts"
+    while read -r line; do
+      case "$line" in
+        *"(later than --within)") echo "::warning title=Time bomb::$line" ;;
+        *) echo "::$level title=Time bomb::$line" ;;
+      esac
+    done <<<"$starts"
   else
     echo "::$level title=Time bomb::$(grep -E '^Failed at' "$tmp/report")"
   fi
-  [ "$fail" = false ] || exit 1
+  [ "$fail" = false ] || exit "$status"
 fi

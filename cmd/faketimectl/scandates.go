@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -92,4 +93,21 @@ func parseScanDate(s string, loc *time.Location) (scanDate, error) {
 		return scanDate{}, fmt.Errorf("--at: %q is neither a date (2030-01-31) nor RFC 3339 (2030-01-31T12:00:00Z)", s)
 	}
 	return scanDate{s, t, "chosen with --at"}, nil
+}
+
+// parseWithin returns the time that is s, such as 2y, 18m or 90d, after now.
+func parseWithin(s string, now time.Time) (time.Time, error) {
+	if len(s) > 1 {
+		if n, err := strconv.Atoi(s[:len(s)-1]); err == nil && n > 0 && n < 100_000 {
+			switch s[len(s)-1] {
+			case 'y':
+				return now.AddDate(n, 0, 0), nil
+			case 'm':
+				return now.AddDate(0, n, 0), nil
+			case 'd':
+				return now.AddDate(0, 0, n), nil
+			}
+		}
+	}
+	return time.Time{}, fmt.Errorf("--within=%s is not a number of years, months or days, such as 2y, 18m or 90d", s)
 }
