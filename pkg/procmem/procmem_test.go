@@ -25,7 +25,8 @@ func TestHelperBlock(t *testing.T) {
 	if os.Getenv("EPOCHD_TRACER_HELPER") != "1" {
 		t.Skip()
 	}
-	select {}
+	// Not select{}: with nothing left that could run, Go ends the program as deadlocked.
+	time.Sleep(time.Hour)
 }
 
 // TestTracerBasic exercises the full lifecycle using SysProcAttr{Ptrace: true}

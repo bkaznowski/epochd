@@ -267,6 +267,9 @@ func (t *Tracer) Attach(pid int) error {
 		if _, e := unix.Wait4(pid, &ws, 0, nil); e != nil {
 			return fmt.Errorf("procmem: wait after PTRACE_ATTACH pid %d: %w", pid, e)
 		}
+		if !ws.Stopped() {
+			return fmt.Errorf("procmem: pid %d exited while attaching: %w", pid, unix.ESRCH)
+		}
 		t.pid = pid
 		t.tgid = pid
 		t.threads = nil
