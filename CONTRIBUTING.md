@@ -95,6 +95,7 @@ epochd/
 │   ├── inject/           # Injection orchestration; public API
 │   ├── preload/          # The LD_PRELOAD library and its loader
 │   ├── faketime/         # The Go library for local processes (its own module)
+│   │   └── experimental/ # For parallel tests: a pool of services, and a shared clock
 │   ├── diag/             # The checks behind faketimectl doctor
 │   ├── agentpb/          # Generated gRPC types (agent.proto)
 │   ├── agentclient/      # gRPC connection pool (controller → agents)
