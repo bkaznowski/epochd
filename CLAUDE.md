@@ -13,11 +13,14 @@ It does not cover what CI adds: the race detector, arm64 hardware, Alpine and De
 oldest supported Go, and a Kubernetes cluster. For changes to process tracking, also run
 the affected tests with `-race` and `-count=20`.
 
-## Two Go modules
+## Go modules
 
 The root and `pkg/faketime` are separate modules, and `go test ./...` in one does not test
 the other. `pkg/faketime` uses the root through `replace => ../..`, so after changing the
 root's dependencies, run `go mod tidy` in both.
+
+`pkg/faketime/examples/postgres` is a small third one, so that `faketime` does not depend on
+a database driver. It needs `go mod tidy` then too.
 
 - The two newest Go releases are supported. Do not raise the `go` line past the older one.
   This is why the Kubernetes libraries are held below 0.38 in `.github/dependabot.yml`.

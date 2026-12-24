@@ -101,7 +101,7 @@ func TestTrialExpires(t *testing.T) {
     expectExpired(t, &quot;ann&quot;)
 }</code></pre>
 <p>Once <code>Advance</code> returns, the clock is yours until you call it again, so make your changes in between. For slow work that does not depend on the time, call <code>c.Leave()</code>, then <code>Join</code> again.</p>
-<p>Call <code>Get</code> or <code>Join</code> after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">complete example</a> does it both ways.</p>
+<p>Call <code>Get</code> or <code>Join</code> after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">complete example</a> does it both ways, and <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/postgres">another</a> gives each test a service with its own PostgreSQL database.</p>
 
 <h2 id="modes">vDSO and preload modes</h2>
 <p>There are two ways to fake the clock. The default works on any binary; the other needs no <code>ptrace</code>.</p>
@@ -117,7 +117,7 @@ func TestTrialExpires(t *testing.T) {
 
 <h2 id="problems">When it does not work</h2>
 <p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>faketimectl doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
-<p>Complete, runnable examples (certificate expiry, a daily job, token expiry) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
+<p>Complete, runnable examples (certificate expiry, a daily job, token expiry, a service with PostgreSQL) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
 
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
 </main>

@@ -111,6 +111,17 @@ jobs:
           coverpkg=$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)
           go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
 
+      # A module of its own, so that faketime does not depend on a database driver. Not
+      # every runner image comes with PostgreSQL.
+      - name: Test (PostgreSQL example)
+        working-directory: pkg/faketime/examples/postgres
+        run: |
+          if ! ls /usr/lib/postgresql/*/bin/postgres; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q postgresql
+          fi
+          go test ./... -race -count=1 -timeout=5m
+
       # Coverage is reported from amd64 only; both jobs would claim one artifact name.
       - name: Upload coverage profile
         if: matrix.arch == 'amd64'
@@ -323,6 +334,13 @@ jobs:
         with:
           version: v2.16.0
           working-directory: pkg/faketime
+          args: --timeout=5m
+
+      - name: golangci-lint (PostgreSQL example)
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.16.0
+          working-directory: pkg/faketime/examples/postgres
           args: --timeout=5m
 
       - name: Save the Go cache

@@ -201,9 +201,13 @@ jobs:
             go mod tidy
             # What is about to be tagged must at least build.
             go build ./...
+            # This example is a module of its own, and lists the root's version too.
+            cd examples/postgres
+            go mod tidy
+            go vet ./...
           )
           bash scripts/docs-version.sh "$VERSION"
-          git add pkg/faketime/go.mod pkg/faketime/go.sum docs/cli.html
+          git add pkg/faketime/go.mod pkg/faketime/go.sum pkg/faketime/examples/postgres/go.mod pkg/faketime/examples/postgres/go.sum docs/cli.html
           git commit -m "chore: bump pkg/faketime dependency and docs to $VERSION"
           git tag -a "pkg/faketime/$VERSION" -m "pkg/faketime $VERSION"
 
