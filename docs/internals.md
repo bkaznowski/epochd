@@ -28,6 +28,9 @@ them consistently.
 
 ### The injection sequence
 
+The diagram and the steps show x86-64. What arm64 does differently is
+[below](#arm64).
+
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  Target process address space                                           │
@@ -97,6 +100,21 @@ to the second.
    freeze mode — the offsets encode an absolute timestamp; each stub ignores the real
    time and returns that value directly. A sequence number in the struct (a seqlock)
    stops a stub from seeing a half-written update.
+
+### arm64
+
+The sequence is the same, with other instructions (`pkg/inject/arch_arm64.go`):
+
+| | x86-64 | arm64 |
+|---|---|---|
+| Hooked functions | `clock_gettime`, `gettimeofday`, `time` | `clock_gettime`, `gettimeofday`; the vDSO has no `time` |
+| Jump over the entry | `JMP rel32`, 5 bytes | `bti c` and `b`, 8 bytes |
+| Reach of the jump | ±2 GB | ±128 MB |
+| Remote system call | `syscall; int3` | `mov x0, x9; svc #0; brk #0` |
+| Trampoline code written with | `process_vm_writev` | `PTRACE_POKETEXT`, so that the kernel flushes the instruction cache |
+
+`bti c` is there because the vDSO can be mapped guarded, where an indirect call has to land
+on such an instruction.
 
 ## The trampoline
 
@@ -188,13 +206,13 @@ The binary is embedded at build time. No runtime file I/O; no CGo.
 
 ### `findNearbyGap` — why a plain mmap hint isn't enough
 
-`JMP rel32` has a range of ±2 GB. Anonymous `mmap(hint, ...)` asks the kernel to try
+`JMP rel32` has a range of ±2 GB, and the arm64 branch only ±128 MB. Anonymous `mmap(hint, ...)` asks the kernel to try
 placing the region near `hint`, but the kernel is free to ignore it — and will, when the
 address space near the vDSO is saturated (common in Docker where ASLR places the vDSO
 near the top of userspace, leaving little room above it).
 
 `findNearbyGap` reads `/proc/<pid>/maps` while the tracee is ptrace-stopped (so the map is
-stable) and finds the first unmapped page-aligned gap within ±2 GB of the vDSO entry. That
+stable) and finds an unmapped page-aligned gap within that range of the vDSO entry. That
 address is then passed to `remoteMmap` with `MAP_FIXED_NOREPLACE`, which either lands
 exactly there or fails with `EEXIST` (no silent fall-back to a far address).
 
@@ -226,18 +244,20 @@ combine two updates. `Handle.Generation` still counts writes, for observability.
 ### `Tracer` — OS-thread affinity for ptrace
 
 Linux requires that every `ptrace` call for a given tracee come from the same OS thread
-that issued `PTRACE_ATTACH`. Go's scheduler moves goroutines between OS threads freely,
+that attached to it. Go's scheduler moves goroutines between OS threads freely,
 which would break this. `Tracer` solves it by owning a single goroutine that calls
 `runtime.LockOSThread()` at startup and never releases it. All ptrace operations are sent
 as closures over a channel and executed on that pinned thread.
 
-### `FollowChild` vs `Attach`
+### `StartAndFollowChild` vs `Seize`
 
-| | `FollowChild` | `Attach` |
+| | `StartAndFollowChild` | `Seize` |
 |---|---|---|
-| Mechanism | Child calls `PTRACE_TRACEME`; parent waits for SIGTRAP | Parent calls `PTRACE_ATTACH`; sends `SIGSTOP` |
-| Requires | Owning the child process | `CAP_SYS_PTRACE` + `ptrace_scope ≤ 1` |
-| Used in | Tests (Docker-compatible) | `faketimectl`, production agent |
+| Mechanism | The child calls `PTRACE_TRACEME` and stops at its `exec` | `PTRACE_SEIZE` and `PTRACE_INTERRUPT` on every thread |
+| Requires | Starting the process | `CAP_SYS_PTRACE` + `ptrace_scope ≤ 1` |
+| Used by | `faketimectl run` and `scan`, `faketime.Start` | `faketimectl inject` and `docker`, `faketime.Attach`, the agent |
+
+`PTRACE_SEIZE` is used and not `PTRACE_ATTACH` because it sends the target no `SIGSTOP`.
 
 ## Torn reads
 

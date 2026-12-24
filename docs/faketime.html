@@ -68,7 +68,7 @@ if err := s.Start(worker); err != nil {
 }
 
 s.Advance(time.Hour) // both move together</code></pre>
-<p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. Without it, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
+<p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. A tracked program cannot be paused with <code>SIGSTOP</code> or have a debugger attached. Without tracking, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
 
 <h2 id="helpers">Test helpers</h2>
 <p>Each one sets up the fake clock, runs your function and cleans up.</p>

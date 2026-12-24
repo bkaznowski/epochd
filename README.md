@@ -49,6 +49,7 @@ If it does not work, `faketimectl doctor` checks what your machine or container 
 | You want to | Use | Docs |
 |-------------|-----|------|
 | Run a command, or change the clock of a running process | `faketimectl` | [Local processes](docs/local-processes.md) |
+| Find tests that will break at a future date | `faketimectl scan`, or the GitHub Action | [CLI](https://bkaznowski.github.io/epochd/cli.html#scan) |
 | Change the clock of a running Docker container | `faketimectl docker` | [CLI](https://bkaznowski.github.io/epochd/cli.html#docker) |
 | Control the clock from Go tests on one machine | `pkg/faketime` | [Local processes](docs/local-processes.md#from-go) |
 | Control the clock of pods in a cluster | the controller and agent | [Below](#kubernetes) |
@@ -99,7 +100,8 @@ The SDK is `github.com/bkaznowski/epochd/pkg/sdk`. See the
 
 Images are published as `ghcr.io/bkaznowski/epochd-agent` and
 `ghcr.io/bkaznowski/epochd-controller`. Each release is tagged with its version
-(`vX.Y.Z`); `latest` follows `main`.
+(`vX.Y.Z`); `latest` follows `main`. The CLI is in `ghcr.io/bkaznowski/epochd-faketimectl`,
+where `latest` is the newest release.
 
 ## Known limitations
 
@@ -120,7 +122,7 @@ Images are published as `ghcr.io/bkaznowski/epochd-agent` and
 - **One controller replica.** Its state lives in a ConfigMap (1 MiB limit) and there is no
   leader election.
 - **AppArmor and SELinux nodes are untested.** See [deploy/README.md](deploy/README.md).
-- **Strict security modules can block it**, even with `CAP_SYS_PTRACE`.
+  Strict security modules can block epochd even with `CAP_SYS_PTRACE`.
 
 ## More
 

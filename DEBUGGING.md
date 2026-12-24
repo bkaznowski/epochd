@@ -40,7 +40,7 @@ Replace `PID` with the process id. Everything here is read-only.
 
 **State and tracer** — is it stopped, and is something still ptracing it?
 
-```powershell
+```bash
 grep -E '^(State|TracerPid|Threads|SigPnd|ShdPnd):' /proc/PID/status
 ```
 
@@ -53,7 +53,7 @@ grep -E '^(State|TracerPid|Threads|SigPnd|ShdPnd):' /proc/PID/status
 
 **Memory map** — what did epochd leave in it?
 
-```powershell
+```bash
 grep -E 'vdso|rwxp|epochd' /proc/PID/maps
 ```
 
@@ -65,7 +65,7 @@ grep -E 'vdso|rwxp|epochd' /proc/PID/maps
 
 **Environment** (preload):
 
-```powershell
+```bash
 tr '\0' '\n' < /proc/PID/environ | grep -E '^(LD_PRELOAD|EPOCHD_STATE_FILE)='
 ```
 
@@ -80,7 +80,7 @@ system call it makes itself (`syscall(SYS_clock_gettime, ...)`), is unaffected b
 
 ### `faketimectl doctor`: check this machine first
 
-```powershell
+```bash
 faketimectl doctor            # reads the system and runs a short probe of each mode
 faketimectl doctor --no-probe # only reads; starts nothing
 faketimectl doctor --json     # the same report, for a script or an issue
@@ -102,7 +102,7 @@ container, fake a clock at all?", and says what to change when it cannot:
                             -> see DEBUGGING.md, "ptrace: operation not permitted"; the kernel log may show a denial
 [OK  ] probe: preload mode  a program started 48h0m0s ahead printed 2026-12-19T13:06:28Z
 
-1 check(s) failed, 0 warning(s).
+1 check(s) failed, 1 warning(s).
 ```
 
 The two **probes** are the checks that cannot be wrong: each starts `date` with its clock
@@ -236,7 +236,8 @@ error would. By hand, check in this order:
    not been tested on those nodes (see the README, "Known limitations"). `dmesg` and the audit
    log show denials.
 5. **Another tracer.** A process can have only one: `TracerPid` in `/proc/PID/status`
-   is non-zero if a debugger, `strace` or an EDR agent already holds it.
+   is non-zero if a debugger, `strace` or an EDR agent already holds it. The same goes the
+   other way: none of those can attach to a process that epochd is tracking.
 
 `ModePreload` needs none of this; if you can use it, it is the way around a hostile
 sandbox.
@@ -261,13 +262,21 @@ Security software that blocks `LD_PRELOAD` libraries loaded from `/tmp` (some ED
 products do) makes the library fail to load. Set `WithPreloadDir` to a directory the
 policy allows, and the library and state file are put there.
 
-### 4.4 The process reads real time right after it forks or execs (tracked mode)
+### 4.4 A program started by the target reads real time
 
-With `WithTracking`, children are followed through fork and re-injected after exec. A child
-forked from a *non-main thread* is found by a periodic `/proc` sweep within about 100 ms, so
-a program that execs immediately may read real time until then (the README, "Known limitations").
-If you need that closed, run the target in preload mode: its descendants inherit the clock
-through the environment and have no such gap.
+A forked child keeps the clock it was forked with, but a program started with `exec` gets a
+fresh, unpatched vDSO. What follows it depends on how the target was faked:
+
+- **Without tracking** (`WithTracking()`, or `--track`): nothing does. Turn tracking on.
+- **With tracking**, every thread is followed and a new program is faked before its first
+  instruction. If one still reads real time, look for an `exec re-inject` error (section 3).
+- **With `WithMainThreadTracking()`**, a child started from another thread is only found by a
+  `/proc` sweep, within about 100 ms. Use `WithTracking()` to close that gap.
+- **On Kubernetes**, the agent looks for new processes every second (`--sync-interval`), and
+  `faketimectl docker set --watch` does so twice a second. Without `--watch`, a container's
+  later programs are not covered.
+
+In preload mode, descendants inherit the clock through the environment.
 
 ### 4.5 A clock the program reads is not faked
 
@@ -336,7 +345,7 @@ with spare CPUs and much longer on a single CPU.
 **Is it epochd, or the kernel or sandbox?** `test/ptrace-probe` does what epochd does at an
 exec stop (ptrace a `fork` + `exec`, optionally with `PTRACE_SETREGS`) and injects nothing:
 
-```powershell
+```bash
 setsid -w go run ./test/ptrace-probe -variant none
 setsid -w go run ./test/ptrace-probe -variant setregs
 ```
@@ -347,17 +356,18 @@ explains how to read each combination.
 
 **Reproduce in a clean container** with the capabilities the DaemonSet uses:
 
-```powershell
-docker run -it --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined golang:1.27 bash
+```bash
+docker run -it --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
+  -v "$PWD:/src" -w /src golang:1.27 bash
 ```
 
-then `go test ./pkg/...` inside. Without `--security-opt seccomp=unconfined` and the
+then `go test ./pkg/...` inside, and the same in `pkg/faketime`, which is its own module. Without `--security-opt seccomp=unconfined` and the
 capability, the ptrace tests fail with `operation not permitted`.
 
 **Run the reliability tests** (they exercise races, leaks, zombies, `Close` under load, and
 real programs):
 
-```powershell
+```bash
 cd pkg/faketime
 go test -race -run TestReliability -v .
 ```
@@ -380,7 +390,7 @@ The controller resolves a selector to pods, calls the node agent on each pod's n
 gRPC, and the agent injects the containers' processes (it needs `hostPID` and
 `CAP_SYS_PTRACE`; see `deploy/README.md`).
 
-```powershell
+```bash
 kubectl -n epochd logs deploy/epochd-controller
 kubectl -n epochd logs ds/epochd-agent
 faketimectl status <id>

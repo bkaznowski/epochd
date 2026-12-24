@@ -56,7 +56,8 @@ CGO_ENABLED=0 GOOS=linux go build -o faketimectl ./cmd/faketimectl
 
 Cross-compiling from macOS or Windows: set `GOARCH` to `amd64` or `arm64`, whichever the
 target machine is.
-The build is pure Go (`CGO_ENABLED=0`); no CGo. The trampoline is pre-assembled bytes in a `[]byte`.
+The build is pure Go (`CGO_ENABLED=0`). The trampoline and the preload library are embedded,
+already compiled.
 
 ### Docker images
 
@@ -75,42 +76,39 @@ scripts/build-faketimectl.sh /tmp/dist
 docker build -f Dockerfile.faketimectl -t faketimectl:dev /tmp/dist/image
 ```
 
-All images use `scratch` as the runtime base — no shell, no libc, ~10–50 MB each.
+All images use `scratch` as the runtime base: no shell and no libc. They are about 5 to 16 MB
+compressed.
 
 ## Package layout
 
 ```
 epochd/
+├── action.yml            # The GitHub Action for scan; runs scripts/scan-action.sh
 ├── cmd/
 │   ├── agent/            # Node-level gRPC daemon (runs as DaemonSet)
 │   ├── controller/       # Control-plane HTTP+JSON API
-│   └── faketimectl/      # Manual CLI for local testing
-│
+│   └── faketimectl/      # The CLI: run, scan, docker, inject, doctor and cluster commands
 ├── pkg/
 │   ├── vdso/             # vDSO discovery and ELF symbol resolution
 │   ├── procmem/          # ptrace wrapper + process_vm_readv/writev
-│   ├── trampoline/       # Assembled payload bytes + state struct helpers
+│   ├── trampoline/       # The code put into a process, built from C, + state struct helpers
 │   ├── inject/           # Injection orchestration; public API
-│   ├── faketime/         # Non-Kubernetes injection (standalone module: github.com/bkaznowski/epochd/pkg/faketime)
+│   ├── preload/          # The LD_PRELOAD library and its loader
+│   ├── faketime/         # The Go library for local processes (its own module)
+│   ├── diag/             # The checks behind faketimectl doctor
 │   ├── agentpb/          # Generated gRPC types (agent.proto)
 │   ├── agentclient/      # gRPC connection pool (controller → agents)
+│   ├── auth/             # Tokens and TLS for the agent and controller
 │   ├── k8sresolve/       # Container ID → PID resolution via /proc
+│   ├── log/              # Logging set-up of the daemons
 │   ├── api/              # Shared HTTP request/response types
 │   └── sdk/              # Go client library for e2e tests
-│
-├── proto/
-│   └── agent/v1/         # Protobuf source for the agent gRPC API
-│
-├── test/
-│   ├── ptrace-probe/     # Standalone ptrace diagnostic (see DEBUGGING.md)
-│   └── targets/
-│       └── clockprinter/ # Sample target: prints time.Now() every second
-│
+├── proto/                # Protobuf source for the agent gRPC API
 ├── deploy/               # Kubernetes manifests
-│   ├── rbac.yaml
-│   ├── daemonset.yaml
-│   └── controller-deployment.yaml
-│
-├── Dockerfile.agent
-└── Dockerfile.controller
+├── e2e/                  # End-to-end tests, on a kind cluster
+├── examples/             # Kubernetes example; local ones are in pkg/faketime/examples
+├── scripts/              # make check, release builds, the GitHub Action
+├── docs/                 # The public site (*.html) and longer guides (*.md)
+├── test/                 # Test target and a ptrace diagnostic (see DEBUGGING.md)
+└── Dockerfile.*          # One per image
 ```
