@@ -267,6 +267,9 @@ func (t *Tracer) Attach(pid int) error {
 		if _, e := unix.Wait4(pid, &ws, 0, nil); e != nil {
 			return fmt.Errorf("procmem: wait after PTRACE_ATTACH pid %d: %w", pid, e)
 		}
+		if !ws.Stopped() {
+			return fmt.Errorf("procmem: pid %d exited while attaching: %w", pid, unix.ESRCH)
+		}
 		t.pid = pid
 		t.tgid = pid
 		t.threads = nil
@@ -1011,8 +1014,8 @@ func ThreadGroup(tid int) int {
 // "the next stop" then takes the wrong one: the process is detached with our SIGSTOP
 // still pending and the kernel delivers it afterwards, with no tracer to swallow it, so
 // the process stays stopped for good. So each step collects whatever is already pending,
-// resumes what is not ours (forwarding signals, noting children), and asks for the stop
-// only once nothing is pending.
+// resumes what is not ours (noting children), and asks for the stop only once nothing is
+// pending. A stop for someone else's signal will do as well, if no SIGSTOP is pending.
 func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 	var ws unix.WaitStatus
 	p, werr := unix.Wait4(t.pid, &ws, unix.WNOHANG|unix.WALL, nil)
@@ -1054,7 +1057,13 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 			case sig == unix.SIGTRAP:
 				unix.PtraceCont(t.pid, 0) //nolint:errcheck
 			default:
-				// Someone else's signal: pass it on, it is not ours to eat.
+				// Someone else's signal: pass it on, it is not ours to eat. This is a stop
+				// to detach from as good as any, and waiting for another may take for
+				// ever: signals can arrive faster than we ask. Unless a SIGSTOP is on
+				// its way, which would stop the process for good once it is detached.
+				if !sigstopPending(t.pid) {
+					return true, detachErr(ptraceDetachSig(t.pid, int(sig)))
+				}
 				unix.PtraceCont(t.pid, int(sig)) //nolint:errcheck
 			}
 			// The kernel forgets a PTRACE_INTERRUPT when the tracee makes another stop

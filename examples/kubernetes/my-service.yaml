@@ -1,0 +1,21 @@
+# A stand-in for your own service: it writes the date to its log every second.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-service
+spec:
+  selector:
+    matchLabels:
+      app: my-service
+  template:
+    metadata:
+      labels:
+        app: my-service
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: alpine:3.22
+          command:
+            - awk
+            - 'BEGIN { while (1) { print strftime("%Y-%m-%dT%H:%M:%SZ"); fflush(); system("sleep 1") } }'

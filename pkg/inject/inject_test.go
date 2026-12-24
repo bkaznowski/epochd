@@ -30,7 +30,8 @@ func TestInjectHelperBlock(t *testing.T) {
 	if os.Getenv(helperEnv) != "1" {
 		t.Skip()
 	}
-	select {}
+	// Not select{}: with nothing left that could run, Go ends the program as deadlocked.
+	time.Sleep(time.Hour)
 }
 
 // TestInjectHelperClock prints time.Now() to stdout once every 100 ms.

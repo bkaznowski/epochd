@@ -83,12 +83,27 @@ func TestScanRefusesWhatItCannotFake(t *testing.T) {
 	for _, args := range [][]string{
 		{"--", "go", "vet", "./..."},
 		{"--", "go", "test", "-exec=sudo", "./..."},
+		{"--", "gradle", "test"},
+		{"--", "./gradlew", "--no-daemon", "test"},
+		{"--", "./gradlew", ":app:test", "--rerun"},
 		{"--only=nope", "--", "true"},
 		{"--at=soon", "--", "true"},
 		{},
 	} {
 		if err := run(append([]string{"scan"}, args...)); err == nil {
 			t.Errorf("scan %v: want an error", args)
+		}
+	}
+}
+
+func TestScanTakesGradleThatRunsTheTestsAfresh(t *testing.T) {
+	for _, command := range [][]string{
+		{"gradle", "--no-daemon", "test", "--rerun"},
+		{"./gradlew", "--rerun-tasks", "--no-daemon", "check"},
+		{"./gradlew", "--no-daemon", ":app:cleanTest", ":app:test"},
+	} {
+		if err := checkGradle(command); err != nil {
+			t.Errorf("%v: %v", command, err)
 		}
 	}
 }
