@@ -222,8 +222,8 @@ refusing or failing; then read the agent's log.
 ### 4.1 `operation not permitted` from a start or attach
 
 ptrace is being refused. The error already says so ("ptrace seems not to be permitted
-here"). `faketimectl doctor` runs the checks below for you, and its vdso probe fails exactly when this
-error would. By hand, check in this order:
+here"). `faketimectl doctor` runs the checks below for you, and its vdso probe fails exactly
+when this error would. By hand, check in this order:
 
 1. **seccomp.** A restrictive profile can block `ptrace` and `process_vm_writev`, and
    both must be allowed. `grep Seccomp /proc/self/status` says whether a filter is active
@@ -361,8 +361,9 @@ docker run -it --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
   -v "$PWD:/src" -w /src golang:1.27 bash
 ```
 
-then `go test ./pkg/...` inside, and the same in `pkg/faketime`, which is its own module. Without `--security-opt seccomp=unconfined` and the
-capability, the ptrace tests fail with `operation not permitted`.
+then `go test ./pkg/...` inside, and the same in `pkg/faketime`, which is its own module.
+Without `--security-opt seccomp=unconfined` and the capability, the ptrace tests fail with
+`operation not permitted`.
 
 **Run the reliability tests** (they exercise races, leaks, zombies, `Close` under load, and
 real programs):
@@ -423,7 +424,8 @@ Please include:
    agent's `securityContext`).
 2. The mode (`faketimectl` flags or the session options), and what the target is: its path,
    `file` output (dynamic, static, Go, setuid), and the language runtime.
-3. Only if `doctor` cannot run there: `cat /proc/sys/kernel/yama/ptrace_scope` and `grep -E 'Seccomp|CapEff' /proc/PID/status`.
+3. Only if `doctor` cannot run there: `cat /proc/sys/kernel/yama/ptrace_scope` and `grep -E
+   'Seccomp|CapEff' /proc/PID/status`.
 4. What you expected and what the process printed, with the real and fake times.
    From Go, the output of the session with `faketime.WithLogger` at debug level shows the mode each
    process got and why, and every clock change.

@@ -92,8 +92,11 @@ err = session.Advance(-time.Hour)
 
 ## Choosing a mode
 
-The mode can also be chosen per process within one `faketime.Session`, with
-`WithMode`, `WithModeFilter` and `Session.StartMode`. `WithAutoMode()` makes the common choice for you: preload for a binary that is positively a dynamically linked, non-Go ELF (`preload.CheckStrict`), ptrace for everything else (scripts, Go, static, setuid) and for `Attach`.
+The mode can also be chosen per process within one `faketime.Session`, with `WithMode`,
+`WithModeFilter` and `Session.StartMode`. `WithAutoMode()` makes the common choice for you:
+preload for a binary that is positively a dynamically linked, non-Go ELF
+(`preload.CheckStrict`), ptrace for everything else (scripts, Go, static, setuid) and for
+`Attach`.
 
 `WithAutoModeLenient()` is the opposite default: preload unless it is known not to work. A
 dynamic binary or a script gets preload, a static non-Go binary gets `ModePreloadEnv`, and a Go

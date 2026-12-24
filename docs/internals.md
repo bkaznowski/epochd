@@ -1,12 +1,12 @@
 # How epochd works
 
-### The problem with patching time at the syscall level
+## The problem with patching time at the syscall level
 
 The naive approach — intercept every `clock_gettime` syscall with ptrace — requires
 stopping the process for each call. Go's runtime calls `clock_gettime` tens of thousands of
 times per second. That's unusable.
 
-### The vDSO shortcut
+## The vDSO shortcut
 
 Modern Linux maps a small shared library called the **vDSO** ("virtual dynamic shared
 object") into every process's address space. Glibc's wall-clock functions don't issue a
@@ -26,40 +26,38 @@ other two — notably PostgreSQL's `GetCurrentTimestamp()` and glibc/bash's own 
 its own small stub, sharing one state struct so a single `SetTime`/`Freeze` call updates all of
 them consistently.
 
-### The injection sequence
+## The injection sequence
 
 The diagram and the steps show x86-64. What arm64 does differently is
 [below](#arm64).
 
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│  Target process address space                                           │
-│                                                                         │
-│  [vdso]   0x7fff....a40  ← clock_gettime entry point   ─┐               │
-│  [vdso]   0x7fff....7a0  ← gettimeofday entry point    ─┼─┐             │
-│  [vdso]   0x7fff....a10  ← time entry point            ─┼─┼─┐           │
-│    │  Before: original vDSO code                        │ │ │           │
-│    │  After:  E9 xx xx xx xx  ← JMP rel32, one per entry│ │ │           │
-│    └───────────────────────────────────────────────────▼─▼─▼            │
-│                                                                         │
-│  [anon rwx page, allocated by the target itself via mmap]               │
-│    ├─ clock_gettime stub                                      │
-│    │    intercepts clk_id ∈ {CLOCK_REALTIME, CLOCK_REALTIME_COARSE};    │
-│    │    real syscall → add offsetSec/offsetNsec → normalise tv_nsec     │
-│    ├─ gettimeofday stub                                     │
-│    │    same shape, tv_usec instead of tv_nsec (offsetNsec / 1000)      │
-│    ├─ time stub                                             │
-│    │    real clock_gettime(CLOCK_REALTIME) internally (not the time()   │
-│    │    syscall, which discards the real fractional second before this  │
-│    │    stub would ever see it) → same normalised add → return tv_sec   │
-│    └─ shared state struct (32 bytes)              │
-│         +0   int64  offsetSec                                           │
-│         +8   int64  offsetNsec                                          │
-│         +16  uint64 enabledMask  (1=advancing, 3=frozen)                │
-│         +24  uint32 seq          (seqlock: even = stable, odd = writing)│
-│         +28  uint32 _pad                                                │
-└─────────────────────────────────────────────────────────────────────────┘
+Inside the target process
+
+[vdso]  read-only code, mapped by the kernel
+  clock_gettime   first bytes replaced by a jump --> clock_gettime stub
+  gettimeofday    first bytes replaced by a jump --> gettimeofday stub
+  time            first bytes replaced by a jump --> time stub
+
+[anonymous rwx page]  allocated by the target itself, with mmap
+  clock_gettime stub
+  gettimeofday stub
+  time stub
+  state (32 bytes)
+    +0   int64   offsetSec
+    +8   int64   offsetNsec
+    +16  uint64  enabledMask   1 = advancing, 3 = frozen
+    +24  uint32  seq           even = stable, odd = being written
+    +28  uint32  _pad
 ```
+
+What each stub does on an advancing clock:
+
+| Stub | Real time from | Then |
+|------|----------------|------|
+| `clock_gettime` | the same system call | adds the offsets if the clock is `CLOCK_REALTIME` or `CLOCK_REALTIME_COARSE`, and normalises `tv_nsec` |
+| `gettimeofday` | the same system call | does the same in microseconds |
+| `time` | `clock_gettime(CLOCK_REALTIME)`, as `time()` would drop the fraction of the second | adds the offsets and returns the seconds |
 
 All three stubs live in one allocated page and share one state struct, so a single
 `SetTime`/`Freeze`/`Advance` call updates the fake time for all three functions at once —
@@ -206,10 +204,10 @@ The binary is embedded at build time. No runtime file I/O; no CGo.
 
 ### `findNearbyGap` — why a plain mmap hint isn't enough
 
-`JMP rel32` has a range of ±2 GB, and the arm64 branch only ±128 MB. Anonymous `mmap(hint, ...)` asks the kernel to try
-placing the region near `hint`, but the kernel is free to ignore it — and will, when the
-address space near the vDSO is saturated (common in Docker where ASLR places the vDSO
-near the top of userspace, leaving little room above it).
+`JMP rel32` has a range of ±2 GB, and the arm64 branch only ±128 MB. Anonymous `mmap(hint,
+...)` asks the kernel to try placing the region near `hint`, but the kernel is free to
+ignore it — and will, when the address space near the vDSO is saturated (common in Docker
+where ASLR places the vDSO near the top of userspace, leaving little room above it).
 
 `findNearbyGap` reads `/proc/<pid>/maps` while the tracee is ptrace-stopped (so the map is
 stable) and finds an unmapped page-aligned gap within that range of the vDSO entry. That
