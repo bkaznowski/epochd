@@ -64,7 +64,8 @@ lint() { golangci-lint run ./... && (cd pkg/faketime && golangci-lint run ./...)
 vet_faketime() { (cd pkg/faketime && GOOS=${1%/*} GOARCH=${1#*/} go vet ./...); }
 root_arm64() { GOARCH=arm64 go vet ./...; }
 root_tests() { go test ./... -count=1 -timeout=10m; }
-examples() { (cd pkg/faketime && go test ./examples/... -count=1); }
+# Every package of the module but the root one, which is run in parts.
+faketime_rest() { (cd pkg/faketime && go list ./... | grep -v 'pkg/faketime$' | xargs go test -count=1); }
 faketime() { (cd pkg/faketime && "$tmp/faketime.test" -test.timeout=10m "$@"); }
 
 # Compile first, so that everything after it only has to run.
@@ -80,7 +81,7 @@ finish
 # Every test of the package is in exactly one of the parts.
 (cd pkg/faketime && "$tmp/faketime.test" -test.list '.*') | grep -E '^(Test|Example|Fuzz)' | grep -vE "$timed" >"$tmp/tests"
 start tests-root root_tests
-start tests-examples examples
+start tests-faketime-rest faketime_rest
 for part in 0 1 2; do
   pattern=$(awk -v part="$part" 'NR % 3 == part' "$tmp/tests" | paste -sd'|' -)
   start "tests-faketime-$((part + 1))" faketime -test.run "^($pattern)\$"
