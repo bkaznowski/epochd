@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the checks to pass before pushing: lint, vet for the other platforms, and the
-# tests of both modules. `make check` runs it.
+# tests of every module. `make check` runs it.
 #
 # It takes a minute or two, by running what does not depend on each other at the same
 # time. CI also runs the tests with the race detector, on arm64, on Alpine and Debian,
@@ -60,12 +60,17 @@ finish() {
 # These fail if the machine is busy, so they run last and alone.
 timed='^(TestReliabilityTrackedForkExecIsFast|TestReliabilityIdleTrackedProcessesCostLittle)$'
 
-lint() { golangci-lint run ./... && (cd pkg/faketime && golangci-lint run ./...); }
+lint() {
+  for module in . pkg/faketime pkg/faketime/examples/postgres; do
+    (cd "$module" && golangci-lint run ./...) || return 1
+  done
+}
 vet_faketime() { (cd pkg/faketime && GOOS=${1%/*} GOARCH=${1#*/} go vet ./...); }
 root_arm64() { GOARCH=arm64 go vet ./...; }
 root_tests() { go test ./... -count=1 -timeout=10m; }
 # Every package of the module but the root one, which is run in parts.
 faketime_rest() { (cd pkg/faketime && go list ./... | grep -v 'pkg/faketime$' | xargs go test -count=1); }
+postgres_example() { (cd pkg/faketime/examples/postgres && go test ./... -count=1); }
 faketime() { (cd pkg/faketime && "$tmp/faketime.test" -test.timeout=10m "$@"); }
 
 # Compile first, so that everything after it only has to run.
@@ -82,6 +87,11 @@ finish
 (cd pkg/faketime && "$tmp/faketime.test" -test.list '.*') | grep -E '^(Test|Example|Fuzz)' | grep -vE "$timed" >"$tmp/tests"
 start tests-root root_tests
 start tests-faketime-rest faketime_rest
+if command -v postgres >/dev/null || compgen -G '/usr/lib/postgresql/*/bin/postgres' >/dev/null; then
+  start tests-postgres-example postgres_example
+else
+  echo "note  PostgreSQL is not installed, so its example is left to CI"
+fi
 for part in 0 1 2; do
   pattern=$(awk -v part="$part" 'NR % 3 == part' "$tmp/tests" | paste -sd'|' -)
   start "tests-faketime-$((part + 1))" faketime -test.run "^($pattern)\$"
