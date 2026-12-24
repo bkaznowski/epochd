@@ -153,6 +153,10 @@ func (s *scanner) prepare() error {
 			}
 		}
 		s.goTool = true
+	case "gradle", "gradlew":
+		if err := checkGradle(s.command); err != nil {
+			return err
+		}
 	}
 	dir, err := os.MkdirTemp("", "faketimectl-scan-")
 	if err != nil {
@@ -164,6 +168,26 @@ func (s *scanner) prepare() error {
 			s.cleanup()
 			return err
 		}
+	}
+	return nil
+}
+
+// checkGradle refuses a gradle command that would pass at any date: by default, gradle
+// runs the tests from a daemon that is already there, on real time, and does not run
+// those again that passed before.
+func checkGradle(command []string) error {
+	daemon, again := true, false
+	for _, a := range command[1:] {
+		switch task := a[strings.LastIndex(a, ":")+1:]; {
+		case a == "--no-daemon":
+			daemon = false
+		case a == "--rerun", a == "--rerun-tasks", strings.HasPrefix(task, "cleanTest"), task == "clean":
+			again = true
+		}
+	}
+	if daemon || !again {
+		return errors.New("gradle runs tests in a background process on real time, and reuses earlier passes, so a scan would find nothing. " +
+			"Turn both off, for example: gradle --no-daemon test --rerun")
 	}
 	return nil
 }

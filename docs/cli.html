@@ -50,6 +50,12 @@ faketimectl scan --within=2y -- go test ./...        # no error for later failur
 <li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
 </ul>
 
+<h3 id="languages">Other languages</h3>
+<p><code>scan</code> takes any command that exits with an error when a test fails. These find a planted time bomb, to the day:</p>
+<div class="table"><table><thead><tr><th>Language</th><th>Command</th></tr></thead><tbody><tr><td>Python</td><td><code>faketimectl scan -- pytest</code>, also with <code>pytest-xdist</code></td></tr><tr><td>JavaScript</td><td><code>faketimectl scan -- npm test</code>, with Jest or Node’s own test runner</td></tr><tr><td>Java, Maven</td><td><code>faketimectl scan -- mvn test</code></td></tr><tr><td>Java, Gradle</td><td><code>faketimectl scan -- ./gradlew --no-daemon test --rerun</code></td></tr><tr><td>Ruby</td><td><code>faketimectl scan -- ruby test/my_test.rb</code>, with Minitest</td></tr><tr><td>Rust</td><td><code>faketimectl scan -- cargo test</code></td></tr><tr><td>PHP</td><td><code>faketimectl scan -- php my_test.php</code></td></tr></tbody></table></div>
+<p><strong>The tests must really run, and be started by the command.</strong> A tool that hands them to a background process that is already running, or that reuses earlier passes, reports no time bombs whatever the date. Gradle does both, so <code>scan</code> refuses it without the two flags above. It cannot tell if a script runs Gradle, or for other tools that work this way, such as Bazel, Nx and Turborepo: turn off their daemon and cache yourself.</p>
+<p>Leaving out tests that fail today only works with <code>go test</code>. With other tools, skip them with the tool’s own option, such as <code>pytest --deselect</code>.</p>
+
 <h3 id="action">Every night, on GitHub</h3>
 <p>The GitHub Action runs a scan, puts the report in the job’s summary, and fails the job if it finds a time bomb. It needs a Linux runner, on x86-64 or arm64.</p>
 <pre><code class="yaml">name: Time bombs
