@@ -15,6 +15,12 @@
 //		requireExpired(t, id)
 //	}
 //
+// A test holds the clock still from when Advance returns until it calls Advance again, so
+// it can make its changes in between. Calling Advance both lets go of the clock and says
+// when the test wants it next, in one step: if those were two, the clock could move past
+// that time in the gap. For slow work that does not care about the time, call Leave, and
+// Join again afterwards. The clock may be much later by then.
+//
 // The tests still share the service's data, so each should use its own users or accounts.
 // A job in the service that acts on everyone's data does so at every time any test asks for.
 //
@@ -225,8 +231,9 @@ func (c *Clock) busy() []string {
 	return names
 }
 
-// Leave stops the clock waiting for this test. It is called when the test ends; call it
-// earlier if the rest of the test does not care about the time.
+// Leave stops the clock waiting for this test. It is called when the test ends, after the
+// test's own cleanup. Call it earlier if what is left does not care about the time. To use
+// the clock again, call Join again.
 func (t *Test) Leave() {
 	t.c.mu.Lock()
 	defer t.c.mu.Unlock()

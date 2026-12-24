@@ -82,6 +82,25 @@ func TestEarliestFirstAndOnlyWhenAllWait(t *testing.T) {
 	}
 }
 
+func TestLeaveAndJoinAgain(t *testing.T) {
+	c, _ := newClock(t)
+	a, b := c.Join(t), c.Join(t)
+	a.Leave() // does not hold up b, however far it goes
+	b.Advance(30 * day)
+	a = c.Join(t)
+	if now := a.Now(); !near(now, start.Add(30*day)) {
+		t.Fatalf("joined again at %s, want 30 days later", now)
+	}
+	done := make(chan struct{})
+	go func() { b.Advance(day); close(done) }()
+	untilWaiting(t, c, 1)
+	if now := a.Now(); !near(now, start.Add(30*day)) {
+		t.Fatalf("the clock moved to %s while a test that joined again was working", now)
+	}
+	a.Leave()
+	<-done
+}
+
 func TestNearlyTheSameTimeIsOneMove(t *testing.T) {
 	c, _ := newClock(t, WithSlack(time.Minute))
 	a, b, d := c.Join(t), c.Join(t), c.Join(t)

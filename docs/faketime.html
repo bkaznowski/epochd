@@ -98,6 +98,7 @@ func TestTrialExpires(t *testing.T) {
     c.Advance(15 * day)
     expectExpired(t, &quot;ann&quot;)
 }</code></pre>
+<p>Once <code>Advance</code> returns, the clock is yours until you call it again, so make your changes in between. For slow work that does not depend on the time, call <code>c.Leave()</code>, then <code>Join</code> again.</p>
 <p>Call <code>Get</code> or <code>Join</code> after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">complete example</a> does it both ways.</p>
 
 <h2 id="modes">vDSO and preload modes</h2>
