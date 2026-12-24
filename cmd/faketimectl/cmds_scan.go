@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,7 +21,7 @@ import (
 	"time"
 )
 
-// scanTailLines is how much of a failing run's output is shown without --verbose.
+// scanTailLines is how long an output may be to be shown as it is without --verbose.
 const scanTailLines = 30
 
 // scanSelf is the faketimectl binary a scan starts for each run; tests replace it.
@@ -33,6 +34,7 @@ func cmdScan(args []string) error {
 	list := fs.Bool("list", false, "print the dates and exit")
 	verbose := fs.Bool("verbose", false, "show the command's output as it runs")
 	quick := fs.Bool("quick", false, "run once per date: do not check failures again, or look for the day they start")
+	within := fs.String("within", "", "only exit with an error for failures that start within this `time` from now, such as 2y, 18m or 90d (years, months, days)")
 	var extra []string
 	fs.Func("at", "also run at this `date`, 2030-01-31 or RFC 3339; may be repeated. Without --only, replaces the built-in dates", func(s string) error {
 		extra = append(extra, s)
@@ -60,6 +62,15 @@ func cmdScan(args []string) error {
 		}
 		dates = append(dates, d)
 	}
+	var limit time.Time
+	if *within != "" {
+		if *quick {
+			return errors.New("scan: --within needs the day a failure starts, which --quick does not look for")
+		}
+		if limit, err = parseWithin(*within, now); err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
+	}
 	if *list {
 		for _, d := range dates {
 			fmt.Fprintf(stdout, "%-15s %s  %s\n", d.Name, d.Time.Format("2006-01-02 15:04"), d.Why)
@@ -69,7 +80,7 @@ func cmdScan(args []string) error {
 
 	command := fs.Args()
 	if len(command) == 0 {
-		return fmt.Errorf("scan: a command is required\nusage: faketimectl scan [--only=NAMES] [--at=DATE]... [--quick] [--verbose] [--] COMMAND [ARGS]")
+		return fmt.Errorf("scan: a command is required\nusage: faketimectl scan [--only=NAMES] [--at=DATE]... [--within=TIME] [--quick] [--verbose] [--] COMMAND [ARGS]")
 	}
 	self, err := scanSelf()
 	if err != nil {
@@ -78,7 +89,7 @@ func cmdScan(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick}
+	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick, limit: limit}
 	if err := s.prepare(); err != nil {
 		return fmt.Errorf("scan: %w", err)
 	}
@@ -101,6 +112,7 @@ type scanner struct {
 	command []string
 	verbose bool
 	quick   bool
+	limit   time.Time // failures that start later do not fail the scan; zero for no limit
 
 	goTool bool   // the command is the go tool, so only what it runs is faked
 	dir    string // holds the two below
@@ -108,9 +120,11 @@ type scanner struct {
 	state  string // where go's test binaries are noted; see scanNote
 
 	// Set if go test fails today, to scan the rest. See leaveOut.
-	passing []string // the package directories to scan
-	skip    []string // those whose tests fail today
-	left    int      // how many packages are left out, with those that do not build
+	passing []string            // the package directories to scan
+	skip    []string            // those left out as a whole
+	tests   map[string][]string // the tests to leave out of the others
+	left    string              // how much is left out, in words
+	record  bool                // keep the output of the test binaries of the next run
 }
 
 // prepare decides how to fake the clock of the command.
@@ -203,8 +217,9 @@ func (s *scanner) try(ctx context.Context, cmd *exec.Cmd) (ok bool, output strin
 
 // scan runs the command at the current date, to be sure that it works there, and
 // then at each of dates. A failure is checked again, to be sure that the date is the
-// cause, and then the day it starts is looked for. It returns how many dates failed.
-func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err error) {
+// cause, and then the day it starts is looked for. It returns how many failures there
+// are, without those that start after s.limit.
+func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err error) {
 	// Before anything is blamed on a date, check that a clock can be faked at all.
 	probe := exec.CommandContext(ctx, s.self, "run", "--quiet", "--track", "--time=2030-01-01T00:00:00Z", "--", s.self, "version")
 	if out, err := probe.CombinedOutput(); err != nil {
@@ -229,17 +244,17 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 
 	passes := []scanPass{{at: now}}
 	var failures []scanFailure
-	unsteady := 0
+	failed, unsteady := 0, 0
 	for _, d := range dates {
 		began := time.Now()
 		ok, dirs, out, err := s.runAt(ctx, d.Time, nil)
 		if err != nil {
-			return failed, err
+			return 0, err
 		}
 		confirmed := !ok
 		if !ok && !s.quick {
 			if confirmed, dirs, err = s.confirm(ctx, d.Time, dirs); err != nil {
-				return failed, err
+				return 0, err
 			}
 		}
 		verdict := "ok"
@@ -260,36 +275,91 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (failed int, err e
 		}
 	}
 
+	bad = failed
 	if failed > 0 && !s.quick {
-		if err := s.findStarts(ctx, failures, passes); err != nil {
-			return failed, err
+		if bad, err = s.findStarts(ctx, failures, passes); err != nil {
+			return 0, err
 		}
 	}
 	if unsteady > 0 {
 		fmt.Fprintf(stdout, "\nThe failures marked flaky are not due to the date: run again, the command worked there, or failed today too.\n")
 	}
-	if failed == 0 {
+	switch {
+	case failed == 0:
 		fmt.Fprintf(stdout, "\nNo time bombs found at %d dates.\n", len(dates))
-	} else {
+	case bad == 0:
+		fmt.Fprintf(stdout, "\nFailed at %d of %d dates, but not before %s, so this is no error.\n", failed, len(dates), s.limit.Format("2 January 2006"))
+	default:
 		fmt.Fprintf(stdout, "\nFailed at %d of %d dates.\n", failed, len(dates))
 	}
-	if s.left > 0 {
-		fmt.Fprintf(stdout, "Not scanned: %s failing today.\n", packages(s.left))
+	if s.left != "" {
+		fmt.Fprintf(stdout, "Not scanned: %s failing today.\n", s.left)
 	}
-	return failed, nil
+	return bad, nil
 }
 
-// show prints the end of a failing run's output, unless --verbose already did.
+// show prints what matters of a failing run's output, unless --verbose already printed
+// it all.
 func (s *scanner) show(output string) {
 	if s.verbose {
 		return
 	}
-	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
-	if n := len(lines) - scanTailLines; n > 0 {
-		fmt.Fprintf(stdout, "       | ... %d more lines, shown with --verbose\n", n)
-		lines = lines[n:]
-	}
-	for _, l := range lines {
+	for _, l := range digest(strings.Split(strings.TrimRight(output, "\n"), "\n")) {
 		fmt.Fprintf(stdout, "       | %s\n", l)
 	}
+}
+
+// failureLine matches the lines of go test's output that a failure starts with.
+var failureLine = regexp.MustCompile(`^\s*\x16?(--- FAIL: |panic: |fatal error: |FAIL\t)`)
+
+// testNameLine matches the one with a failed test's name, though not a subtest's.
+var testNameLine = regexp.MustCompile(`^\x16?--- FAIL: (\S+)`)
+
+// digest shortens a long output. Of go test's, it keeps each failure and the lines
+// after it, wherever they are; of any other, the end.
+func digest(lines []string) []string {
+	if len(lines) <= scanTailLines {
+		return lines
+	}
+	const (
+		perFailure = 12 // lines
+		most       = 80 // in all
+	)
+	var out, unshown []string
+	kept, next := 0, 0 // next is the first line not dealt with
+	gap := func(to int) {
+		if n := to - next; n > 0 {
+			out = append(out, fmt.Sprintf("... %d more lines, shown with --verbose", n))
+		}
+	}
+	for i := 0; i < len(lines); i++ {
+		if !failureLine.MatchString(lines[i]) {
+			continue
+		}
+		if kept >= most {
+			if m := testNameLine.FindStringSubmatch(lines[i]); m != nil {
+				unshown = append(unshown, m[1])
+			}
+			continue
+		}
+		end := i + 1
+		for end < len(lines) && end < i+perFailure && !failureLine.MatchString(lines[end]) {
+			end++
+		}
+		gap(i)
+		out = append(out, lines[i:end]...)
+		kept += end - i
+		next = end
+		i = end - 1
+	}
+	if kept == 0 {
+		next = 0
+		gap(len(lines) - scanTailLines)
+		return append(out, lines[len(lines)-scanTailLines:]...)
+	}
+	gap(len(lines))
+	if len(unshown) > 0 {
+		out = append(out, "also failed: "+strings.Join(unshown, ", "))
+	}
+	return out
 }

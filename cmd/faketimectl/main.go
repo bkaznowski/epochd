@@ -23,7 +23,7 @@
 //	reset    --pid=PID [--debug]
 //	docker   set CONTAINER --time=RFC3339 [--freeze] [--watch] | reset CONTAINER
 //	run      --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--quiet] [--debug] [--] COMMAND [ARGS]
-//	scan     [--only=NAMES] [--at=DATE]... [--list] [--quick] [--verbose] [--] COMMAND [ARGS]
+//	scan     [--only=NAMES] [--at=DATE]... [--list] [--within=TIME] [--quick] [--verbose] [--] COMMAND [ARGS]
 //
 // Diagnosis:
 //
@@ -121,7 +121,7 @@ Local injection subcommands (Linux only, requires CAP_SYS_PTRACE or root):
            --mode=preload uses LD_PRELOAD: no ptrace or privileges, and children inherit the clock,
            but only for dynamically linked non-Go binaries.
            --debug traces the ptrace steps to stderr (the same as EPOCHD_PTRACE_DEBUG=1).
-  scan     [--only=NAMES] [--at=DATE]... [--list] [--quick] [--verbose] [--] COMMAND [ARGS]
+  scan     [--only=NAMES] [--at=DATE]... [--list] [--within=TIME] [--quick] [--verbose] [--] COMMAND [ARGS]
            Runs a command, such as go test ./..., at dates that often break things (leap day, new
            year, clock changes, 2038...) and reports where it fails. Exits 1 if it fails at any.
 

@@ -18,6 +18,9 @@ inputs:
   only:
     description: Built-in dates to use, separated by commas, such as "leap-day,year-2038". The default is all.
     default: ""
+  within:
+    description: Only fail the job for failures that start within this time from now, such as "2y", "18m" or "90d" (years, months, days). Later ones are reported as warnings.
+    default: ""
   quick:
     description: Set to true to run once per date, without checking failures again or looking for the day they start.
     default: "false"
@@ -47,6 +50,7 @@ runs:
         SCAN_COMMAND: ${{ inputs.command }}
         SCAN_AT: ${{ inputs.at }}
         SCAN_ONLY: ${{ inputs.only }}
+        SCAN_WITHIN: ${{ inputs.within }}
         SCAN_QUICK: ${{ inputs.quick }}
         SCAN_TIMEZONE: ${{ inputs.timezone }}
         SCAN_FAIL: ${{ inputs.fail }}

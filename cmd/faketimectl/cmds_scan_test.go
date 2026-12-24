@@ -4,11 +4,14 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // runScan runs scan with a real faketimectl binary, and returns its report, the
@@ -256,8 +259,8 @@ func TestScanLeavesOutPackagesThatFailToday(t *testing.T) {
 		t.Errorf("exit %d, %v", exit, err)
 	}
 	for _, want := range []string{
-		"today           fails in 2 packages, left out of the scan:\n",
-		" " + dir + "/broken\n",
+		"today           fails in part. Left out of the scan:\n",
+		" " + dir + "/broken (the whole package)\n",
 		" bombs/unbuilt (does not build)\n",
 		"ok     2029-12-30",
 		"FAIL   2030-01-02",
@@ -284,5 +287,121 @@ func TestScanStopsIfEveryPackageFailsToday(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "today") || strings.Contains(report, "2030-01-02") {
 			t.Errorf("%s: err = %v\n%s", name, err, report)
 		}
+	}
+}
+
+// A package that fails today can still have a time bomb in another test.
+func TestScanLeavesOutSingleTests(t *testing.T) {
+	dir := goModule(t, map[string]string{"mixed": ``, "ends": ``, "main": ``})
+	write := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(dir, name, "more_test.go"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const bomb = `
+func TestBomb(t *testing.T) { if time.Now().Year() >= 2030 { t.Fatal("bomb") } }
+`
+	write("mixed", `package mixed
+import ("testing"; "time")
+func TestBroken(t *testing.T) { t.Run("sub", func(t *testing.T) { t.Fatal("always") }) }
+func TestBrokenNot(t *testing.T) {}
+`+bomb)
+	// Each panic ends the binary, and hides what comes after it.
+	write("ends", `package ends
+import ("testing"; "time")
+func TestPanicA(t *testing.T) { panic("a") }
+func TestPanicB(t *testing.T) { panic("b") }
+`+bomb)
+	// No test is to blame here.
+	write("main", `package main
+import ("os"; "testing")
+func TestMain(m *testing.M) { m.Run(); os.Exit(3) }
+`)
+	report, exit, err := runScan(t, "--at=2029-12-30", "--at=2030-01-02", "--", "go", "-C", dir, "test", "-skip=TestNothing", "./...")
+	if err != nil || exit != 1 {
+		t.Errorf("exit %d, %v", exit, err)
+	}
+	for _, want := range []string{
+		" " + dir + "/mixed: TestBroken\n",
+		" " + dir + "/ends: TestPanicA, TestPanicB\n",
+		" " + dir + "/main (the whole package)\n",
+		"ok     2029-12-30",
+		"FAIL   2030-01-02",
+		"in " + dir + "/mixed\n",
+		"in " + dir + "/ends\n",
+		"Not scanned: 3 tests and 1 package failing today.",
+	} {
+		if !strings.Contains(report, want) {
+			t.Errorf("the report lacks %q", want)
+		}
+	}
+	if t.Failed() {
+		t.Log(report)
+	}
+}
+
+func TestScanWithinIgnoresLaterFailures(t *testing.T) {
+	now := time.Now()
+	soon, later := now.AddDate(1, 0, 0), now.AddDate(5, 0, 0)
+	for _, c := range []struct {
+		name   string
+		starts time.Time
+		exit   int
+		want   string
+	}{
+		{"soon", soon, 1, "Failed at 1 of 1 dates.\n"},
+		{"later", later, 0, "Failed at 1 of 1 dates, but not before "},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			report, exit, err := runScan(t, "--within=2y", "--at="+now.AddDate(6, 0, 0).Format(time.DateOnly), "--",
+				"sh", "-c", fmt.Sprintf("test $(date +%%s) -lt %d", c.starts.Unix()))
+			if err != nil || exit != c.exit || !strings.Contains(report, c.want) {
+				t.Errorf("exit %d, want %d, %v; want %q in\n%s", exit, c.exit, err, c.want, report)
+			}
+			if got := strings.Contains(report, "(later than --within)"); got != (c.exit == 0) {
+				t.Errorf("marked as later: %v\n%s", got, report)
+			}
+		})
+	}
+	for _, args := range [][]string{{"--within=2"}, {"--within=y"}, {"--within=-1y"}, {"--within=2h"}, {"--within=2y", "--quick"}} {
+		if _, _, err := runScan(t, append(args, "--", "true")...); err == nil || !strings.Contains(err.Error(), "--within") {
+			t.Errorf("%v: err = %v", args, err)
+		}
+	}
+}
+
+func TestDigestKeepsEveryFailure(t *testing.T) {
+	short := []string{"a", "b"}
+	if got := digest(short); !slices.Equal(got, short) {
+		t.Errorf("a short output became %q", got)
+	}
+
+	var noise []string
+	for i := range 100 {
+		noise = append(noise, fmt.Sprintf("noise %d", i))
+	}
+	if got := digest(noise); len(got) != scanTailLines+1 || got[len(got)-1] != "noise 99" {
+		t.Errorf("an output without failures became %q", got)
+	}
+
+	lines := slices.Concat([]string{"--- FAIL: TestEarly (0.00s)", "    a_test.go:1: the reason"}, noise,
+		[]string{"--- FAIL: TestLate (0.00s)", "    --- FAIL: TestLate/sub (0.00s)", "        b_test.go:2: another", "FAIL\tx\t0.1s"}, noise)
+	got := strings.Join(digest(lines), "\n")
+	for _, want := range []string{"TestEarly", "the reason", "TestLate/sub", "another", "FAIL\tx", "more lines"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q is missing from\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "noise 50") {
+		t.Errorf("not shortened:\n%s", got)
+	}
+
+	var many []string
+	for i := range 200 {
+		many = append(many, fmt.Sprintf("--- FAIL: TestMany%d (0.00s)", i), "    why")
+	}
+	out := digest(many)
+	if got := strings.Join(out, "\n"); len(out) > 100 || !strings.Contains(got, "TestMany199") {
+		t.Errorf("%d lines, or the last test is missing:\n%s", len(out), got)
 	}
 }
