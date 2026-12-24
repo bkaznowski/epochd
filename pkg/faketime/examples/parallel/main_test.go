@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/faketime"
-	"github.com/bkaznowski/epochd/pkg/faketime/sharedclock"
-	"github.com/bkaznowski/epochd/pkg/faketime/stackpool"
+	"github.com/bkaznowski/epochd/pkg/faketime/experimental/sharedclock"
+	"github.com/bkaznowski/epochd/pkg/faketime/experimental/stackpool"
 )
 
 const day = 24 * time.Hour

@@ -24,7 +24,8 @@
 //
 // If a copy is too heavy to run several of, see package sharedclock.
 //
-// This package is an experiment, and may change or go away.
+// This package is experimental: any release may change or remove it. The rest of faketime
+// does not depend on it.
 package stackpool
 
 import (

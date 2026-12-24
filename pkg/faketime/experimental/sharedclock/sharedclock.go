@@ -24,7 +24,8 @@
 // The tests still share the service's data, so each should use its own users or accounts.
 // A job in the service that acts on everyone's data does so at every time any test asks for.
 //
-// This package is an experiment, and may change or go away.
+// This package is experimental: any release may change or remove it. The rest of faketime
+// does not depend on it.
 package sharedclock
 
 import (
