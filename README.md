@@ -128,6 +128,7 @@ where `latest` is the newest release.
 
 - [Debugging](DEBUGGING.md): what to do when a process does not see the fake time.
 - [What breaks when time moves](https://bkaznowski.github.io/epochd/moving-time.html): certificates, tokens, databases, timers and cron.
+- [What broke on 99 open source projects](https://bkaznowski.github.io/epochd/time-bombs.html): tests that will fail on a future date, found with `scan`.
 - [Alternatives](https://bkaznowski.github.io/epochd/alternatives.html): when to use something else.
 - [How it works](https://bkaznowski.github.io/epochd/how-it-works.html) ([contributor detail](docs/internals.md))
 - [Contributing](CONTRIBUTING.md): building and testing.

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>I moved the clock forward on 99 open source projects. Here’s what broke.</title>
+<meta name="description" content="18 of 99 projects had a test that passes today and will fail on a future date. What they were, and how to avoid writing one.">
+<meta property="og:type" content="article">
+<meta property="og:title" content="I moved the clock forward on 99 open source projects. Here’s what broke.">
+<meta property="og:description" content="18 of 99 projects had a test that passes today and will fail on a future date. What they were, and how to avoid writing one.">
+<meta property="og:url" content="https://bkaznowski.github.io/epochd/time-bombs.html">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
+</header>
+
+<div class="wrap doc">
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#method">What I did</a><a href="#expiry">Files that expire</a><a href="#leap-day">29 February</a><a href="#bugs">Two real bugs</a><a href="#avoid">Avoid writing one</a><a href="#check">Check your project</a></nav>
+<main>
+<h1>I moved the clock forward on 99 open source projects. Here’s what broke.</h1>
+<p class="lead">24 December 2026</p>
+<p>On 1 January 2027, this Python line changes its answer:</p>
+<pre><code class="sh">from dateutil.parser import parse
+parse("7-4-76")   # 31 December 2026: 4 July 1976
+                  # 1 January 2027:   4 July 2076</code></pre>
+<p>It isn’t a bug. <code>dateutil</code> keeps two-digit years within 50 years of today, and on New Year’s Day 1976 falls out of range. But one of <code>dateutil</code>’s own tests expects 1976, so from that morning its test suite fails, with no change to the code. I’ve <a href="https://github.com/dateutil/dateutil/issues/1729">reported it</a>.</p>
+<p>I call that a time bomb: a test that passes today and will fail on some future date. I wanted to know how common they are, so I went looking.</p>
+
+<h2 id="method">What I did</h2>
+<p>I picked 99 projects in Go, Python, JavaScript, Ruby and Rust. I ran their tests today to see what passes, then ran them again with the clock set to up to eight later dates, such as New Year, 29 February and January 2038. For each new failure, I narrowed it down to the day it starts.</p>
+<p><strong>18 of the 99 had at least one time bomb.</strong> I chose projects likely to care about dates, such as certificates, logins, cookies and calendars, so don’t read that as a rate for all software.</p>
+
+<h2 id="expiry">Most of them are files that expire</h2>
+<p>In 13 of the 18, the cause is a certificate, cookie or signed sample file that someone saved in the tests with an expiry date that felt far away at the time:</p>
+<div class="table"><table><thead><tr><th>Project</th><th>Tests start failing</th></tr></thead><tbody><tr><td><code>tough-cookie</code></td><td>18 April 2027 (<a href="https://github.com/salesforce/tough-cookie/issues/699">reported</a>)</td></tr><tr><td><code>smallstep/certificates</code></td><td>2 July 2028</td></tr><tr><td><code>cfssl</code></td><td>11 February 2029</td></tr><tr><td><code>python-tuf</code>, <code>go-tuf</code></td><td>1 January 2030</td></tr><tr><td>gRPC for Go</td><td>21 December 2031</td></tr></tbody></table></div>
+<p>The libraries are doing their job here: they’re supposed to reject expired things. Only the tests need to change.</p>
+<p>My favourite is <code>urllib3</code>, which has one on purpose. A test fails once a date in the source is two years old, and a comment tells you to update it. It goes off on 1 January too. That’s a reminder, not a mistake.</p>
+
+<h2 id="leap-day">Then there’s 29 February</h2>
+<p><code>rrule-go</code> handles repeating calendar events. One test creates a yearly event starting today, and expects the next one a year later. Run it on 29 February 2028 and it fails: the test expects 1 March 2029, but the library says 29 February 2032.</p>
+<p>The library is right. The calendar standard says to skip dates that don’t exist. The test is wrong, on one day every four years, and it passes again the next morning. It’s <a href="https://github.com/teambition/rrule-go/issues/79">an easy fix</a>, if you’re looking for a first contribution.</p>
+
+<h2 id="bugs">Two were real bugs</h2>
+<p>This is the part I didn’t expect. In two projects the failing test was right, and the library was wrong.</p>
+<p><strong><code>dayjs</code></strong> moves very early years into the 1900s:</p>
+<pre><code class="js">dayjs('2028-02-15').year(50).startOf('month').format('YYYY-MM-DD')
+// 1950-02-01, should be 0050-02-01</code></pre>
+<p>JavaScript’s <code>new Date(50, 1, 1)</code> means 1950, not the year 50, and <code>startOf</code> runs into that. You can see it on any day, but the project’s tests only notice on 29 February.</p>
+<p><strong><code>chronic</code></strong>, a Ruby date parser, lets you say what “now” is, then ignores it for two-digit years:</p>
+<pre><code class="sh">Chronic.parse('may 27 70', now: Time.local(2006, 8, 16))
+# 2070-05-27, should be 1970-05-27</code></pre>
+<p>Its tests use <code>79</code>, which happens to work until the end of 2029.</p>
+<p>Both bugs are there today. Moving the clock just made the tests trip over them. I’ve reported them to <a href="https://github.com/iamkun/dayjs/issues/3439">dayjs</a> and <a href="https://github.com/mojombo/chronic/issues/435">chronic</a>.</p>
+
+<h2 id="avoid">How to avoid writing one</h2>
+<ul>
+<li><strong>Don’t start from today’s date in a test</strong> unless today is the point. Use a fixed one.</li>
+<li><strong>Create certificates and tokens when the test runs</strong>, instead of saving them in the repo.</li>
+<li><strong>If you must save one, fix the clock in that test</strong>, or write down when it expires.</li>
+<li><strong>If your code accepts a “now”, use it everywhere.</strong> One stray call to the real clock is easy to miss.</li>
+</ul>
+
+<h2 id="check">Check your own project</h2>
+<p>I did this with <a href="https://github.com/bkaznowski/epochd">epochd</a>, an open source tool I maintain that changes the time a Linux program sees. Its <code>scan</code> command runs your tests at awkward dates and finds the day they start to fail:</p>
+<pre><code class="sh">faketimectl scan -- go test ./...
+faketimectl scan -- pytest
+faketimectl scan -- npm test</code></pre>
+<p>It runs on Linux, needs no code changes, and has a <a href="cli.html#action">GitHub Action</a> for nightly checks. It has limits: tests that need the network, or that already fail, can’t be checked, and I had to skip some of those here.</p>
+<p>If it finds something in your project, I’d love to hear about it.</p>
+<p><em>I used Claude, an AI assistant, to run the scans, track down the causes and help write this post.</em></p>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+</main>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
