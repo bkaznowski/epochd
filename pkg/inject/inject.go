@@ -641,9 +641,19 @@ func (h *Handle) writeState(sec, nsec int64, mask uint64) error {
 	if err := h.verifyTrampoline(); err != nil {
 		return err
 	}
+	return h.writeVerified(sec, nsec, mask)
+}
+
+// writeVerified is the write of writeState, after its check. The process can exec or exit
+// between the two, and the write then fails on an address that is no longer there. That is
+// reported as the check would have: callers know what to do about ErrHooksLost and ESRCH.
+func (h *Handle) writeVerified(sec, nsec int64, mask uint64) error {
 	h.gen++
 	if err := writeSeqlocked(h.PID, h.StateAddr, trampoline.EncodeState(sec, nsec, mask, 0)); err != nil {
 		h.gen-- // revert so the next call retries with the same generation
+		if gone := h.verifyTrampoline(); gone != nil {
+			return gone
+		}
 		return fmt.Errorf("inject: writeState: %w", err)
 	}
 	return nil
