@@ -9,7 +9,7 @@ require (
 )
 
 require (
-	github.com/bkaznowski/epochd v0.19.0 // indirect
+	github.com/bkaznowski/epochd v0.20.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
 

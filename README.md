@@ -78,7 +78,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: stable
-      - uses: bkaznowski/epochd@v0.19.0
+      - uses: bkaznowski/epochd@v0.20.0
         with:
           command: go test ./...
           within: 2y   # later failures are only warnings
