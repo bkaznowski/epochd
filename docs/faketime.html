@@ -16,7 +16,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#handle">One process</a><a href="#session">Sessions</a><a href="#helpers">Test helpers</a><a href="#parallel">Parallel tests</a><a href="#modes">Modes</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#handle">One process</a><a href="#session">Sessions</a><a href="#skew">Clock skew</a><a href="#helpers">Test helpers</a><a href="#parallel">Parallel tests</a><a href="#modes">Modes</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a></nav>
 <main>
 <h1>faketime</h1>
 <p class="lead">A Go library that fakes the clock of processes on the machine your tests run on. No cluster and no daemon.</p>
@@ -70,6 +70,15 @@ if err := s.Start(worker); err != nil {
 s.Advance(time.Hour) // both move together</code></pre>
 <p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. A tracked program cannot be paused with <code>SIGSTOP</code> or have a debugger attached. Without tracking, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
 
+<h2 id="skew">Clocks that disagree</h2>
+<p>The clocks of real servers can be some seconds apart. That can break login tokens, locks and the order of events, and is hard to see on one machine, where every program shares a clock. Give each service a <code>Handle</code> of its own, instead of one <code>Session</code>:</p>
+<pre><code class="go">issuer, err := faketime.StartFrozen(issuerCmd, now)
+// ...
+checker, err := faketime.StartFrozen(checkerCmd, now.Add(-30*time.Second))
+// ...
+// The checker now says that a new token is &quot;not valid yet&quot;.</code></pre>
+<p>Frozen clocks stay exactly as far apart as you set them. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/clockskew">complete example</a> also tests a checker that allows for a minute of difference.</p>
+
 <h2 id="helpers">Test helpers</h2>
 <p>Each one sets up the fake clock, runs your function and cleans up.</p>
 <div class="table"><table><thead><tr><th>Helper</th><th>Use it for</th><th>Needs <code>CAP_SYS_PTRACE</code></th></tr></thead><tbody><tr><td><code>WithProcess</code>, <code>WithFrozenProcess</code></td><td>A command the test starts</td><td>No</td></tr><tr><td><code>WithChildTracker</code>, <code>WithFrozenChildTracker</code></td><td>A command and everything it starts</td><td>No</td></tr><tr><td><code>WithSession</code></td><td>Several commands on one clock</td><td>No</td></tr><tr><td><code>WithPID</code>, <code>WithFrozenPID</code></td><td>A process that is already running</td><td>Yes</td></tr></tbody></table></div>
@@ -117,7 +126,7 @@ func TestTrialExpires(t *testing.T) {
 
 <h2 id="problems">When it does not work</h2>
 <p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>faketimectl doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
-<p>Complete, runnable examples (certificate expiry, a daily job, token expiry, a service with PostgreSQL) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
+<p>Complete, runnable examples (certificate expiry, a daily job, token expiry, clocks that disagree, a service with PostgreSQL) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
 
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
 </main>

@@ -50,6 +50,13 @@ faketimectl scan --within=2y -- go test ./...        # no error for later failur
 <li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
 </ul>
 
+<h3 id="zones">Time zones</h3>
+<p>A test can also pass on a server in UTC and fail on a laptop in another time zone. You do not need <code>scan</code> to find those: most programs read the zone from <code>TZ</code>.</p>
+<pre><code class="sh">TZ=Pacific/Auckland go test -count=1 ./...   # often already tomorrow
+TZ=America/Los_Angeles go test -count=1 ./...
+TZ=Asia/Kathmandu go test -count=1 ./...     # not a whole number of hours from UTC</code></pre>
+<p>With Go, keep <code>-count=1</code>: without it, <code>go test</code> can repeat a pass from another zone.</p>
+
 <h3 id="languages">Other languages</h3>
 <p><code>scan</code> takes any command that exits with an error when a test fails. These find a planted time bomb, to the day:</p>
 <div class="table"><table><thead><tr><th>Language</th><th>Command</th></tr></thead><tbody><tr><td>Python</td><td><code>faketimectl scan -- pytest</code>, also with <code>pytest-xdist</code></td></tr><tr><td>JavaScript</td><td><code>faketimectl scan -- npm test</code>, with Jest or Node’s own test runner</td></tr><tr><td>Java, Maven</td><td><code>faketimectl scan -- mvn test</code></td></tr><tr><td>Java, Gradle</td><td><code>faketimectl scan -- ./gradlew --no-daemon test --rerun</code></td></tr><tr><td>Ruby</td><td><code>faketimectl scan -- ruby test/my_test.rb</code>, with Minitest</td></tr><tr><td>Rust</td><td><code>faketimectl scan -- cargo test</code></td></tr><tr><td>PHP</td><td><code>faketimectl scan -- php my_test.php</code></td></tr></tbody></table></div>
