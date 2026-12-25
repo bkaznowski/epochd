@@ -19,7 +19,7 @@ import (
 	"github.com/bkaznowski/epochd/pkg/faketime/experimental/stackpool"
 )
 
-// Each running test borrows one of up to four copies of the service and its database.
+// For the tests in main_test.go: each running test borrows one of up to four copies of the service and its database.
 var stacks = &stackpool.Pool[*stack]{Size: 4, Start: startStack, Stop: (*stack).stop}
 
 var start = time.Date(2030, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -123,7 +123,14 @@ func TestMain(m *testing.M) {
 			log.Printf("go build: %v\n%s", err, out)
 			return 1
 		}
+		if err := startOne(); err != nil {
+			log.Print(err)
+			return 1
+		}
 		code := m.Run()
+		if err := one.stop(); err != nil {
+			log.Print(err)
+		}
 		if err := stacks.Close(); err != nil {
 			log.Print(err)
 		}

@@ -14,17 +14,20 @@ import (
 
 const day = 24 * time.Hour
 
-var trials atomic.Int64 // counts them, to name them
+var trials atomic.Int64
 
+// newName returns a name for a trial. Tests find each other's trials in the database, so
+// every name is used only once, even with -count.
+func newName() string { return fmt.Sprintf("trial%d", trials.Add(1)) }
+
+// Here each running test has a copy of the service and database to itself.
 func TestTrialExpires(t *testing.T) {
 	for _, days := range []int{3, 7, 14, 30, 60, 90, 180, 365} {
 		t.Run(fmt.Sprintf("%d days", days), func(t *testing.T) {
 			t.Parallel()
 			s := stacks.Get(t) // after t.Parallel; goes back when the test ends
 
-			// The next test to get this copy finds this trial still there, so every name is
-			// used only once, even with -count.
-			name, length := fmt.Sprintf("trial%d", trials.Add(1)), time.Duration(days)*day
+			name, length := newName(), time.Duration(days)*day
 			s.startTrial(t, name, length)
 
 			s.advance(t, length-time.Hour)

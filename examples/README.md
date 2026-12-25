@@ -10,8 +10,8 @@ Linux on x86-64 or arm64, but no root and no cluster.
 | Certificate renewal and expiry | [`certexpiry`](../pkg/faketime/examples/certexpiry) | Moving a running service to 10 days before expiry, then past it |
 | Daily scheduled job | [`dailyjob`](../pkg/faketime/examples/dailyjob) | Crossing midnight, and skipping a day without waiting for it |
 | Clocks that disagree | [`clockskew`](../pkg/faketime/examples/clockskew) | Two services 30 seconds apart: a new token is "not valid yet", unless the checker allows for it |
-| Tests in parallel | [`parallel`](../pkg/faketime/examples/parallel) | Running tests that move the clock at the same time, with a pool of services or one shared clock (experimental) |
-| A service and its database | [`postgres`](../pkg/faketime/examples/postgres) | Keeping a service and PostgreSQL on one fake clock, with tests in parallel. Needs PostgreSQL installed |
+| Tests in parallel | [`parallel`](../pkg/faketime/examples/parallel) | Running tests that move the clock at the same time, on one shared session or with a pool of them (experimental) |
+| A service and its database | [`postgres`](../pkg/faketime/examples/postgres) | Keeping a service and PostgreSQL on one fake clock, and running tests with different dates in parallel on that one session. Needs PostgreSQL installed |
 | Token expiry | [`tokenexpiry`](../pkg/faketime/examples/tokenexpiry) | Expiring a token, and why a monotonic deadline does not expire |
 
 ```bash

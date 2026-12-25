@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/pkg/trampoline"
 )
 
 // Adopt must recognise a process that carries the hooks (even though the
@@ -75,5 +77,9 @@ func TestWriteAfterExecReportsHooksLost(t *testing.T) {
 	}
 	if err := h.Freeze(time.Now()); !errors.Is(err, ErrHooksLost) {
 		t.Errorf("Freeze after the process exec'd = %v, want ErrHooksLost", err)
+	}
+	// The same if it exec'd just after SetTime had checked that the hooks are there.
+	if err := h.writeVerified(0, 0, trampoline.MaskEnabled); !errors.Is(err, ErrHooksLost) {
+		t.Errorf("a write that lost the race with exec = %v, want ErrHooksLost", err)
 	}
 }

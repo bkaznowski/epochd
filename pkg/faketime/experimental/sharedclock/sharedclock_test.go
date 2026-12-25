@@ -14,22 +14,29 @@ const day = 24 * time.Hour
 
 var start = time.Date(2027, 1, 1, 9, 0, 0, 0, time.UTC)
 
+// recorder stands in for a session.
 type recorder struct {
-	mu  sync.Mutex
-	set []time.Time
+	mu   sync.Mutex
+	set  []time.Time
+	fail func() error // called before each move, if not nil
 }
+
+func (r *recorder) EffectiveTime() time.Time { return start }
 
 func (r *recorder) SetTime(t time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.set = append(r.set, t)
+	if r.fail != nil {
+		return r.fail()
+	}
 	return nil
 }
 
 func newClock(t *testing.T, opts ...Option) (*Clock, *recorder) {
 	t.Helper()
 	r := &recorder{}
-	c, err := New(start, r.SetTime, opts...)
+	c, err := New(r, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,28 +146,66 @@ func (f *fakeTB) text() string {
 	return f.log
 }
 
-func TestCannotGoBack(t *testing.T) {
+// A test that wants an earlier date waits for those that go on from here, and then gets it.
+func TestGoesBackWhenNobodyWantsLater(t *testing.T) {
 	c, r := newClock(t)
-	f := &fakeTB{}
-	m := c.Join(f)
-	m.Advance(10 * day)
-	m.AdvanceTo(start.Add(day))
-	if !strings.Contains(f.text(), "cannot go back") {
-		t.Fatalf("no failure for a time that has passed: %q", f.text())
+	a := c.JoinAt(t, start.Add(10*day))
+	got := make(chan time.Time, 1)
+	go func() {
+		b := c.JoinAt(t, start.Add(day))
+		got <- b.Now()
+		b.Leave()
+	}()
+	untilWaiting(t, c, 1)
+	a.Advance(20 * day) // goes before b, which has to start over
+	if now := a.Now(); !near(now, start.Add(30*day)) {
+		t.Fatalf("got %s, want day 30", now)
 	}
-	if len(r.set) != 2 {
+	select {
+	case at := <-got:
+		t.Fatalf("the clock went back to %s for one test while another worked", at)
+	default:
+	}
+	a.Leave()
+	if at := <-got; !near(at, start.Add(day)) {
+		t.Fatalf("got %s, want day 1", at)
+	}
+	if len(r.set) != 4 { // New, day 10, day 30, day 1
 		t.Fatalf("clock set to %v", r.set)
+	}
+}
+
+// The clock runs while others work, so it can run past the date a test is waiting for.
+func TestDateIsKeptIfTheClockRanPastIt(t *testing.T) {
+	c, _ := newClock(t, WithSlack(50*time.Millisecond))
+	busy, want := c.Join(t), start.Add(200*time.Millisecond)
+	got := make(chan time.Time, 1)
+	go func() { got <- c.JoinAt(t, want).Now() }()
+	untilWaiting(t, c, 1)
+	time.Sleep(600 * time.Millisecond)
+	busy.Leave()
+	if at := <-got; at.Before(want) || at.Sub(want) > 200*time.Millisecond {
+		t.Fatalf("asked for %s, got %s", want, at)
+	}
+}
+
+func TestAdvanceDoesNotGoBack(t *testing.T) {
+	c, _ := newClock(t)
+	f := &fakeTB{}
+	c.Join(f).Advance(-day)
+	if !strings.Contains(f.text(), "use SetTime") {
+		t.Fatalf("no failure for a negative step: %q", f.text())
 	}
 }
 
 func TestFailedMoveFailsEveryone(t *testing.T) {
 	calls := 0
-	c, err := New(start, func(time.Time) error {
+	c, err := New(&recorder{fail: func() error {
 		if calls++; calls > 1 {
 			return errors.New("no such process")
 		}
 		return nil
-	})
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,18 +239,29 @@ func TestStallNamesTheTest(t *testing.T) {
 	<-done
 }
 
-// Many tests that come, go and ask for all sorts of times: each must get its own.
+// Many tests that come, go and ask for all sorts of times: each must get its own, and none
+// may find that the clock has been past a time it still waited for.
 func TestManyTests(t *testing.T) {
+	for _, dates := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dates=%t", dates), func(t *testing.T) { testMany(t, dates) })
+	}
+}
+
+func testMany(t *testing.T, dates bool) {
 	c, r := newClock(t)
 	var working sync.RWMutex // held for reading while a test works
-	inner := c.set
-	c.set = func(at time.Time) error {
+	r.fail = func() error {
 		if !working.TryLock() {
 			t.Error("the clock moved while a test was working")
-			return inner(at)
+			return nil
 		}
-		defer working.Unlock()
-		return inner(at)
+		working.Unlock()
+		return nil
+	}
+	moves := func() int {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.set)
 	}
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
@@ -214,26 +270,48 @@ func TestManyTests(t *testing.T) {
 		wg.Go(func() {
 			defer func() { <-sem }()
 			rnd := rand.New(rand.NewSource(int64(i)))
-			m := c.Join(t)
-			for range 1 + rnd.Intn(4) {
-				d := time.Duration(rnd.Intn(40*24)) * time.Hour
-				want := m.Now().Add(d)
-				m.Advance(d)
+			check := func(m *Test, want time.Time) {
 				working.RLock()
+				defer working.RUnlock()
 				if got := m.Now(); got.Before(want) || got.Sub(want) > time.Minute+2*time.Second {
 					t.Errorf("asked for %s, got %s", want, got)
 				}
 				time.Sleep(time.Duration(rnd.Intn(500)) * time.Microsecond)
-				working.RUnlock()
+			}
+			var m *Test
+			if dates && i%3 != 0 {
+				at := start.Add(time.Duration(rnd.Intn(60*24)-30*24) * time.Hour)
+				m = c.JoinAt(t, at)
+				check(m, at)
+			} else {
+				m = c.Join(t)
+			}
+			for range 1 + rnd.Intn(4) {
+				d := time.Duration(rnd.Intn(40*24)) * time.Hour
+				want, before := m.Now().Add(d), moves()
+				m.Advance(d)
+				check(m, want)
+				r.mu.Lock()
+				for _, at := range r.set[before:] {
+					if at.After(want.Add(time.Minute + 2*time.Second)) {
+						t.Errorf("the clock was at %s while a test waited for %s", at, want)
+						break
+					}
+				}
+				r.mu.Unlock()
 			}
 			m.Leave()
 		})
 	}
 	wg.Wait()
+	backwards := 0
 	for i := 1; i < len(r.set); i++ {
 		if r.set[i].Before(r.set[i-1]) {
-			t.Fatalf("the clock went back from %s to %s", r.set[i-1], r.set[i])
+			backwards++
 		}
 	}
-	t.Logf("%d moves", c.Moves())
+	if (backwards > 0) != dates {
+		t.Errorf("the clock went back %d times", backwards)
+	}
+	t.Logf("%d moves, %d of them back", c.Moves(), backwards)
 }
