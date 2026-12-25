@@ -30,6 +30,7 @@ const (
 	FieldOffsetNsec  = StateOffset + 8  // int64
 	FieldEnabledMask = StateOffset + 16 // uint64, bit 0 = CLOCK_REALTIME, bit 1 = freeze
 	FieldGeneration  = StateOffset + 24 // uint32: the seqlock sequence (even = stable, odd = being written); see inject.writeSeqlocked
+	FieldCheck       = StateOffset + 28 // uint32: checksum of the first three, written along with them
 )
 
 // Mask values for the enabledMask field.
@@ -59,8 +60,19 @@ func EncodeState(offsetSec, offsetNsec int64, mask uint64, generation uint32) []
 	binary.LittleEndian.PutUint64(b[8:], uint64(offsetNsec))
 	binary.LittleEndian.PutUint64(b[16:], mask)
 	binary.LittleEndian.PutUint32(b[24:], generation)
-	// b[28:32] is padding; already zero.
+	binary.LittleEndian.PutUint32(b[28:], stateCheck(offsetSec, offsetNsec, mask))
 	return b
+}
+
+// stateCheck is the checksum that lets a hook tell a whole copy of the fields from a mix
+// of two updates. state_check in trampoline.c computes the same.
+func stateCheck(sec, nsec int64, mask uint64) uint32 {
+	const k = 0x9E3779B97F4A7C15
+	x := uint64(sec)
+	x = (x^x>>32)*k + uint64(nsec)
+	x = (x^x>>32)*k + mask
+	x = (x ^ x>>32) * k
+	return uint32(x >> 32)
 }
 
 // DecodeState deserialises the four state fields from a 32-byte buffer.

@@ -659,16 +659,18 @@ func (h *Handle) writeVerified(sec, nsec int64, mask uint64) error {
 	return nil
 }
 
-// writeSeqlocked replaces the 24 bytes of clock state (offset_sec, offset_nsec, mask)
-// in the target so that a reader never sees a mix of the old and the new.
+// writeSeqlocked replaces the clock state (offset_sec, offset_nsec, mask and their
+// checksum) in the target so that a reader never sees a mix of the old and the new.
 //
-// process_vm_writev cannot store 24 bytes atomically, and the hooks read them from
+// process_vm_writev cannot store it atomically, and the hooks read them from
 // another CPU at any moment, so a bare write could be observed half done: the
 // seconds of one clock with the nanoseconds of another, or a new mask over an old
 // offset (a frozen flag over a small advancing offset reads as 1970). The word after
 // the fields is a sequence number: it is made odd before the write and even after,
 // and the hooks only accept a copy of the fields taken while it is even and
-// unchanged. The current value is read first, rather than counted by the Handle, so
+// unchanged. A hook that finds it odd for too long, because this process was paused or
+// killed, goes by the checksum instead. That is why the fields and the checksum are
+// written in one call. The current value is read first, rather than counted by the Handle, so
 // the sequence keeps rising whatever the Handle's history (adopted, forked from
 // another).
 func writeSeqlocked(pid int, stateAddr uintptr, state []byte) error {
@@ -686,7 +688,10 @@ func writeSeqlocked(pid int, stateAddr uintptr, state []byte) error {
 	if err := put(seqAddr, word[:]); err != nil {
 		return err
 	}
-	if err := put(stateAddr, state[:trampoline.FieldGeneration-trampoline.FieldOffsetSec]); err != nil {
+	// All of the state in one write, with the sequence number as it already is: odd.
+	all := bytes.Clone(state)
+	copy(all[trampoline.FieldGeneration-trampoline.StateOffset:], word[:])
+	if err := put(stateAddr, all); err != nil {
 		binary.LittleEndian.PutUint32(word[:], base+2)
 		_ = put(seqAddr, word[:]) // nothing changed: leave the old state readable
 		return err

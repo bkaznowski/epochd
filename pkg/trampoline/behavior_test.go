@@ -323,31 +323,53 @@ func TestHooksGettimeofdayPassesTimezoneThrough(t *testing.T) {
 	}
 }
 
+// patience is how long clock_gettime takes in the state the hooks are in.
+func (h *hooks) patience() time.Duration {
+	best := time.Hour
+	for range 50 {
+		from := time.Now()
+		h.clockGettime(clockRealtime, bufOffset)
+		best = min(best, time.Since(from))
+	}
+	return best
+}
+
+// With a writer that never finishes, a hook soon goes on with the clock as it stands if
+// the checksum matches, and waits for longer if it does not. So this also tells whether
+// the hooks and EncodeState agree about the checksum.
+func TestHooksStuckWriter(t *testing.T) {
+	h := newHooks(t)
+	for _, c := range [][2]int64{{0, 0}, {1_900_000_000, 999_999_999}, {-1, -999_999_999}, {1 << 40, 1}, {-1 << 40, -1}} {
+		h.setState(c[0], c[1], MaskFrozen)
+		h.mem[FieldGeneration] = 1 // odd
+		whole := h.patience()
+		if s, n := h.pair(bufOffset); s != c[0] || n != c[1] {
+			t.Errorf("the hook returned %d, %d, want the clock as it stands: %d, %d", s, n, c[0], c[1])
+		}
+		h.mem[FieldCheck]++
+		if mixed := h.patience(); mixed < 4*whole {
+			t.Errorf("state %v: waited %s with a good checksum and %s with a bad one, want far longer", c, whole, mixed)
+		}
+	}
+}
+
 // The writer can be paused in the middle of an update for longer than a hook waits for it.
 // The hook must then return the old clock or the new one, never some of each.
 func TestHooksPausedWriterIsNotMixed(t *testing.T) {
 	h := newHooks(t)
-	h.setState(1, 1, MaskEnabled|MaskFrozen)
+	h.setState(1, 1, MaskFrozen)
 	field := func(off int) unsafe.Pointer { return unsafe.Pointer(&h.mem[off]) }
 	sec, nsec := (*int64)(field(FieldOffsetSec)), (*int64)(field(FieldOffsetNsec))
-	seq := (*uint32)(field(FieldGeneration))
+	seq, check := (*uint32)(field(FieldGeneration)), (*uint32)(field(FieldCheck))
 
-	// How long the hook waits for a writer that never finishes. The updates below are
-	// paused for about as long, so that they go on just as the hook gives up.
+	// The updates below are paused for about as long as the hook waits, so that they go on
+	// just as it gives up.
 	atomic.AddUint32(seq, 1)
-	patience := time.Hour
-	for range 50 {
-		from := time.Now()
-		h.clockGettime(clockRealtime, bufOffset)
-		patience = min(patience, time.Since(from))
-	}
-	if s, n := h.pair(bufOffset); s != 1 || n != 1 {
-		t.Fatalf("with a writer that never finishes the hook returned %d.%d, want the clock as it was", s, n)
-	}
+	patience := h.patience()
 	atomic.AddUint32(seq, 1)
 
 	var stop atomic.Bool
-	var interrupted sync.Map // updates that did not write both fields at once
+	var interrupted sync.Map // updates that were themselves stopped halfway
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -359,13 +381,17 @@ func TestHooksPausedWriterIsNotMixed(t *testing.T) {
 			for from := time.Now(); time.Since(from) < pause; {
 			}
 			v++
+			sum := stateCheck(v, v, MaskFrozen)
 			from := time.Now()
 			atomic.StoreInt64(sec, v)
+			for time.Since(from) < patience/4 { // other CPUs can see the fields change far apart
+			}
 			atomic.StoreInt64(nsec, v)
-			if time.Since(from) > 2*time.Microsecond {
+			atomic.StoreUint32(check, sum)
+			atomic.AddUint32(seq, 1)
+			if time.Since(from) > 2*patience {
 				interrupted.Store(v, true)
 			}
-			atomic.AddUint32(seq, 1)
 			if pause += 20 * time.Nanosecond; pause > patience+patience/8 {
 				pause = patience - patience/8
 			}

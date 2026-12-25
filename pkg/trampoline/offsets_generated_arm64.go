@@ -9,9 +9,9 @@ package trampoline
 // An entry of -1 is a function this architecture does not have.
 const (
 	ClockGettimeEntryOffset = 0
-	GettimeofdayEntryOffset = 320
+	GettimeofdayEntryOffset = 304
 	TimeEntryOffset         = -1
 
 	// StateOffset is the byte offset of the state struct within Payload.
-	StateOffset = 656
+	StateOffset = 632
 )

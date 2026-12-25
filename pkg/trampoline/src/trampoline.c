@@ -38,8 +38,10 @@
  *                             another, or the mask of one with the offset of
  *                             the other. The writer is process_vm_writev, which
  *                             cannot write 32 bytes atomically, so it writes seq
- *                             odd, then the fields, then seq even.
- *   +28  uint32 _pad
+ *                             odd, then the fields and check, then seq even.
+ *   +28  uint32 check         a checksum of the three fields (state_check), written
+ *                             together with them. It tells a reader that has given
+ *                             up on seq whether its copy is whole.
  *
  * Error handling: a hooked function returns what the real vDSO function
  * would -- 0 on success, a negative errno on failure -- so a caller probing an
@@ -86,7 +88,7 @@ struct state {
     int64_t  offset_nsec;
     uint64_t enabled_mask;
     uint32_t seq;
-    uint32_t _pad;
+    uint32_t check;
 };
 
 /* Kept in its own linker section so link.ld can place it last. `volatile`
@@ -151,16 +153,23 @@ static inline long raw_syscall2(long nr, long a1, long a2)
  * odd for good, and a process must not hang on that. */
 #define SEQ_SPINS 4096
 
-/* How many times in a row such a copy must be the same. The writer's stores reach a
- * reader one by one, and can be far enough apart for a few reads in between. */
-#define SEQ_STEADY 512
-
-/* A consistent copy of the state. */
+/* A copy of the state. */
 struct snap {
     int64_t  sec;
     int64_t  nsec;
     uint64_t mask;
 };
+
+/* The checksum of a copy. stateCheck in trampoline.go must compute the same. */
+static inline __attribute__((always_inline)) uint32_t state_check(struct snap s)
+{
+    const uint64_t k = 0x9E3779B97F4A7C15u;
+    uint64_t x = (uint64_t)s.sec;
+    x = (x ^ (x >> 32)) * k + (uint64_t)s.nsec;
+    x = (x ^ (x >> 32)) * k + s.mask;
+    x = (x ^ (x >> 32)) * k;
+    return (uint32_t)(x >> 32);
+}
 
 /* Seqlock reader: copy the fields, and accept the copy only if seq was even before
  * and unchanged after. Always inlined: the hooks are copied into the target as flat
@@ -168,24 +177,22 @@ struct snap {
  *
  * A writer that is paused or dead leaves seq odd. After SEQ_SPINS tries the reader stops
  * waiting for it, and takes the fields as they are: the old clock or the new one. The
- * writer may go on at that very moment, so a copy is then accepted only once the fields
- * have not changed for SEQ_STEADY reads. The second limit is for a clock that changes
- * without end; only there can the result be mixed. */
+ * writer may go on at that very moment, so the copy must then match its checksum, or it
+ * could be some of each. The second limit is only reached if a writer stopped halfway
+ * through the few bytes of the fields themselves. */
 static inline __attribute__((always_inline)) struct snap read_state(void)
 {
     struct snap s = {0, 0, 0};
-    int steady = 0;
-    for (int i = 0; i < 4 * SEQ_SPINS; i++) {
-        struct snap last = s;
+    for (int i = 0; i < 8 * SEQ_SPINS; i++) {
         uint32_t before = __atomic_load_n(&g_state.seq, __ATOMIC_ACQUIRE);
         s.sec  = g_state.offset_sec;
         s.nsec = g_state.offset_nsec;
         s.mask = g_state.enabled_mask;
+        uint32_t check = g_state.check;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (!(before & 1u) && __atomic_load_n(&g_state.seq, __ATOMIC_RELAXED) == before)
             break;
-        steady = s.sec == last.sec && s.nsec == last.nsec && s.mask == last.mask ? steady + 1 : 0;
-        if (i >= SEQ_SPINS && steady >= SEQ_STEADY)
+        if (i >= SEQ_SPINS && check == state_check(s))
             break;
         cpu_relax();
     }
