@@ -22,7 +22,8 @@ name: Release
 # Both tags and the follow-up commit are published in ONE atomic push, so a failure
 # leaves nothing half-released. The image tags and the GitHub release pages are added
 # afterwards; if either step fails, re-running the workflow with the same version
-# notices the Git tags exist and just finishes the rest.
+# notices the Git tags exist and just finishes the rest. Last, docs.yml publishes the
+# docs site as it is in the release.
 
 on:
   workflow_dispatch:
@@ -62,6 +63,8 @@ jobs:
       contents: write # push the tags and the follow-up commit, create releases
       packages: write # add the version tag to the container images
       actions: read   # read the CI results for this commit
+    outputs:
+      latest: ${{ steps.publish.outputs.latest }}
     steps:
       - name: Validate version
         run: |
@@ -188,8 +191,8 @@ jobs:
       # The nested module has `replace ... => ../..`, which only matters here:
       # consumers ignore it and resolve the root module by the version required.
       #
-      # The same commit points the action's example in the docs at the new version. CI
-      # publishes the site from it, by when the downloads the action needs are there.
+      # The same commit points the action's example in the docs at the new version. The site
+      # is published from it, by the job after this one.
       - name: Pin pkg/faketime and the docs to this version
         if: steps.state.outputs.resume != 'true'
         run: |
@@ -325,6 +328,7 @@ jobs:
       # Only the root release may be "latest": the install instructions download
       # install.yaml and faketimectl from releases/latest.
       - name: Create GitHub releases
+        id: publish
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -349,4 +353,21 @@ jobs:
             image="ghcr.io/$OWNER/epochd-faketimectl"
             docker buildx imagetools create --tag "$image:latest" "$image:$VERSION"
             gh release edit "$VERSION" --latest
+            echo "latest=true" >> "$GITHUB_OUTPUT"
           fi
+
+  # After the downloads and images the docs mention are there. The tag is the one on the
+  # bump commit, which has the new version in the docs. Finishing an older release must not
+  # put its docs back.
+  docs:
+    name: Docs site
+    needs: release
+    if: needs.release.outputs.latest == 'true'
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      ref: pkg/faketime/${{ inputs.version }}

@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 # A newer push to a pull request supersedes the older run. Runs on main are never
-# cancelled: one may be in the middle of publishing images or pages.
+# cancelled: one may be in the middle of publishing images.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -263,11 +263,56 @@ jobs:
             cat coverage-out/coverage-summary.md
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Kept with the profiles for docs.yml, which publishes it with the site.
+      - name: Coverage pages
+        run: bash scripts/coverage-pages.sh coverage-out coverage-out/site
+
       - name: Upload coverage
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
           path: coverage-out/
+
+  # The badge in the README and the table it links to. They are on a branch of their own, so
+  # that they follow main while the docs site waits for a release. The branch only ever has
+  # one commit, and nothing is merged from it. This job may write to the repository, so it
+  # runs no code from it.
+  badge:
+    name: Coverage badge
+    needs: coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage
+          path: coverage-out
+
+      - name: Publish to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir badges
+          cp coverage-out/site/badge.svg badges/coverage.svg
+          {
+            echo "# Test coverage: $(cat coverage-out/coverage-total.txt)%"
+            echo ""
+            echo "Of \`main\` at $GITHUB_SHA. Made by CI after each merge."
+            echo ""
+            cat coverage-out/coverage-summary.md
+          } > badges/README.md
+          cd badges
+          git init -q -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git add coverage.svg README.md
+          git commit -qm "Coverage of $GITHUB_SHA"
+          git push --force "$REMOTE" badges
 
   # Everything above runs on the latest Go release. The go line in go.mod is the oldest
   # one the code is meant to build with (what the dependencies need: gRPC, client-go and
@@ -441,123 +486,6 @@ jobs:
         run: |
           echo "$GOT"
           [ "$GOT" = "failure true, success true, success true, success false" ]
-
-  coverage-pages:
-    name: Coverage pages
-    needs: coverage
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      pages: write # configure-pages
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: coverage
-          path: coverage-out
-
-      - name: Build pages
-        run: |
-          mkdir -p pages/coverage
-
-          # Preserve the existing docs site at the root.
-          cp -r docs/. pages/
-
-          # Per-module HTML coverage reports (both modules' tests counted, excluded files left out).
-          go tool cover -html=coverage-out/coverage-root.out -o pages/coverage/root.html
-          # pkg/faketime is a separate module; go tool cover must run inside it.
-          (cd pkg/faketime && go tool cover -html=../../coverage-out/coverage-faketime.out -o ../../pages/coverage/faketime.html)
-
-          # Total for the badge: both modules combined, excluded files left out.
-          pct=$(cat coverage-out/coverage-total.txt)
-          pct_int="${pct%.*}"
-          if [ "${pct_int}" -ge 80 ]; then color="#44cc11"
-          elif [ "${pct_int}" -ge 60 ]; then color="#dfb317"
-          else color="#e05d44"
-          fi
-
-          # Write SVG badge (flat style, no external font service needed).
-          cat > pages/coverage/badge.svg << SVGEOF
-          <svg xmlns="http://www.w3.org/2000/svg" width="128" height="20" role="img" aria-label="coverage: ${pct}%">
-            <title>coverage: ${pct}%</title>
-            <linearGradient id="s" x2="0" y2="100%">
-              <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
-              <stop offset="1" stop-opacity=".1"/>
-            </linearGradient>
-            <clipPath id="r">
-              <rect width="128" height="20" rx="3" fill="#fff"/>
-            </clipPath>
-            <g clip-path="url(#r)">
-              <rect width="68" height="20" fill="#555"/>
-              <rect x="68" width="60" height="20" fill="${color}"/>
-              <rect width="128" height="20" fill="url(#s)"/>
-            </g>
-            <g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11">
-              <text x="34" y="15" fill="#010101" fill-opacity=".3">coverage</text>
-              <text x="34" y="14">coverage</text>
-              <text x="98" y="15" fill="#010101" fill-opacity=".3">${pct}%</text>
-              <text x="98" y="14">${pct}%</text>
-            </g>
-          </svg>
-          SVGEOF
-
-          # Index page for the /coverage/ sub-path.
-          cat > pages/coverage/index.html << 'HTMLEOF'
-          <!DOCTYPE html>
-          <html lang="en">
-          <head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width,initial-scale=1">
-            <title>epochd — test coverage</title>
-            <style>
-              body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 0 16px; }
-              a { color: #0366d6; }
-            </style>
-          </head>
-          <body>
-            <h1>Test coverage</h1>
-            <ul>
-              <li><a href="root.html">Root module (github.com/bkaznowski/epochd), including the packages pkg/faketime's tests exercise</a></li>
-              <li><a href="faketime.html">pkg/faketime (github.com/bkaznowski/epochd/pkg/faketime)</a></li>
-            </ul>
-            <p><a href="../">← Back to docs</a></p>
-          </body>
-          </html>
-          HTMLEOF
-
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        with:
-          path: pages
-
-  # Deploying is a job of its own, after the one that uploads the pages artifact. Run in
-  # the same job, deploy-pages looks the artifact up about a second after it was
-  # finalized and intermittently fails with "No artifacts named github-pages were found"
-  # (it has failed three times on main); the gap between jobs is what GitHub's own
-  # Pages starter workflow relies on.
-  coverage-pages-deploy:
-    name: Deploy coverage pages
-    needs: coverage-pages
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # On a pull request the images are only built, to show they still build. That has no
   # need to wait for the tests, so it runs alongside them. It reads the layer cache that
