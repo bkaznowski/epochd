@@ -134,7 +134,7 @@ struct state {
     int64_t  offset_nsec;   /* +8   advancing: added to tv_nsec; frozen: absolute tv_nsec */
     uint64_t enabled_mask;  /* +16  bit 0 = enabled, bit 1 = freeze mode                  */
     uint32_t seq;           /* +24  seqlock: even = stable, odd = being written            */
-    uint32_t _pad;          /* +28                                                        */
+    uint32_t check;         /* +28  checksum of offset_sec, offset_nsec and enabled_mask   */
 };
 ```
 
@@ -235,9 +235,9 @@ aren't touched here. The final `JMP rel32` patches happen later, once per hooked
 
 After injection, updating the fake time requires only `process_vm_writev` into the state
 struct. The target does not need to be stopped. The word at +24 is a seqlock sequence: the
-writer (`writeSeqlocked`) sets it odd, writes the three fields, then sets it even, and
-each hook copies the fields only while it is even and unchanged, so a read can never
-combine two updates. `Handle.Generation` still counts writes, for observability.
+writer (`writeSeqlocked`) sets it odd, writes the three fields and their checksum, then
+sets it even, and each hook copies the fields only while it is even and unchanged, so a
+read can never combine two updates. `Handle.Generation` still counts writes, for observability.
 
 ### `Tracer` — OS-thread affinity for ptrace
 
@@ -263,3 +263,7 @@ as closures over a channel and executed on that pinned thread.
 cannot be seen half done. Measured while the clock was flipped between two values as fast
 as possible: 0 torn reads in 310 million reads over 93,000 updates; before the seqlock,
 7,112 of 366 million reads over 152,000 updates were a mix of the two.
+
+If the writer is paused or killed halfway, a hook does not wait for it forever. After 4,096
+tries it takes the fields as they are, provided that they match their checksum. So it gets
+the old clock or the new one, and not some of each.
