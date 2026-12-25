@@ -4,6 +4,9 @@ package trampoline
 
 import (
 	"encoding/binary"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -317,5 +320,72 @@ func TestHooksGettimeofdayPassesTimezoneThrough(t *testing.T) {
 				t.Error("struct timezone was never written: tz was not passed to the syscall")
 			}
 		})
+	}
+}
+
+// The writer can be paused in the middle of an update for longer than a hook waits for it.
+// The hook must then return the old clock or the new one, never some of each.
+func TestHooksPausedWriterIsNotMixed(t *testing.T) {
+	h := newHooks(t)
+	h.setState(1, 1, MaskEnabled|MaskFrozen)
+	field := func(off int) unsafe.Pointer { return unsafe.Pointer(&h.mem[off]) }
+	sec, nsec := (*int64)(field(FieldOffsetSec)), (*int64)(field(FieldOffsetNsec))
+	seq := (*uint32)(field(FieldGeneration))
+
+	// How long the hook waits for a writer that never finishes. The updates below are
+	// paused for about as long, so that they go on just as the hook gives up.
+	atomic.AddUint32(seq, 1)
+	patience := time.Hour
+	for range 50 {
+		from := time.Now()
+		h.clockGettime(clockRealtime, bufOffset)
+		patience = min(patience, time.Since(from))
+	}
+	if s, n := h.pair(bufOffset); s != 1 || n != 1 {
+		t.Fatalf("with a writer that never finishes the hook returned %d.%d, want the clock as it was", s, n)
+	}
+	atomic.AddUint32(seq, 1)
+
+	var stop atomic.Bool
+	var interrupted sync.Map // updates that did not write both fields at once
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		v := int64(1)
+		pause := patience
+		for !stop.Load() {
+			atomic.AddUint32(seq, 1)
+			for from := time.Now(); time.Since(from) < pause; {
+			}
+			v++
+			from := time.Now()
+			atomic.StoreInt64(sec, v)
+			atomic.StoreInt64(nsec, v)
+			if time.Since(from) > 2*time.Microsecond {
+				interrupted.Store(v, true)
+			}
+			atomic.AddUint32(seq, 1)
+			if pause += 20 * time.Nanosecond; pause > patience+patience/8 {
+				pause = patience - patience/8
+			}
+			time.Sleep(time.Microsecond)
+		}
+	}()
+
+	type reading struct{ sec, nsec int64 }
+	var mixed []reading
+	for from := time.Now(); time.Since(from) < 3*time.Second; {
+		h.clockGettime(clockRealtime, bufOffset)
+		if s, n := h.pair(bufOffset); s != n {
+			mixed = append(mixed, reading{s, n})
+		}
+	}
+	stop.Store(true)
+	<-done
+	for _, r := range mixed {
+		if _, ok := interrupted.Load(max(r.sec, r.nsec)); !ok {
+			t.Errorf("the hook returned the seconds of update %d and the nanoseconds of update %d", r.sec, r.nsec)
+		}
 	}
 }
