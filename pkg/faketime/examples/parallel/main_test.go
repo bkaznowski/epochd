@@ -62,7 +62,7 @@ func (s *stack) stop() error {
 
 func (s *stack) startTrial(t *testing.T, user string, length time.Duration) {
 	t.Helper()
-	r, err := http.PostForm(s.url+"/trials/"+user, url.Values{"for": {length.String()}})
+	r, err := http.PostForm(s.url+"/trials/"+url.PathEscape(user), url.Values{"for": {length.String()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,29 +128,36 @@ func TestTrialsWithAPool(t *testing.T) {
 	}
 }
 
-// The other way: every test uses the same stack and takes turns with its clock. The data
-// is shared too, so each test has a user of its own.
-func TestTrialsWithASharedClock(t *testing.T) {
+// The other way: every test uses the same session, so one service and one clock. The tests
+// take turns with the clock. The data is shared too, so each test has a user of its own.
+func TestTrialsOnOneSession(t *testing.T) {
 	s, err := startStack()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.stop() }) //nolint:errcheck
-	clock, err := sharedclock.New(start, s.session.SetTime)
+	clock, err := sharedclock.New(s.session)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, days := range []int{7, 14, 30, 90, 365} {
-		t.Run(fmt.Sprintf("%d days", days), func(t *testing.T) {
-			t.Parallel()
-			c := clock.Join(t)
-			user, length := fmt.Sprintf("user%d", days), time.Duration(days)*day
-			s.startTrial(t, user, length)
+	for _, from := range []time.Time{
+		start,
+		time.Date(2032, 2, 28, 12, 0, 0, 0, time.UTC),
+		time.Date(2030, 12, 25, 12, 0, 0, 0, time.UTC),
+	} {
+		for _, days := range []int{7, 30, 365} {
+			user := fmt.Sprintf("%s for %d days", from.Format(time.DateOnly), days)
+			t.Run(user, func(t *testing.T) {
+				t.Parallel()
+				c := clock.JoinAt(t, from)
+				length := time.Duration(days) * day
+				s.startTrial(t, user, length)
 
-			c.Advance(length - time.Hour)
-			s.expect(t, user, "active")
-			c.Advance(2 * time.Hour)
-			s.expect(t, user, "expired")
-		})
+				c.Advance(length - time.Hour)
+				s.expect(t, user, "active")
+				c.Advance(2 * time.Hour)
+				s.expect(t, user, "expired")
+			})
+		}
 	}
 }

@@ -84,12 +84,40 @@ checker, err := faketime.StartFrozen(checkerCmd, now.Add(-30*time.Second))
 <div class="table"><table><thead><tr><th>Helper</th><th>Use it for</th><th>Needs <code>CAP_SYS_PTRACE</code></th></tr></thead><tbody><tr><td><code>WithProcess</code>, <code>WithFrozenProcess</code></td><td>A command the test starts</td><td>No</td></tr><tr><td><code>WithChildTracker</code>, <code>WithFrozenChildTracker</code></td><td>A command and everything it starts</td><td>No</td></tr><tr><td><code>WithSession</code></td><td>Several commands on one clock</td><td>No</td></tr><tr><td><code>WithPID</code>, <code>WithFrozenPID</code></td><td>A process that is already running</td><td>Yes</td></tr></tbody></table></div>
 
 <h2 id="parallel">Tests in parallel</h2>
-<p>Tests that share a service cannot each move its clock when they like. Two optional packages in <code>faketime/experimental</code> get around that.</p>
+<p>Tests that share a session cannot each call <code>SetTime</code> when they like: one test’s jump is a surprise to the others. Two optional packages in <code>faketime/experimental</code> get around that.</p>
 <aside class="note warn"><strong>Experimental</strong><p>Any release may change or remove these packages. The rest of <code>faketime</code> does not depend on them.</p></aside>
-<pre><code class="go">import "github.com/bkaznowski/epochd/pkg/faketime/experimental/stackpool" // or sharedclock</code></pre>
-<div class="table"><table><thead><tr><th></th><th><code>stackpool</code></th><th><code>sharedclock</code></th></tr></thead><tbody><tr><td>How</td><td>Each running test borrows its own copy of the service and database</td><td>All tests share one copy, and take turns with its clock</td></tr><tr><td>Choose it when</td><td>You can run a few copies. <strong>Start here.</strong></td><td>One copy is all you can afford</td></tr><tr><td>Dates</td><td>Any</td><td>Only forward, so “14 days later” suits it better than a fixed date</td></tr><tr><td>Data</td><td>One test at a time</td><td>Shared: give each test its own users</td></tr><tr><td>Fastest when</td><td>There are more copies</td><td>Tests jump by the same amounts, with a high <code>-parallel</code></td></tr></tbody></table></div>
-<p>With a pool, <code>startStack</code> starts your programs in a <code>Session</code>. Copies start when first needed, and are used again:</p>
-<pre><code class="go">var stacks = &amp;stackpool.Pool[*stack]{Size: 4, Start: startStack, Stop: (*stack).stop}
+<div class="table"><table><thead><tr><th></th><th><code>sharedclock</code></th><th><code>stackpool</code></th></tr></thead><tbody><tr><td>How</td><td>All tests use one session, and take turns with its clock</td><td>Each running test borrows a session of its own, with its own copy of your programs</td></tr><tr><td>Choose it when</td><td>You want to run your service and database only once</td><td>You can run several copies</td></tr><tr><td>Data</td><td>Shared: give each test its own users</td><td>One test at a time</td></tr><tr><td>Fastest when</td><td>Many tests use the same dates, or make the same jumps</td><td>There are more copies</td></tr></tbody></table></div>
+
+<h3 id="one-session">One session for all tests</h3>
+<p>Start your programs in a <code>Session</code> once, in <code>TestMain</code>, and share its clock:</p>
+<pre><code class="go">import "github.com/bkaznowski/epochd/pkg/faketime/experimental/sharedclock"
+
+clock, err = sharedclock.New(session)</code></pre>
+<p>Each test says which date it wants, and waits for its turn:</p>
+<pre><code class="go">func TestTrialOverNewYear(t *testing.T) {
+    t.Parallel()
+    c := clock.JoinAt(t, time.Date(2030, 12, 25, 12, 0, 0, 0, time.UTC))
+    startTrial(t, &quot;ann&quot;, 14*day)
+
+    c.SetTime(time.Date(2031, 1, 1, 12, 0, 0, 0, time.UTC))
+    expectActive(t, &quot;ann&quot;)
+    c.Advance(8 * day)
+    expectExpired(t, &quot;ann&quot;)
+}</code></pre>
+<ul>
+<li><strong>The clock is yours between calls.</strong> Once <code>JoinAt</code>, <code>SetTime</code> or <code>Advance</code> returns, no other test can move it until you ask for another time. Tests that want the same time, to within a minute, have it together.</li>
+<li><strong>Dates can be in any order.</strong> The clock goes to the earliest date asked for, and on from there. It goes back only when no test is waiting for a later one, so what your test created does not expire early because of another test.</li>
+<li><strong>If the date does not matter</strong>, use <code>clock.Join(t)</code>, which starts at whatever time it is. If all tests do, and none calls <code>SetTime</code>, the clock never goes back.</li>
+<li><strong>Use a high <code>-parallel</code></strong>, such as <code>go test -parallel=50</code>. Only tests that are running can share a date, and waiting costs nothing. In one trial with PostgreSQL, 24 tests over four dates took 7.3 seconds one by one, 6.5 with <code>-parallel=4</code> and 3.0 with <code>-parallel=24</code>. Tests that all use different dates still run one after another.</li>
+<li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and join again after it.</li>
+</ul>
+<p>The <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/session_test.go">complete example</a> runs such tests on one service and one PostgreSQL database.</p>
+
+<h3 id="pool">A session for each running test</h3>
+<p><code>startStack</code> starts your programs in a new <code>Session</code>. Copies start when first needed, and are used again:</p>
+<pre><code class="go">import "github.com/bkaznowski/epochd/pkg/faketime/experimental/stackpool"
+
+var stacks = &amp;stackpool.Pool[*stack]{Size: 4, Start: startStack, Stop: (*stack).stop}
 
 func TestTrialExpires(t *testing.T) {
     t.Parallel()
@@ -99,18 +127,7 @@ func TestTrialExpires(t *testing.T) {
     s.expectExpired(t)
 }</code></pre>
 <p>Call <code>stacks.Close()</code> from <code>TestMain</code>. The next test finds the clock and data as the last one left them, unless you set <code>Reset</code>. A copy whose test failed is not used again.</p>
-<p>With a shared clock, a test asks for a time and waits. The clock moves only when every test that joined is waiting, and then to the earliest time asked for:</p>
-<pre><code class="go">clock, err := sharedclock.New(start, session.SetTime)
-
-func TestTrialExpires(t *testing.T) {
-    t.Parallel()
-    c := clock.Join(t)
-    startTrial(t, &quot;ann&quot;, 14*day)
-    c.Advance(15 * day)
-    expectExpired(t, &quot;ann&quot;)
-}</code></pre>
-<p>Once <code>Advance</code> returns, the clock is yours until you call it again, so make your changes in between. For slow work that does not depend on the time, call <code>c.Leave()</code>, then <code>Join</code> again.</p>
-<p>Call <code>Get</code> or <code>Join</code> after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">complete example</a> does it both ways, and <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/postgres">another</a> gives each test a service with its own PostgreSQL database.</p>
+<p>With either package, call <code>Get</code>, <code>Join</code> or <code>JoinAt</code> after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">smaller example</a>, with no database, does it both ways.</p>
 
 <h2 id="modes">vDSO and preload modes</h2>
 <p>There are two ways to fake the clock. The default works on any binary; the other needs no <code>ptrace</code>.</p>

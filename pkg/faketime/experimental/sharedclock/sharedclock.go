@@ -1,28 +1,35 @@
-// Package sharedclock lets parallel tests share one service, and one fake clock.
+// Package sharedclock runs tests in parallel on one faketime.Session: one copy of your
+// services, and one fake clock.
 //
-// Tests that move the clock of a service they share cannot normally run at the same
-// time: one test's jump is a surprise to the others. Here a test does not set the clock.
-// It asks for a time, and waits. The clock moves only when every test that has joined is
-// waiting, and then only to the earliest time that was asked for. So each test sees the
-// time it asked for, no test sees the clock move while it is working, and the clock never
-// goes back, which would confuse a database.
+// Tests that share a session cannot normally run at the same time, because one test's
+// SetTime is a surprise to the others. Here a test asks for a time, and waits for its turn.
+// The clock moves only when every test that has joined is waiting. So each test finds the
+// clock at the time it asked for, and it stays there, ticking, until the test asks for
+// another. Tests that want the same time have it together.
+//
+//	var clock *sharedclock.Clock // made in TestMain, with sharedclock.New(session)
 //
 //	func TestTrialExpires(t *testing.T) {
 //		t.Parallel()
-//		clock := shared.Join(t) // after t.Parallel
+//		c := clock.JoinAt(t, time.Date(2030, 6, 1, 12, 0, 0, 0, time.UTC)) // after t.Parallel
 //		id := createTrial(t)
-//		clock.Advance(14 * 24 * time.Hour)
+//		c.Advance(14 * 24 * time.Hour)
 //		requireExpired(t, id)
 //	}
 //
-// A test holds the clock still from when Advance returns until it calls Advance again, so
-// it can make its changes in between. Calling Advance both lets go of the clock and says
+// The clock goes to the earliest time that is asked for, and goes on from there. It goes
+// back only once no test is waiting for a later time. So it never passes a time that a test
+// still wants: what a test has created does not expire early because of another test. If all
+// tests use Join and Advance, and none JoinAt or SetTime, it never goes back at all.
+//
+// A test holds the clock from when Advance or SetTime returns until it calls one of them
+// again, so it can make its changes in between. The call both lets go of the clock and says
 // when the test wants it next, in one step: if those were two, the clock could move past
 // that time in the gap. For slow work that does not care about the time, call Leave, and
-// Join again afterwards. The clock may be much later by then.
+// join again afterwards.
 //
-// The tests still share the service's data, so each should use its own users or accounts.
-// A job in the service that acts on everyone's data does so at every time any test asks for.
+// The tests share the service's data too, so each should use its own users or accounts. A
+// job in the service that acts on everyone's data does so at every time any test asks for.
 //
 // This package is experimental: any release may change or remove it. The rest of faketime
 // does not depend on it.
@@ -41,18 +48,24 @@ const (
 	defaultStall = 30 * time.Second
 )
 
-// Clock is a fake clock shared by the tests that Join it.
+// Session is what a Clock needs of a *faketime.Session.
+type Session interface {
+	EffectiveTime() time.Time
+	SetTime(time.Time) error
+}
+
+// Clock shares a session's clock between the tests that join it.
 type Clock struct {
-	set   func(time.Time) error
-	slack time.Duration
-	stall time.Duration
+	session Session
+	slack   time.Duration
+	stall   time.Duration
 
 	mu      sync.Mutex
 	base    time.Time // the time last set, and
 	setAt   time.Time // when that was; the clock runs on from there
 	moves   int
 	members map[*Test]struct{}
-	err     error // from set; the services may disagree about the time after it
+	err     error // from SetTime; the services may disagree about the time after it
 }
 
 // Option changes how a Clock behaves.
@@ -67,15 +80,14 @@ func WithSlack(d time.Duration) Option { return func(c *Clock) { c.slack = d } }
 // for. The default is 30 seconds.
 func WithStallWarning(d time.Duration) Option { return func(c *Clock) { c.stall = d } }
 
-// New returns a clock that starts at start. It calls set to move the clock of everything
-// the tests share, such as the SetTime method of a faketime.Session, and once before New
-// returns. The clock must run on by itself between calls, as a Session's does.
-func New(start time.Time, set func(time.Time) error, opts ...Option) (*Clock, error) {
-	c := &Clock{set: set, slack: defaultSlack, stall: defaultStall, members: map[*Test]struct{}{}}
+// New shares the clock of session, which starts from the time it has now. From then on, move
+// it only through the Clock. A frozen session starts to run.
+func New(session Session, opts ...Option) (*Clock, error) {
+	c := &Clock{session: session, slack: defaultSlack, stall: defaultStall, members: map[*Test]struct{}{}}
 	for _, o := range opts {
 		o(c)
 	}
-	c.moveLocked(start)
+	c.moveLocked(session.EffectiveTime())
 	if c.err != nil {
 		return nil, c.err
 	}
@@ -90,8 +102,8 @@ func (c *Clock) Moves() int {
 	return c.moves
 }
 
-// Join adds a test. Until it ends, the clock moves only while it waits in Advance or
-// AdvanceTo.
+// Join adds a test that can start at any time: it goes on at once, at the time the clock
+// has now. Until it ends, the clock moves only while it waits in Advance or SetTime.
 //
 // Call it after t.Parallel, and not from a test whose subtests use the clock: a test that
 // has joined and is paused, or is waiting for its subtests, holds up all the others.
@@ -111,11 +123,20 @@ func (c *Clock) Join(tb testing.TB) *Test {
 	return t
 }
 
+// JoinAt adds a test that starts at the given time, and waits until the clock is there. It
+// is Join and SetTime in one, without holding up the others in between.
+func (c *Clock) JoinAt(tb testing.TB, at time.Time) *Test {
+	tb.Helper()
+	t := c.Join(tb)
+	t.SetTime(at)
+	return t
+}
+
 func (c *Clock) nowLocked() time.Time { return c.base.Add(time.Since(c.setAt)) }
 
 func (c *Clock) moveLocked(to time.Time) {
 	to = to.Round(0) // the wall clock only
-	if err := c.set(to); err != nil {
+	if err := c.session.SetTime(to); err != nil {
 		c.err = fmt.Errorf("could not move the clock to %s: %w", to.Format(time.RFC3339), err)
 		return
 	}
@@ -125,35 +146,53 @@ func (c *Clock) moveLocked(to time.Time) {
 
 // settleLocked lets tests go on if every one of them is waiting.
 func (c *Clock) settleLocked() {
-	var first time.Time
 	for t := range c.members {
 		if t.wake == nil {
 			return
-		}
-		if first.IsZero() || t.want.Before(first) {
-			first = t.want
 		}
 	}
 	if len(c.members) == 0 {
 		return
 	}
-	limit, to := first.Add(c.slack), first
+	first := c.firstLocked()
+	if first == nil {
+		// Only times that have passed are left: start again from the earliest.
+		for t := range c.members {
+			t.back = false
+		}
+		first = c.firstLocked()
+	}
+	limit, to := first.want.Add(c.slack), first.want
 	for t := range c.members {
-		if !t.want.After(limit) && t.want.After(to) {
+		if !t.back && !t.want.After(limit) && t.want.After(to) {
 			to = t.want
 		}
 	}
-	// The clock runs while tests work, so it can already be there.
-	if now := c.nowLocked(); c.err == nil && to.After(now) {
+	// The clock runs while tests work, so it can already be there. If it has run too far,
+	// it goes back for a test that asked for a date, but not for one that only advances.
+	now := c.nowLocked()
+	tooLate := first.dated && now.Sub(first.want) > c.slack
+	if c.err == nil && (to.After(now) || tooLate) {
 		c.moveLocked(to)
 	}
-	now := c.nowLocked()
+	now = c.nowLocked()
 	for t := range c.members {
-		if c.err != nil || !t.want.After(now) {
+		if c.err != nil || (!t.back && !t.want.After(now)) {
 			close(t.wake)
 			t.wake = nil
 		}
 	}
+}
+
+// firstLocked returns the test that wants the earliest time, of those the clock can reach
+// without going back.
+func (c *Clock) firstLocked() (first *Test) {
+	for t := range c.members {
+		if !t.back && (first == nil || t.want.Before(first.want)) {
+			first = t
+		}
+	}
+	return first
 }
 
 // Test is one test's part in a Clock. Use it from the test's own goroutine.
@@ -161,8 +200,11 @@ type Test struct {
 	c  *Clock
 	tb testing.TB
 
-	want time.Time
-	wake chan struct{} // not nil while the test waits; guarded by c.mu, as want is
+	// Guarded by c.mu.
+	want  time.Time
+	dated bool          // want is a date the test gave, not a step from where it was
+	back  bool          // want had passed when the test asked: wait until the others are done
+	wake  chan struct{} // not nil while the test waits
 }
 
 // Now returns the time on the shared clock.
@@ -172,32 +214,33 @@ func (t *Test) Now() time.Time {
 	return t.c.nowLocked()
 }
 
-// Advance waits until the clock has moved on by d.
+// Advance waits until the clock is d further on for this test, as Session.Advance does for
+// a test that has the session to itself.
 func (t *Test) Advance(d time.Duration) {
 	t.tb.Helper()
-	if err := t.wait(func(now time.Time) time.Time { return now.Add(d) }); err != nil {
+	if d < 0 {
+		t.tb.Fatalf("sharedclock: cannot advance by %s; use SetTime to go back", d)
+		return
+	}
+	if err := t.wait(func(now time.Time) time.Time { return now.Add(d) }, false); err != nil {
 		t.tb.Fatalf("sharedclock: %v", err)
 	}
 }
 
-// AdvanceTo waits until the clock has reached at. The clock cannot go back, so the test
-// fails if other tests have already taken it further.
-func (t *Test) AdvanceTo(at time.Time) {
+// SetTime waits until the clock is at the given time, which can be earlier than now.
+func (t *Test) SetTime(at time.Time) {
 	t.tb.Helper()
-	if err := t.wait(func(time.Time) time.Time { return at }); err != nil {
+	if err := t.wait(func(time.Time) time.Time { return at }, true); err != nil {
 		t.tb.Fatalf("sharedclock: %v", err)
 	}
 }
 
-func (t *Test) wait(target func(now time.Time) time.Time) error {
+func (t *Test) wait(target func(now time.Time) time.Time, dated bool) error {
 	c := t.c
 	c.mu.Lock()
 	now := c.nowLocked()
-	t.want = target(now)
-	if c.err == nil && t.want.Before(now) {
-		c.mu.Unlock()
-		return fmt.Errorf("asked for %s, but the clock is already at %s and cannot go back", t.want.Format(time.RFC3339), now.Format(time.RFC3339))
-	}
+	t.want, t.dated = target(now), dated
+	t.back = now.Sub(t.want) > c.slack
 	wake := make(chan struct{})
 	t.wake = wake
 	c.settleLocked()
@@ -234,7 +277,7 @@ func (c *Clock) busy() []string {
 
 // Leave stops the clock waiting for this test. It is called when the test ends, after the
 // test's own cleanup. Call it earlier if what is left does not care about the time. To use
-// the clock again, call Join again.
+// the clock again, call Join or JoinAt again.
 func (t *Test) Leave() {
 	t.c.mu.Lock()
 	defer t.c.mu.Unlock()
