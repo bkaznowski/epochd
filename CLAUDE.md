@@ -49,8 +49,10 @@ a database driver. It needs `go mod tidy` then too.
 
 `docs/*.html` is the public site. A release publishes it; a merge does not, so document a
 feature in the pull request that adds it. To publish a correction sooner, run the `Docs site`
-workflow, which publishes all of `docs/` from the ref it is given. Keep the README short and put detail in `docs/`. Write for users,
-in plain words.
+workflow, which publishes all of `docs/` from the ref it is given. The README's coverage
+badge is separate: CI updates it on the `badges` branch after each merge.
+
+Keep the README short and put detail in `docs/`. Write for users, in plain words.
 
 ## Pull requests and releases
 

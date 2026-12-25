@@ -273,6 +273,47 @@ jobs:
           name: coverage
           path: coverage-out/
 
+  # The badge in the README and the table it links to. They are on a branch of their own, so
+  # that they follow main while the docs site waits for a release. The branch only ever has
+  # one commit, and nothing is merged from it. This job may write to the repository, so it
+  # runs no code from it.
+  badge:
+    name: Coverage badge
+    needs: coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage
+          path: coverage-out
+
+      - name: Publish to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          mkdir badges
+          cp coverage-out/site/badge.svg badges/coverage.svg
+          {
+            echo "# Test coverage: $(cat coverage-out/coverage-total.txt)%"
+            echo ""
+            echo "Of \`main\` at $GITHUB_SHA. Made by CI after each merge."
+            echo ""
+            cat coverage-out/coverage-summary.md
+          } > badges/README.md
+          cd badges
+          git init -q -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config credential.helper '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git add coverage.svg README.md
+          git commit -qm "Coverage of $GITHUB_SHA"
+          git push --force "$REMOTE" badges
+
   # Everything above runs on the latest Go release. The go line in go.mod is the oldest
   # one the code is meant to build with (what the dependencies need: gRPC, client-go and
   # x/sys all say 1.26.0), and anyone importing pkg/faketime needs at least that, so this
