@@ -145,11 +145,15 @@ static inline long raw_syscall2(long nr, long a1, long a2)
 
 #endif
 
-/* How long a reader waits for a writer to finish before it gives up and uses what
- * it last read. A live writer holds seq odd for the length of two syscalls, but it
- * can be preempted in that window; one that died inside it leaves seq odd for
- * good, and a process must not hang on that. */
+/* How long a reader waits for a writer to finish before it settles for a copy taken
+ * while seq is odd (see read_state). A live writer holds seq odd for the length of two
+ * syscalls, but it can be preempted in that window; one that died inside it leaves seq
+ * odd for good, and a process must not hang on that. */
 #define SEQ_SPINS 4096
+
+/* How many times in a row such a copy must be the same. The writer's stores reach a
+ * reader one by one, and can be far enough apart for a few reads in between. */
+#define SEQ_STEADY 512
 
 /* A consistent copy of the state. */
 struct snap {
@@ -160,18 +164,28 @@ struct snap {
 
 /* Seqlock reader: copy the fields, and accept the copy only if seq was even before
  * and unchanged after. Always inlined: the hooks are copied into the target as flat
- * code, so a call to a helper in another section would not survive. If the writer
- * never finishes, the last copy is returned (best effort; it may be mixed). */
+ * code, so a call to a helper in another section would not survive.
+ *
+ * A writer that is paused or dead leaves seq odd. After SEQ_SPINS tries the reader stops
+ * waiting for it, and takes the fields as they are: the old clock or the new one. The
+ * writer may go on at that very moment, so a copy is then accepted only once the fields
+ * have not changed for SEQ_STEADY reads. The second limit is for a clock that changes
+ * without end; only there can the result be mixed. */
 static inline __attribute__((always_inline)) struct snap read_state(void)
 {
     struct snap s = {0, 0, 0};
-    for (int i = 0; i < SEQ_SPINS; i++) {
+    int steady = 0;
+    for (int i = 0; i < 4 * SEQ_SPINS; i++) {
+        struct snap last = s;
         uint32_t before = __atomic_load_n(&g_state.seq, __ATOMIC_ACQUIRE);
         s.sec  = g_state.offset_sec;
         s.nsec = g_state.offset_nsec;
         s.mask = g_state.enabled_mask;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (!(before & 1u) && __atomic_load_n(&g_state.seq, __ATOMIC_RELAXED) == before)
+            break;
+        steady = s.sec == last.sec && s.nsec == last.nsec && s.mask == last.mask ? steady + 1 : 0;
+        if (i >= SEQ_SPINS && steady >= SEQ_STEADY)
             break;
         cpu_relax();
     }
