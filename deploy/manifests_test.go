@@ -327,9 +327,15 @@ func TestReleaseInstallManifestPinsTheImages(t *testing.T) {
 	}
 }
 
-// The release workflow runs this on the real page, so it has to find the example there.
+// The release workflow runs this on the real files, so it has to find the example in each.
 func TestDocsVersionUpdatesTheActionExample(t *testing.T) {
-	page, err := os.ReadFile("../docs/cli.html")
+	for _, path := range []string{"../docs/cli.html", "../README.md"} {
+		t.Run(path, func(t *testing.T) { testDocsVersion(t, path) })
+	}
+}
+
+func testDocsVersion(t *testing.T, path string) {
+	page, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}

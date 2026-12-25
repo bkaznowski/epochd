@@ -14,7 +14,8 @@ A faked clock can either:
 - **advance** from the time you set, at the normal rate, or
 - stay **frozen** at that instant.
 
-**[Read the documentation](https://bkaznowski.github.io/epochd/)**
+**[Read the documentation](https://bkaznowski.github.io/epochd/)**, or go straight to the
+[GitHub Action](#github-action) that finds tests which will break at a future date.
 
 It runs on **Linux, x86-64 and arm64**, and works on your own machine or on pods in a
 Kubernetes cluster.
@@ -39,8 +40,7 @@ Find tests that will break on a leap day, at New Year or a year from now:
 faketimectl scan -- go test ./...
 ```
 
-There is also a [GitHub Action](https://bkaznowski.github.io/epochd/cli.html#action) that does
-this every night.
+The [GitHub Action](#github-action) does this every night.
 
 If it does not work, `faketimectl doctor` checks what your machine or container allows.
 
@@ -49,12 +49,55 @@ If it does not work, `faketimectl doctor` checks what your machine or container 
 | You want to | Use | Docs |
 |-------------|-----|------|
 | Run a command, or change the clock of a running process | `faketimectl` | [Local processes](docs/local-processes.md) |
-| Find tests that will break at a future date | `faketimectl scan`, or the GitHub Action | [CLI](https://bkaznowski.github.io/epochd/cli.html#scan) |
+| Find tests that will break at a future date | `faketimectl scan`, or the [GitHub Action](#github-action) | [CLI](https://bkaznowski.github.io/epochd/cli.html#scan) |
 | Change the clock of a running Docker container | `faketimectl docker` | [CLI](https://bkaznowski.github.io/epochd/cli.html#docker) |
 | Control the clock from Go tests on one machine | `pkg/faketime` | [Local processes](docs/local-processes.md#from-go) |
 | Control the clock of pods in a cluster | the controller and agent | [Below](#kubernetes) |
 
 Runnable examples are in [`examples/`](examples/README.md).
+
+## GitHub Action
+
+Some tests pass today and fail on 29 February, or once a test certificate expires. The action
+runs your tests at dates like these, and reports which fail and from what day:
+
+```yaml
+# .github/workflows/time-bombs.yml
+name: Time bombs
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - uses: bkaznowski/epochd@v0.19.0
+        with:
+          command: go test ./...
+          within: 2y   # later failures are only warnings
+```
+
+The report is in the job's summary. This is part of one:
+
+```
+FAIL   year-2038       2038-01-20 12:00  past the limit of 32-bit time (0.5s)
+       | --- FAIL: TestLicenseIsValid (0.00s)
+       |     license_test.go:11: the test license expired on 14 March 2028
+
+Looking for the day it starts to fail:
+  year-2038       works at 2028-03-13 12:00, fails at 2028-03-14 12:00
+```
+
+It needs a Linux runner, and works with other languages too, such as `command: npm test`.
+[All settings](https://bkaznowski.github.io/epochd/cli.html#action) ·
+[Commands for other languages](https://bkaznowski.github.io/epochd/cli.html#languages)
 
 ## Kubernetes
 
