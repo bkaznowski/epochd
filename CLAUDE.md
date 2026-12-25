@@ -47,8 +47,9 @@ a database driver. It needs `go mod tidy` then too.
 
 ## Documentation
 
-`docs/*.html` is the public site, published from `main` on every merge, so it can be ahead
-of the latest release. Keep the README short and put detail in `docs/`. Write for users,
+`docs/*.html` is the public site. A release publishes it; a merge does not, so document a
+feature in the pull request that adds it. To publish a correction sooner, run the `Docs site`
+workflow, which publishes all of `docs/` from the ref it is given. Keep the README short and put detail in `docs/`. Write for users,
 in plain words.
 
 ## Pull requests and releases

@@ -1,0 +1,99 @@
+name: Docs site
+
+# Publishes docs/ and the coverage pages to GitHub Pages. Merging to main does not: the site
+# describes the latest release, so that features can wait on main for the next one. The
+# Release workflow calls this at the end.
+#
+# Run it by hand to publish a correction without a release. It publishes ALL of docs/ from
+# the given ref, so if main already describes something that is not released, make a branch
+# from the latest pkg/faketime/vX.Y.Z tag, put the correction on it, and give that as the ref.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to publish docs/ from. main can describe features that are not released yet"
+        type: string
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-site
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build docs site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # download the coverage pages of a CI run
+      pages: write # configure-pages
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # Built by CI, which has the profiles and the source they belong to. GitHub deletes
+      # them after some months; a new CI run on main makes new ones.
+      - name: Find the latest coverage pages
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          id=$(gh run list --workflow ci.yml --branch main --event push --status success --limit 1 \
+                 --json databaseId --jq '.[0].databaseId // empty')
+          [ -n "$id" ] || { echo "::error::no successful CI run on main to take the coverage pages from"; exit 1; }
+          echo "run=$id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/coverage
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Put the site together
+        run: |
+          mkdir pages
+          cp -r docs/. pages/
+          cp -r "$RUNNER_TEMP/coverage/site" pages/coverage
+          for f in index.html cli.html coverage/index.html coverage/badge.svg; do
+            [ -s "pages/$f" ] || { echo "::error::the site has no $f"; exit 1; }
+          done
+
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: pages
+
+  # Deploying is a job of its own, after the one that uploads the pages artifact. Run in
+  # the same job, deploy-pages looks the artifact up about a second after it was
+  # finalized and intermittently fails with "No artifacts named github-pages were found"
+  # (it has failed three times on main); the gap between jobs is what GitHub's own
+  # Pages starter workflow relies on.
+  deploy:
+    name: Deploy docs site
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
