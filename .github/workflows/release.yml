@@ -5,7 +5,7 @@ name: Release
 #   vX.Y.Z               the root module, at the commit being released
 #   pkg/faketime/vX.Y.Z  the nested module, at a follow-up commit that pins its
 #                        requirement on the root module to vX.Y.Z, and the
-#                        action's example in the docs to the same version
+#                        action's examples in the docs and README to it
 #
 #   epochd-agent:vX.Y.Z, epochd-controller:vX.Y.Z
 #                        a second name for the images CI built and tested from that
@@ -191,7 +191,7 @@ jobs:
       # The nested module has `replace ... => ../..`, which only matters here:
       # consumers ignore it and resolve the root module by the version required.
       #
-      # The same commit points the action's example in the docs at the new version. The site
+      # The same commit points the action's examples at the new version. The site
       # is published from it, by the job after this one.
       - name: Pin pkg/faketime and the docs to this version
         if: steps.state.outputs.resume != 'true'
@@ -210,7 +210,7 @@ jobs:
             go vet ./...
           )
           bash scripts/docs-version.sh "$VERSION"
-          git add pkg/faketime/go.mod pkg/faketime/go.sum pkg/faketime/examples/postgres/go.mod pkg/faketime/examples/postgres/go.sum docs/cli.html
+          git add pkg/faketime/go.mod pkg/faketime/go.sum pkg/faketime/examples/postgres/go.mod pkg/faketime/examples/postgres/go.sum docs/cli.html README.md
           git commit -m "chore: bump pkg/faketime dependency and docs to $VERSION"
           git tag -a "pkg/faketime/$VERSION" -m "pkg/faketime $VERSION"
 
