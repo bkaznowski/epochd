@@ -356,6 +356,21 @@ jobs:
             echo "latest=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # Only the release's page on GitHub has this setting: neither gh nor the API does.
+      - name: Remind to list the version on the Marketplace
+        if: steps.publish.outputs.latest == 'true'
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/edit/$VERSION"
+          {
+            echo "## $VERSION is released"
+            echo ""
+            echo "One step is left to do by hand, for the GitHub Action's Marketplace listing:"
+            echo "[edit the release]($url), tick **Publish this Action to the GitHub Marketplace**,"
+            echo "and click **Update release**. Until then, the listing may show an older version."
+            echo "\`uses: $GITHUB_REPOSITORY@$VERSION\` works already."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=List $VERSION on the Marketplace::Tick \"Publish this Action to the GitHub Marketplace\" at $url"
+
   # After the downloads and images the docs mention are there. The tag is the one on the
   # bump commit, which has the new version in the docs. Finishing an older release must not
   # put its docs back.

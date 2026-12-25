@@ -60,6 +60,7 @@ Keep the README short and put detail in `docs/`. Write for users, in plain words
   Push, merge or release only when asked to.
 - Releases are made by the `Release` workflow, never by hand. It needs CI and E2E to have
   passed on the head of `main`, and `main` must not move until it finishes. The maintainer
-  approves each run on GitHub.
+  approves each run on GitHub, and afterwards lists the version on the GitHub Marketplace
+  by hand: the run's summary has the link.
 - The workflow tags both modules (`vX.Y.Z` and `pkg/faketime/vX.Y.Z`). Published versions
   cannot be changed.
