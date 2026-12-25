@@ -204,8 +204,10 @@ jobs:
             go mod tidy
             # What is about to be tagged must at least build.
             go build ./...
-            # This example is a module of its own, and lists the root's version too.
+            # This example is a module of its own, and lists both versions. Someone who
+            # copies it gets the ones listed, as the replacements only work in here.
             cd examples/postgres
+            go mod edit -require="github.com/bkaznowski/epochd/pkg/faketime@$VERSION"
             go mod tidy
             go vet ./...
           )

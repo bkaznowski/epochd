@@ -4,7 +4,7 @@ module github.com/bkaznowski/epochd/pkg/faketime/examples/postgres
 go 1.26.0
 
 require (
-	github.com/bkaznowski/epochd/pkg/faketime v0.19.0
+	github.com/bkaznowski/epochd/pkg/faketime v0.20.0
 	github.com/lib/pq v1.12.3
 )
 
