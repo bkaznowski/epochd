@@ -89,7 +89,10 @@ func cmdScan(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick, limit: limit}
+	github := os.Getenv(scanGitHubEnv)
+	os.Unsetenv(scanGitHubEnv) //nolint:errcheck // not for the command
+
+	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick, limit: limit, now: now}
 	if err := s.prepare(); err != nil {
 		return fmt.Errorf("scan: %w", err)
 	}
@@ -98,6 +101,11 @@ func cmdScan(args []string) error {
 	failed, err := s.scan(ctx, dates)
 	if err != nil {
 		return fmt.Errorf("scan: %w", err)
+	}
+	if github != "" {
+		if err := s.writeGitHub(github); err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
 	}
 	if failed > 0 {
 		s.cleanup() // exitFunc skips deferred calls
@@ -125,6 +133,12 @@ type scanner struct {
 	tests   map[string][]string // the tests to leave out of the others
 	left    string              // how much is left out, in words
 	record  bool                // keep the output of the test binaries of the next run
+
+	// What to tell at the end. See scanresult.go.
+	now      time.Time
+	checked  []scanChecked
+	findings []scanFinding
+	printed  string // by a command that failed at a date, if its tests are not known
 }
 
 // prepare decides how to fake the clock of the command.
@@ -271,13 +285,16 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 	failed, unsteady := 0, 0
 	for _, d := range dates {
 		began := time.Now()
+		s.record = s.quick // otherwise confirm does it
 		ok, dirs, out, err := s.runAt(ctx, d.Time, nil)
+		s.record = false
 		if err != nil {
 			return 0, err
 		}
 		confirmed := !ok
+		tests := failedIn(s.outputs(), dirs)
 		if !ok && !s.quick {
-			if confirmed, dirs, err = s.confirm(ctx, d.Time, dirs); err != nil {
+			if confirmed, dirs, tests, err = s.confirm(ctx, d.Time, dirs); err != nil {
 				return 0, err
 			}
 		}
@@ -288,11 +305,15 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 		case confirmed:
 			verdict = "FAIL"
 			failed++
-			failures = append(failures, scanFailure{d, dirs})
+			if len(tests) == 0 && s.printed == "" {
+				s.printed = out
+			}
+			failures = append(failures, scanFailure{d, dirs, tests})
 		default:
 			verdict = "flaky"
 			unsteady++
 		}
+		s.checked = append(s.checked, scanChecked{d, verdict})
 		fmt.Fprintf(stdout, "%-6s %-15s %s  %s (%.1fs)\n", verdict, d.Name, d.Time.Format("2006-01-02 15:04"), d.Why, time.Since(began).Seconds())
 		if !ok {
 			s.show(out)
@@ -304,7 +325,13 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 		if bad, err = s.findStarts(ctx, failures, passes); err != nil {
 			return 0, err
 		}
+	} else {
+		for _, f := range failures {
+			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, tests: f.tests, note: "--quick does not look for the first day"})
+		}
 	}
+	s.addHidden(failures)
+	s.sortFindings()
 	if unsteady > 0 {
 		fmt.Fprintf(stdout, "\nThe failures marked flaky are not due to the date: run again, the command worked there, or failed today too.\n")
 	}
@@ -319,6 +346,7 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 	if s.left != "" {
 		fmt.Fprintf(stdout, "Not scanned: %s failing today.\n", s.left)
 	}
+	s.printFindings()
 	return bad, nil
 }
 

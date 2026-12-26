@@ -130,3 +130,24 @@ func TestSessionStopOtherPrograms(t *testing.T) {
 		t.Error("Stop signalled a program that the session did not start")
 	}
 }
+
+// The session lets go of a tracked program shortly after it has exited. Until then it can
+// look as if there is something to wait for.
+func TestSessionStopBeforeTheSessionForgets(t *testing.T) {
+	s := NewSession(time.Now().Add(24*time.Hour), WithTracking())
+	defer s.Close() //nolint:errcheck
+	cmd := startShell(t, s, `echo ready; exec sleep 60`)
+	if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	s.Prune()
+	s.mu.Lock()
+	if s.cmds == nil {
+		s.cmds = map[int]*exec.Cmd{}
+	}
+	s.cmds[cmd.Process.Pid] = cmd
+	s.mu.Unlock()
+	if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+		t.Errorf("Stop of a program that has exited: %v", err)
+	}
+}
