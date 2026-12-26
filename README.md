@@ -84,7 +84,8 @@ jobs:
           within: 2y   # later failures are only warnings
 ```
 
-The report is in the job's summary. This is part of one:
+The report is in the job's summary. This is part of one, and the
+[example project](https://github.com/bkaznowski/epochd-action-example) has a real one:
 
 | | Fails | Package | Test | Message |
 |---|---|---|---|---|
