@@ -1308,12 +1308,14 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		return ct, bufio.NewScanner(pr)
 	}
 
-	readTimestamps := func(t *testing.T, sc *bufio.Scanner, n int) []time.Time {
+	// The program runs from the start, so it may have printed a few times before the test
+	// got to change its clock. Those are the ones before from.
+	readTimestamps := func(t *testing.T, sc *bufio.Scanner, n int, from time.Time) []time.Time {
 		t.Helper()
 		out := make([]time.Time, 0, n)
 		for sc.Scan() && len(out) < n {
 			ts, ok := parseFaketimeTimestamp(sc.Text())
-			if ok {
+			if ok && !ts.Before(from) {
 				out = append(out, ts)
 			}
 		}
@@ -1328,7 +1330,7 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		if err := ct.SetTime(target); err != nil {
 			t.Fatalf("SetTime: %v", err)
 		}
-		got := readTimestamps(t, sc, 2)
+		got := readTimestamps(t, sc, 2, time.Now())
 		if len(got) < 2 {
 			t.Fatalf("got %d timestamps, want 2", len(got))
 		}
@@ -1350,7 +1352,7 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		if got := ct.Handle.EffectiveTime(); !got.Equal(frozen) {
 			t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
 		}
-		got := readTimestamps(t, sc, 2)
+		got := readTimestamps(t, sc, 2, time.Now())
 		if len(got) < 2 {
 			t.Fatalf("got %d timestamps, want 2", len(got))
 		}
@@ -1370,7 +1372,7 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		if err := ct.Advance(24 * time.Hour); err != nil {
 			t.Fatalf("Advance: %v", err)
 		}
-		got := readTimestamps(t, sc, 2)
+		got := readTimestamps(t, sc, 2, time.Now().Add(24*time.Hour))
 		if len(got) < 2 {
 			t.Fatalf("got %d timestamps, want 2", len(got))
 		}
@@ -1395,7 +1397,7 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		if got := ct.Handle.EffectiveTime(); !got.Equal(want) {
 			t.Errorf("EffectiveTime() after Advance = %v, want %v", got, want)
 		}
-		got := readTimestamps(t, sc, 2)
+		got := readTimestamps(t, sc, 2, want)
 		if len(got) < 2 {
 			t.Fatalf("got %d timestamps, want 2", len(got))
 		}
@@ -1414,7 +1416,7 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		if err := ct.Reset(); err != nil {
 			t.Fatalf("Reset: %v", err)
 		}
-		got := readTimestamps(t, sc, 3)
+		got := readTimestamps(t, sc, 3, time.Time{})
 		realNow := time.Now()
 		for _, ts := range got {
 			if ts.After(realNow.Add(-time.Hour)) && ts.Before(realNow.Add(time.Hour)) {
@@ -1533,6 +1535,7 @@ func TestHandleAdvance(t *testing.T) {
 	if err := h.Advance(time.Hour); err != nil {
 		t.Fatalf("Advance (advancing): %v", err)
 	}
+	advanced := time.Now()
 	const (
 		wantAdv   = base + time.Hour
 		tolerance = 10 * time.Second
@@ -1543,6 +1546,9 @@ func TestHandleAdvance(t *testing.T) {
 		ts, ok := parseFaketimeTimestamp(sc.Text())
 		if !ok {
 			continue
+		}
+		if ts.Add(-base).Before(advanced) {
+			continue // the program printed this one before the call to Advance
 		}
 		diff := time.Until(ts)
 		if diff < wantAdv-tolerance || diff > wantAdv+tolerance {
@@ -1602,6 +1608,7 @@ func TestSessionAdvance(t *testing.T) {
 	if err := s.Advance(time.Hour); err != nil {
 		t.Fatalf("Session.Advance (advancing): %v", err)
 	}
+	advanced := time.Now()
 	const (
 		want      = base + time.Hour
 		tolerance = 10 * time.Second
@@ -1612,6 +1619,9 @@ func TestSessionAdvance(t *testing.T) {
 		ts, ok := parseFaketimeTimestamp(sc.Text())
 		if !ok {
 			continue
+		}
+		if ts.Add(-base).Before(advanced) {
+			continue // the program printed this one before the call to Advance
 		}
 		diff := time.Until(ts)
 		if diff < want-tolerance || diff > want+tolerance {
