@@ -1,0 +1,132 @@
+//go:build linux && (amd64 || arm64)
+
+package faketime
+
+import (
+	"os/exec"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// stopModes are the ways a session can hold a program.
+var stopModes = map[string][]SessionOption{
+	"vdso":        nil,
+	"tracking":    {WithTracking()},
+	"main thread": {WithMainThreadTracking()},
+	"preload":     {WithMode(ModePreload)},
+}
+
+// startShell starts a shell script in the session and waits until it says "ready".
+func startShell(t *testing.T, s *Session, script string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", script)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() }) //nolint:errcheck
+	if _, err := out.Read(make([]byte, 100)); err != nil {
+		t.Fatalf("waiting for the program: %v", err)
+	}
+	return cmd
+}
+
+func isRunning(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func TestSessionStop(t *testing.T) {
+	for name, opts := range stopModes {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(24*time.Hour), opts...)
+			defer s.Close() //nolint:errcheck
+			// Exits with a status of its own, which shows that the signal arrived.
+			cmd := startShell(t, s, `trap "exit 7" TERM; echo ready; while :; do sleep 0.01; done`)
+			pid := cmd.Process.Pid
+
+			if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			if isRunning(pid) {
+				t.Error("the program is still running")
+			}
+			if ws, err := s.WaitPID(pid); err != nil || ws.ExitStatus() != 7 {
+				t.Errorf("WaitPID = %v, %v, want exit status 7", ws.ExitStatus(), err)
+			}
+			if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+				t.Errorf("a second Stop: %v", err)
+			}
+			s.Prune()
+			if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+				t.Errorf("Stop after Prune: %v", err)
+			}
+		})
+	}
+}
+
+func TestSessionStopAfterClose(t *testing.T) {
+	for name, opts := range stopModes {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(24*time.Hour), opts...)
+			cmd := startShell(t, s, `echo ready; exec sleep 60`)
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if isRunning(cmd.Process.Pid) {
+				t.Error("the program is still running")
+			}
+		})
+	}
+}
+
+func TestSessionStopKills(t *testing.T) {
+	defer func(d time.Duration) { stopTimeout = d }(stopTimeout)
+	stopTimeout = 300 * time.Millisecond
+	for name, opts := range stopModes {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(24*time.Hour), opts...)
+			defer s.Close() //nolint:errcheck
+			cmd := startShell(t, s, `trap "" TERM; echo ready; while :; do sleep 0.01; done`)
+			err := s.Stop(cmd, syscall.SIGTERM)
+			if err == nil || !strings.Contains(err.Error(), "was killed") {
+				t.Errorf("Stop = %v, want an error that says it was killed", err)
+			}
+			if isRunning(cmd.Process.Pid) {
+				t.Error("the program is still running")
+			}
+		})
+	}
+}
+
+func TestSessionStopOtherPrograms(t *testing.T) {
+	s := NewSession(time.Now())
+	defer s.Close() //nolint:errcheck
+	if err := s.Stop(nil, syscall.SIGTERM); err != nil {
+		t.Errorf("no cmd: %v", err)
+	}
+	if err := s.Stop(exec.Command("true"), syscall.SIGTERM); err != nil {
+		t.Errorf("a cmd that was never started: %v", err)
+	}
+	other := exec.Command("sleep", "60")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		other.Process.Kill() //nolint:errcheck
+		other.Wait()         //nolint:errcheck
+	}()
+	if err := s.Stop(other, syscall.SIGTERM); err == nil {
+		t.Error("Stop accepted a program that the session did not start")
+	}
+	if !isRunning(other.Process.Pid) {
+		t.Error("Stop signalled a program that the session did not start")
+	}
+}

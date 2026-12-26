@@ -101,23 +101,11 @@ func (s *stack) startService() error {
 
 func (s *stack) stop() error {
 	return errors.Join(
-		s.end(s.service, syscall.SIGKILL),
-		s.end(s.database, syscall.SIGQUIT), // PostgreSQL's quick way out
+		s.session.Stop(s.service, syscall.SIGKILL),
+		s.session.Stop(s.database, syscall.SIGQUIT), // PostgreSQL's quick way out
 		s.session.Close(),
 		os.RemoveAll(s.dir),
 	)
-}
-
-// end stops a program of the session.
-func (s *stack) end(cmd *exec.Cmd, sig os.Signal) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	if err := cmd.Process.Signal(sig); err != nil {
-		return err
-	}
-	_, err := s.session.WaitPID(cmd.Process.Pid)
-	return err
 }
 
 var (

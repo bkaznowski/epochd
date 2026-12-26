@@ -11,6 +11,7 @@ package faketime
 import (
 	"errors"
 	"log/slog"
+	"os"
 	"os/exec"
 	"syscall"
 	"testing"
@@ -233,6 +234,9 @@ func (s *Session) Advance(_ time.Duration) error { return errNotSupported }
 // platform. The status type is syscall.WaitStatus here and unix.WaitStatus on
 // Linux; both have the same methods (Exited, ExitStatus, Signaled, ...).
 func (s *Session) WaitPID(_ int) (ws syscall.WaitStatus, err error) { return ws, errNotSupported }
+
+// Stop stops a program that the session started. It is not supported on this platform.
+func (s *Session) Stop(_ *exec.Cmd, _ os.Signal) error { return errNotSupported }
 
 // Wait waits for the tracked process to exit. It is not supported on this
 // platform; see Session.WaitPID for the status type.

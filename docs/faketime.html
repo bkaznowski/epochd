@@ -69,6 +69,7 @@ if err := s.Start(worker); err != nil {
 
 s.Advance(time.Hour) // both move together</code></pre>
 <p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. A tracked program cannot be paused with <code>SIGSTOP</code> or have a debugger attached. Without tracking, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
+<p>To stop a program, call <code>s.Stop(cmd, syscall.SIGTERM)</code>. It waits until the program has exited, and kills it if that takes more than 10 seconds. Do not use <code>cmd.Wait()</code> for a tracked program, as the signal can get lost.</p>
 
 <h2 id="skew">Clocks that disagree</h2>
 <p>The clocks of real servers can be some seconds apart. That can break login tokens, locks and the order of events, and is hard to see on one machine, where every program shares a clock. Give each service a <code>Handle</code> of its own, instead of one <code>Session</code>:</p>

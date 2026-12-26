@@ -105,7 +105,7 @@ func exportedAPI(t *testing.T, files ...string) map[string]string {
 }
 
 func TestStubHasTheSameAPIAsTheLinuxImplementation(t *testing.T) {
-	real := exportedAPI(t, "faketime.go", "testing.go")
+	real := exportedAPI(t, "faketime.go", "stop.go", "testing.go")
 	stub := exportedAPI(t, "faketime_stub.go")
 
 	// The wait status type is the one deliberate difference: golang.org/x/sys/unix
