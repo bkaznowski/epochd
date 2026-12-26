@@ -46,6 +46,7 @@ faketimectl scan --within=2y -- go test ./...        # no error for later failur
 <li>With <code>go test</code>, tests that already fail today are listed and left out, and the rest are scanned. If it is not clear which test is to blame, or with <code>--quick</code>, the whole package is left out. Any other command has to work today.</li>
 <li>If a date fails, <code>scan</code> runs the command again there and at today’s date. If it then works there, or fails today too, the failure is marked <code>flaky</code> and does not count.</li>
 <li>For the rest, it looks for the day the failure starts, by halving the days in between: about 15 more runs for a date ten years away. With <code>go test</code>, those runs skip the packages that did not fail. If the result changes back and forth, it finds one of the changes, not always the first. <code>--quick</code> leaves out all these extra runs.</li>
+<li>The report ends with a list of the time bombs, soonest first. With <code>go test</code>, it names each test and the first line of its message. If several tests in a package fail from different days, it finds the first of those days, and lists the other tests by the date they were seen to fail at.</li>
 <li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
 <li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
 </ul>
@@ -64,7 +65,7 @@ TZ=Asia/Kathmandu go test -count=1 ./...     # not a whole number of hours from 
 <p>Leaving out tests that fail today only works with <code>go test</code>. With other tools, skip them with the tool’s own option, such as <code>pytest --deselect</code>.</p>
 
 <h3 id="action">Every night, on GitHub</h3>
-<p>The GitHub Action runs a scan, puts the report in the job’s summary, and fails the job if it finds a time bomb. It needs a Linux runner, on x86-64 or arm64.</p>
+<p>The GitHub Action runs a scan, puts a table of what fails and when in the job’s summary, with the full report below it, and fails the job if it finds a time bomb. It needs a Linux runner, on x86-64 or arm64.</p>
 <pre><code class="yaml">name: Time bombs
 on:
   schedule:

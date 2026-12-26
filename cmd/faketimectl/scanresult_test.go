@@ -1,0 +1,138 @@
+//go:build linux
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The report ends with which test fails, when and why, and the GitHub Action gets the same.
+func TestScanEndsWithEachTimeBomb(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	github := t.TempDir()
+	t.Setenv(scanGitHubEnv, github)
+	y := time.Now().UTC().Year()
+	dir := goModule(t, map[string]string{
+		"bomb": fmt.Sprintf(`if now.Year() >= %d { t.Error("50%% <b>|") }`, y+2),
+		"far":  fmt.Sprintf(`if now.Year() >= %d { panic("far away") }`, y+8),
+		"once": fmt.Sprintf(`if now.Format(time.DateOnly) == "%d-07-19" { t.Error("one day") }`, y+1),
+		"fine": ``,
+	})
+	second := fmt.Sprintf(`package bomb
+import ("testing"; "time")
+func TestSecond(t *testing.T) { if time.Now().Year() >= %d { t.Error("a year later") } }
+`, y+3)
+	if err := os.WriteFile(filepath.Join(dir, "bomb", "second_test.go"), []byte(second), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, exit, err := runScan(t, "--within=5y", fmt.Sprintf("--at=%d-07-19", y+1), fmt.Sprintf("--at=%d-01-15", y+10), "--", "go", "-C", dir, "test", "./...")
+	if err != nil || exit != 1 {
+		t.Errorf("exit %d, %v", exit, err)
+	}
+	_, report, _ = strings.Cut(report, "\nTime bombs")
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(github, name))
+		if err != nil {
+			t.Error(err)
+		}
+		return string(b)
+	}
+	for name, c := range map[string]struct {
+		got  string
+		want []string // in this order
+	}{
+		"report": {report, []string{
+			fmt.Sprintf("Fails on 19 July %d, in ", y+1), ", works again a day later\n    " + dir + "/once\n      Test\n        x_test.go:", ": one day\n",
+			fmt.Sprintf("Fails from 1 January %d, in ", y+2), "    " + dir + "/bomb\n      Test\n        x_test.go:", ": 50% <b>|\n",
+			fmt.Sprintf("Fails from 1 January %d, in ", y+8), " (later than --within, so no error)\n    " + dir + "/far\n      Test\n        panic: far away",
+			fmt.Sprintf("Fails by 15 January %d, in ", y+10), "not the first in its package", dir + "/bomb\n      TestSecond\n",
+		}},
+		"annotations": {read("annotations"), []string{
+			fmt.Sprintf("near\tTest in %s/once fails on 19 July %d, in ", dir, y+1),
+			fmt.Sprintf("near\tTest in %s/bomb fails from 1 January %d, in ", dir, y+2), ": 50%25 <b>|\n",
+			fmt.Sprintf("later\tTest in %s/far fails from 1 January %d, in ", dir, y+8),
+			fmt.Sprintf("near\tTestSecond in %s/bomb fails by 15 January %d, in ", dir, y+10),
+		}},
+		"summary": {read("summary.md"), []string{
+			"### ❌ 3 time bombs, and 1 later\n",
+			"| ❌ | **on 19 July ", "/once</code> | <code>Test</code> |",
+			"| ❌ | **from 1 January ", ": 50% &lt;b&gt;&#124;</code> |\n",
+			"| ⚠️ | **from 1 January ", "panic: far away",
+			"| ❌ fails | 19 July ",
+		}},
+	} {
+		rest := c.got
+		for _, want := range c.want {
+			_, after, ok := strings.Cut(rest, want)
+			if !ok {
+				t.Errorf("the %s lacks %q, or has it in the wrong place:\n%s", name, want, c.got)
+				break
+			}
+			rest = after
+		}
+		if strings.Contains(c.got, "/fine") {
+			t.Errorf("the %s names a package that works:\n%s", name, c.got)
+		}
+	}
+}
+
+// Without go test, the tests are not known, so the page shows what the command printed.
+func TestScanSummaryOfAnotherCommand(t *testing.T) {
+	github := t.TempDir()
+	t.Setenv(scanGitHubEnv, github)
+	y := time.Now().Year()
+	report, exit, err := runScan(t, fmt.Sprintf("--at=%d-05-01", y+2), "--", "sh", "-c", fmt.Sprintf(`test "$(date +%%Y)" -lt %d || { echo "a < b"; exit 1; }`, y+1))
+	if err != nil || exit != 1 {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+	b, err := os.ReadFile(filepath.Join(github, "summary.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"### ❌ 1 time bomb\n", "| | Fails |\n", fmt.Sprintf("| ❌ | **from 1 January %d**, in ", y+1), "<pre>\na &lt; b\n</pre>"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("the summary lacks %q:\n%s", want, b)
+		}
+	}
+}
+
+func TestAway(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		t    time.Time
+		want string
+	}{
+		{now.Add(-time.Hour), "in the past"},
+		{now.AddDate(0, 0, 1), "in 1 day"},
+		{now.AddDate(0, 0, 45), "in 45 days"},
+		{now.AddDate(0, 3, 5), "in 3 months"},
+		{now.AddDate(2, 1, 0), "in 2 years"},
+	} {
+		if got := away(now, c.t); got != c.want {
+			t.Errorf("away(%s) = %q, want %q", c.t.Format(time.DateOnly), got, c.want)
+		}
+	}
+}
+
+func TestFailedIn(t *testing.T) {
+	got := failedIn(map[string]string{"/a": `=== RUN   TestOne
+--- FAIL: TestOne (0.00s)
+    --- FAIL: TestOne/sub (0.00s)
+        a_test.go:3: first
+        a_test.go:4: second
+--- FAIL: TestTwo (0.00s)
+panic: boom
+    b_test.go:9: not from the test
+FAIL
+`, "/b": "--- FAIL: TestOther (0.00s)\n"}, []string{"/a"})
+	want := []scanFailed{{"/a", "TestOne", "a_test.go:3: first"}, {"/a", "TestTwo", "panic: boom"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

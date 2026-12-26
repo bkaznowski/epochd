@@ -314,29 +314,34 @@ func count(n int, what string) string {
 // confirm runs a command that failed at t again, at t and at today's date. The date is
 // only to blame if it fails there and works here. It returns the packages this holds
 // for, nil if they are unknown.
-func (s *scanner) confirm(ctx context.Context, t time.Time, dirs []string) (confirmed bool, bad []string, err error) {
+func (s *scanner) confirm(ctx context.Context, t time.Time, dirs []string) (confirmed bool, bad []string, tests []scanFailed, err error) {
+	s.record = true // for the names of the tests
 	ok, bad, _, err := s.runAt(ctx, t, dirs)
+	s.record = false
 	if err != nil || ok {
-		return false, nil, err
+		return false, nil, nil, err
 	}
+	tests = failedIn(s.outputs(), bad)
 	ok, today, _, err := s.runAt(ctx, time.Now(), bad)
 	if err != nil {
-		return false, nil, err
+		return false, nil, nil, err
 	}
 	if ok {
-		return true, bad, nil
+		return true, bad, tests, nil
 	}
 	if len(today) == 0 {
-		return false, nil, nil
+		return false, nil, nil, nil
 	}
 	bad = slices.DeleteFunc(bad, func(d string) bool { return slices.Contains(today, d) })
-	return len(bad) > 0, bad, nil
+	tests = slices.DeleteFunc(tests, func(t scanFailed) bool { return slices.Contains(today, t.dir) })
+	return len(bad) > 0, bad, tests, nil
 }
 
 // scanFailure is a date the command fails at, and the packages to blame, if known.
 type scanFailure struct {
-	date scanDate
-	dirs []string
+	date  scanDate
+	dirs  []string
+	tests []scanFailed // if known
 }
 
 // scanPass is a time the command works at: all of it, or only the packages in dirs.
@@ -359,6 +364,7 @@ type scanStart struct {
 	works, fails time.Time
 	worksAgain   bool // a day later
 	dirs         []string
+	tests        []scanFailed // that fail on the first day, if known
 }
 
 var errUnsteady = errors.New("the command does not give the same result twice at the same date")
@@ -400,7 +406,9 @@ func (s *scanner) findStart(ctx context.Context, works, fails time.Time, dirs []
 		at   time.Time
 		want bool
 	}{{found.works, true}, {found.fails, false}} {
+		s.record = !c.want // for the names of the tests
 		ok, failed, _, err := s.runAt(ctx, c.at, dirs)
+		s.record = false
 		if err != nil {
 			return scanStart{}, err
 		}
@@ -409,6 +417,7 @@ func (s *scanner) findStart(ctx context.Context, works, fails time.Time, dirs []
 		}
 		if !ok && len(failed) > 0 {
 			found.dirs = failed // the others start later
+			found.tests = failedIn(s.outputs(), failed)
 		}
 	}
 	var err error
@@ -435,6 +444,7 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 		if works.IsZero() {
 			fmt.Fprintf(stdout, "it is in the past, so there is no earlier day to compare with\n")
 			near++
+			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, note: "with no earlier day to compare with"})
 			continue
 		}
 		if k := slices.IndexFunc(found, func(e scanStart) bool {
@@ -447,6 +457,7 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 		if errors.Is(err, errUnsteady) {
 			fmt.Fprintf(stdout, "not found: %v\n", err)
 			near++
+			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, note: "or earlier: the result changes from run to run"})
 			continue
 		}
 		if err != nil {
@@ -466,13 +477,16 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 		} else {
 			near++
 		}
+		s.findings = append(s.findings, scanFinding{
+			fails: start.fails, works: start.works, once: start.worksAgain, late: s.late(start.fails), dirs: start.dirs, tests: start.tests,
+		})
 		fmt.Fprintf(stdout, "works at %s, fails at %s%s\n", start.works.Format(layout), start.fails.Format(layout), more)
 		for _, d := range start.dirs {
 			fmt.Fprintf(stdout, "  %-15s   in %s\n", "", relative(d))
 		}
 		later := slices.DeleteFunc(slices.Clone(f.dirs), func(d string) bool { return slices.Contains(start.dirs, d) })
 		if len(later) > 0 {
-			failures = slices.Insert(failures, i+1, scanFailure{f.date, later})
+			failures = slices.Insert(failures, i+1, scanFailure{f.date, later, nil})
 		}
 	}
 	return near, nil

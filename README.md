@@ -86,14 +86,9 @@ jobs:
 
 The report is in the job's summary. This is part of one:
 
-```
-FAIL   year-2038       2038-01-20 12:00  past the limit of 32-bit time (0.5s)
-       | --- FAIL: TestLicenseIsValid (0.00s)
-       |     license_test.go:11: the test license expired on 14 March 2028
-
-Looking for the day it starts to fail:
-  year-2038       works at 2028-03-13 12:00, fails at 2028-03-14 12:00
-```
+| | Fails | Package | Test | Message |
+|---|---|---|---|---|
+| ❌ | **from 14 March 2028**, in 14 months | `./license` | `TestLicenseIsValid` | `license_test.go:11: the test license expired on 14 March 2028` |
 
 It needs a Linux runner, and works with other languages too, such as `command: npm test`.
 [All settings](https://bkaznowski.github.io/epochd/cli.html#action) ·

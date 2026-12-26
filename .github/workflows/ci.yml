@@ -487,6 +487,20 @@ jobs:
           echo "$GOT"
           [ "$GOT" = "failure true, success true, success true, success false" ]
 
+      # A step cannot read the summary of another one, so run the script by itself.
+      - name: Check the summary and the messages
+        env:
+          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+          SCAN_COMMAND: go test ./...
+          SCAN_AT: "2031-01-01"
+          SCAN_FAIL: "false"
+        run: |
+          script=$PWD/scripts/scan-action.sh
+          cd "$RUNNER_TEMP/bomb"
+          GITHUB_STEP_SUMMARY=$RUNNER_TEMP/summary GITHUB_OUTPUT= bash "$script" | tee "$RUNNER_TEMP/log"
+          grep -F '::warning title=Time bomb::TestBomb in . fails from 15 February 2030, in ' "$RUNNER_TEMP/log"
+          grep -E '^\| ❌ \| \*\*from 15 February 2030\*\*, .*TestBomb.*: expired<' "$RUNNER_TEMP/summary"
+
   # On a pull request the images are only built, to show they still build. That has no
   # need to wait for the tests, so it runs alongside them. It reads the layer cache that
   # main writes but writes none itself: a cache entry per pull request filled the

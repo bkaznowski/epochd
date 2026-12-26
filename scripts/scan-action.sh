@@ -55,6 +55,8 @@ command=${SCAN_COMMAND%"${SCAN_COMMAND##*[![:space:]]}"}
 [[ "$command" != *$'\n'* ]] || error "the command input must be one line. To run several commands, use a script"
 fail=${SCAN_FAIL:-true}
 unset "${!SCAN_@}" # the command does not need them
+mkdir "$tmp/github"
+export FAKETIMECTL_SCAN_GITHUB=$tmp/github # see scanresult.go; a faketimectl before v0.22.0 ignores it
 
 # The shell splits the command into words, so quotes in it work.
 status=0
@@ -62,10 +64,17 @@ bash -c 'bin=$1; shift; exec "$bin" scan "$@" -- '"$command" scan "$bin" "${flag
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    echo "### Time bomb scan"
+    if [ -s "$tmp/github/summary.md" ]; then
+      cat "$tmp/github/summary.md"
+    else
+      echo "### Time bomb scan"
+    fi
+    echo "<details$([ -s "$tmp/github/summary.md" ] || echo " open")><summary>Full report</summary>"
     echo "<pre>"
     head -c 500000 "$tmp/report" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
     echo "</pre>"
+    echo "</details>"
+    echo ""
   } >>"$GITHUB_STEP_SUMMARY"
 fi
 
@@ -82,6 +91,15 @@ fi
 if [ "$found" = true ]; then
   level=error
   [ "$fail" != false ] && [ "$status" != 0 ] || level=warning
+  if [ -s "$tmp/github/annotations" ]; then
+    while IFS=$'\t' read -r when message; do
+      [ "$when" = near ] && kind=$level || kind=warning
+      echo "::$kind title=Time bomb::$message"
+    done <"$tmp/github/annotations"
+    [ "$fail" = false ] || exit "$status"
+    exit 0
+  fi
+  # From here on, for a faketimectl without those files.
   starts=$(sed -nE 's/^  \S+ +(works at .*, fails at .*)$/\1/p' "$tmp/report")
   if [ -n "$starts" ]; then
     while read -r line; do
