@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -55,9 +56,7 @@ func startStack() (*stack, error) {
 }
 
 func (s *stack) stop() error {
-	s.service.Process.Kill() //nolint:errcheck
-	s.service.Wait()         //nolint:errcheck
-	return s.session.Close()
+	return errors.Join(s.session.Stop(s.service, os.Kill), s.session.Close())
 }
 
 func (s *stack) startTrial(t *testing.T, user string, length time.Duration) {

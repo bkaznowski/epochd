@@ -1,0 +1,90 @@
+//go:build linux && (amd64 || arm64)
+
+package faketime
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"syscall"
+	"time"
+)
+
+// stopTimeout is how long Stop waits for a program before it kills it.
+var stopTimeout = 10 * time.Second
+
+// Stop sends sig to a program that this session started, and waits for it to exit. It
+// works whether or not the session tracks the program. With tracking, signalling the
+// program and then calling cmd.Wait does not: that can swallow the signal, so that the
+// program is never told to stop.
+//
+// The program's exit status is not an error, as it was asked to stop. Use WaitPID to get it,
+// before or after. A program that is still running after 10 seconds is killed, and then
+// Stop returns an error.
+//
+// Stop returns nil for a program that has exited already, and for a cmd that is nil or was
+// never started, so cleanup code can call it for everything it may have started. It can be
+// called before or after Close, but not at the same time. It stops only the program itself,
+// and not the ones that the program started.
+func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	pid := cmd.Process.Pid
+	s.mu.Lock()
+	var ct *ChildTracker
+	for _, t := range s.trackers {
+		if t.parentPID == pid {
+			ct = t
+		}
+	}
+	_, waited := s.cmdWaiters[pid]
+	ours := ct != nil || waited || s.cmds[pid] == cmd
+	s.mu.Unlock()
+	if !ours {
+		// The session forgets a tracked program some time after it has exited.
+		if errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+			return nil
+		}
+		return fmt.Errorf("faketime: Session.Stop: pid %d was not started by this session", pid)
+	}
+
+	if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("faketime: Session.Stop: pid %d: %w", pid, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.waitStopped(cmd, ct) }()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(stopTimeout):
+	}
+	cmd.Process.Kill() //nolint:errcheck
+	err := fmt.Errorf("faketime: Session.Stop: pid %d was still running %v after %v, and was killed", pid, stopTimeout, sig)
+	select {
+	case e := <-done:
+		return errors.Join(err, e)
+	case <-time.After(stopTimeout):
+		return fmt.Errorf("faketime: Session.Stop: pid %d has not finished %v after %v and SIGKILL (does something else still hold its output open?)", pid, 2*stopTimeout, sig)
+	}
+}
+
+// waitStopped waits for cmd to exit. ct is its tracker, if it has one.
+func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
+	if ct == nil {
+		_, err := s.WaitPID(cmd.Process.Pid)
+		return err
+	}
+	if _, err := ct.Wait(); err == nil {
+		return nil
+	}
+	// The tracker was closed while the program ran, and has let go of it. So now it is an
+	// ordinary child process.
+	ct.wg.Wait()
+	if err := cmd.Wait(); cmd.ProcessState == nil && !errors.Is(err, syscall.ECHILD) {
+		return err
+	}
+	return nil
+}

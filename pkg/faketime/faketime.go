@@ -774,7 +774,8 @@ func (s *Session) effectiveTarget() time.Time {
 // Use Session.WaitPID(cmd.Process.Pid), not cmd.Wait(), to learn when cmd
 // exits — it works the same way whether or not cmd ends up tracked, so
 // callers don't need to know or care which applies; see WaitPID's doc
-// comment for why calling cmd.Wait() directly should be avoided.
+// comment for why calling cmd.Wait() directly should be avoided. Use Session.Stop
+// to stop cmd.
 //
 // WaitPID is only required for a process the session tracks (WithTracking),
 // because the tracker also waits on it. For any other process, including every
