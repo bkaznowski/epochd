@@ -4,12 +4,12 @@ module github.com/bkaznowski/epochd/pkg/faketime/examples/postgres
 go 1.26.0
 
 require (
-	github.com/bkaznowski/epochd/pkg/faketime v0.20.0
+	github.com/bkaznowski/epochd/pkg/faketime v0.21.0
 	github.com/lib/pq v1.12.3
 )
 
 require (
-	github.com/bkaznowski/epochd v0.20.0 // indirect
+	github.com/bkaznowski/epochd v0.21.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
 
