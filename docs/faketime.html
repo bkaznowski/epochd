@@ -111,7 +111,7 @@ clock, err = sharedclock.New(session)</code></pre>
 <li><strong>Use a high <code>-parallel</code></strong>, such as <code>go test -parallel=50</code>. Only tests that are running can share a date, and waiting costs nothing. In one trial with PostgreSQL, 24 tests over four dates took 7.3 seconds one by one, 6.5 with <code>-parallel=4</code> and 3.0 with <code>-parallel=24</code>. Tests that all use different dates still run one after another.</li>
 <li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and join again after it.</li>
 </ul>
-<p>The <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/session_test.go">complete example</a> runs such tests on one service and one PostgreSQL database.</p>
+<p>The <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/parallel/session_test.go">complete example</a> runs such tests on one service and one PostgreSQL database.</p>
 
 <h3 id="pool">A session for each running test</h3>
 <p><code>startStack</code> starts your programs in a new <code>Session</code>. Copies start when first needed, and are used again:</p>
@@ -132,6 +132,7 @@ func TestTrialExpires(t *testing.T) {
 <h2 id="modes">vDSO and preload modes</h2>
 <p>There are two ways to fake the clock. The default works on any binary; the other needs no <code>ptrace</code>.</p>
 <div class="table"><table><thead><tr><th></th><th>vDSO (default)</th><th>Preload</th></tr></thead><tbody><tr><td>How</td><td><code>ptrace</code> and a patched vDSO</td><td>An <code>LD_PRELOAD</code> library</td></tr><tr><td>Works on</td><td>Any binary, including Go and static</td><td>Dynamically linked, non-Go binaries (glibc and musl)</td></tr><tr><td>Child processes</td><td>With <code>WithTracking()</code></td><td>Inherit it through the environment</td></tr><tr><td>Absolute deadlines</td><td>Not translated</td><td>Mostly translated</td></tr></tbody></table></div>
+<p>PostgreSQL works in either mode. It starts a process for each connection: <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/preload_test.go">in preload mode</a> those are covered already, and <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/vdso_test.go">in vDSO mode</a> the session needs <code>WithTracking()</code>.</p>
 <p>Let a session choose for each program:</p>
 <pre><code class="go">s := faketime.NewSession(target, faketime.WithAutoMode())</code></pre>
 <p><code>WithAutoMode</code> uses preload only for a binary it can tell is dynamically linked and not Go. <code>WithAutoModeLenient</code> prefers preload unless it is known not to work, which suits launchers such as Python <code>.pex</code> files. You can also pick per program with <code>Session.StartMode</code> or <code>WithModeFilter</code>.</p>

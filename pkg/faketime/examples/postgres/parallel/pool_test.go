@@ -1,6 +1,6 @@
 //go:build linux && (amd64 || arm64)
 
-package main
+package parallel
 
 import (
 	"fmt"
@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/pkg/faketime/experimental/stackpool"
 )
 
 const day = 24 * time.Hour
@@ -20,7 +22,9 @@ var trials atomic.Int64
 // every name is used only once, even with -count.
 func newName() string { return fmt.Sprintf("trial%d", trials.Add(1)) }
 
-// Here each running test has a copy of the service and database to itself.
+// Each running test borrows one of up to four copies of the service and its database.
+var stacks = &stackpool.Pool[*stack]{Size: 4, Start: startStack, Stop: (*stack).stop}
+
 func TestTrialExpires(t *testing.T) {
 	for _, days := range []int{3, 7, 14, 30, 60, 90, 180, 365} {
 		t.Run(fmt.Sprintf("%d days", days), func(t *testing.T) {
