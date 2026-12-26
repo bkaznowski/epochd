@@ -16,15 +16,11 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/faketime"
-	"github.com/bkaznowski/epochd/pkg/faketime/experimental/stackpool"
 )
-
-// For the tests in main_test.go: each running test borrows one of up to four copies of the service and its database.
-var stacks = &stackpool.Pool[*stack]{Size: 4, Start: startStack, Stop: (*stack).stop}
 
 var start = time.Date(2030, 6, 1, 12, 0, 0, 0, time.UTC)
 
-// stack is one copy of the service and its database, on one clock.
+// stack is the service and its database, on one clock.
 type stack struct {
 	session  *faketime.Session
 	url      string
@@ -33,71 +29,86 @@ type stack struct {
 	service  *exec.Cmd
 }
 
-func startStack() (_ *stack, err error) {
-	s := &stack{session: faketime.NewSession(start)}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, s.stop())
-		}
-	}()
-
-	// Not t.TempDir: a copy outlives the test that started it.
-	if s.dir, err = os.MkdirTemp("", "trials-"); err != nil {
-		return nil, err
+// newStack makes an empty database, on the real clock, and starts nothing yet.
+func newStack(t *testing.T, session *faketime.Session) *stack {
+	t.Helper()
+	s := &stack{session: session}
+	var err error
+	if s.dir, err = os.MkdirTemp("", "trials-"); err != nil { // short, as the path of a socket has to be
+		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := s.stop(); err != nil {
+			t.Error(err)
+		}
+	})
 	if os.Geteuid() == 0 {
 		if err := os.Chown(s.dir, nobody, nobody); err != nil {
-			return nil, err
+			t.Fatal(err)
 		}
 	}
-	data := filepath.Join(s.dir, "data")
-	if out, err := s.postgres("initdb", "-D", data, "-U", "postgres", "-A", "trust", "--no-sync").CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("initdb: %w\n%s", err, out)
+	if out, err := s.postgres("initdb", "-D", "data", "-U", "postgres", "-A", "trust", "--no-sync").CombinedOutput(); err != nil {
+		t.Fatalf("initdb: %v\n%s", err, out)
 	}
+	return s
+}
 
-	// PostgreSQL starts a process for each connection. In preload mode those are on the
-	// fake clock too. It listens only on a socket in dir, so copies cannot clash.
-	s.database = s.postgres("postgres", "-D", data, "-k", s.dir, "-c", "listen_addresses=", "-c", "fsync=off")
-	if err := s.session.StartMode(s.database, faketime.ModePreload); err != nil {
-		return nil, fmt.Errorf("starting postgres: %w", err)
+// startDatabase starts PostgreSQL in the session and waits until it is ready. It listens
+// only on a socket in dir.
+func (s *stack) startDatabase(mode faketime.Mode) error {
+	s.database = s.postgres("postgres", "-D", "data", "-k", s.dir, "-c", "listen_addresses=", "-c", "fsync=off")
+	if err := s.session.StartMode(s.database, mode); err != nil {
+		return fmt.Errorf("starting postgres: %w", err)
 	}
 	for tries := 0; s.postgres("pg_isready", "-h", s.dir).Run() != nil; tries++ {
 		if tries == 300 {
-			return nil, errors.New("postgres was not ready after 30 seconds")
+			return errors.New("postgres was not ready after 30 seconds")
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	return nil
+}
 
-	// The service picks a free port and prints it.
+// startService starts the service in the session. It picks a free port and prints it.
+func (s *stack) startService(mode faketime.Mode) error {
 	s.service = exec.Command(serviceBin)
 	s.service.Env = append(os.Environ(), "DATABASE=host="+s.dir+" user=postgres sslmode=disable")
 	s.service.Stderr = os.Stderr
 	out, err := s.service.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := s.session.StartMode(s.service, faketime.ModeVDSO); err != nil {
-		return nil, fmt.Errorf("starting the service: %w", err)
+	if err := s.session.StartMode(s.service, mode); err != nil {
+		return fmt.Errorf("starting the service: %w", err)
 	}
 	addr, err := bufio.NewReader(out).ReadString('\n')
 	if err != nil {
-		return nil, fmt.Errorf("the service did not say where it listens: %w", err)
+		return fmt.Errorf("the service did not say where it listens: %w", err)
 	}
 	s.url = "http://" + strings.TrimSpace(addr)
-	return s, nil
+	return nil
 }
 
 func (s *stack) stop() error {
-	end(s.service, syscall.SIGKILL)
-	end(s.database, syscall.SIGQUIT) // PostgreSQL's quick way out
-	return errors.Join(s.session.Close(), os.RemoveAll(s.dir))
+	return errors.Join(
+		s.end(s.service, syscall.SIGKILL),
+		s.end(s.database, syscall.SIGQUIT), // PostgreSQL's quick way out
+		s.session.Close(),
+		os.RemoveAll(s.dir),
+	)
 }
 
-func end(cmd *exec.Cmd, sig os.Signal) {
-	if cmd != nil && cmd.Process != nil {
-		cmd.Process.Signal(sig)
-		cmd.Wait()
+// end stops a program of the session. It uses WaitPID because cmd.Wait does not work for
+// a program that the session tracks: it can return early, and the signal can get lost.
+func (s *stack) end(cmd *exec.Cmd, sig os.Signal) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
 	}
+	if err := cmd.Process.Signal(sig); err != nil {
+		return err
+	}
+	_, err := s.session.WaitPID(cmd.Process.Pid)
+	return err
 }
 
 var (
@@ -123,18 +134,7 @@ func TestMain(m *testing.M) {
 			log.Printf("go build: %v\n%s", err, out)
 			return 1
 		}
-		if err := startOne(); err != nil {
-			log.Print(err)
-			return 1
-		}
-		code := m.Run()
-		if err := one.stop(); err != nil {
-			log.Print(err)
-		}
-		if err := stacks.Close(); err != nil {
-			log.Print(err)
-		}
-		return code
+		return m.Run()
 	}())
 }
 

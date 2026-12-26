@@ -11,7 +11,8 @@ Linux on x86-64 or arm64, but no root and no cluster.
 | Daily scheduled job | [`dailyjob`](../pkg/faketime/examples/dailyjob) | Crossing midnight, and skipping a day without waiting for it |
 | Clocks that disagree | [`clockskew`](../pkg/faketime/examples/clockskew) | Two services 30 seconds apart: a new token is "not valid yet", unless the checker allows for it |
 | Tests in parallel | [`parallel`](../pkg/faketime/examples/parallel) | Running tests that move the clock at the same time, on one shared session or with a pool of them (experimental) |
-| A service and its database | [`postgres`](../pkg/faketime/examples/postgres) | Keeping a service and PostgreSQL on one fake clock, and running tests with different dates in parallel on that one session. Needs PostgreSQL installed |
+| A service and its database | [`postgres`](../pkg/faketime/examples/postgres) | Keeping a service and PostgreSQL on one fake clock: start with `preload_test.go`, or `vdso_test.go` to do it without `LD_PRELOAD`. Needs PostgreSQL installed |
+| Database tests in parallel | [`postgres/parallel`](../pkg/faketime/examples/postgres/parallel) | The same, with tests that need different dates running at the same time (experimental) |
 | Token expiry | [`tokenexpiry`](../pkg/faketime/examples/tokenexpiry) | Expiring a token, and why a monotonic deadline does not expire |
 
 ```bash
@@ -23,7 +24,7 @@ go test ./examples/... -v
 
 ```bash
 cd pkg/faketime/examples/postgres
-go test -v
+go test ./... -v
 ```
 
 ## Command line
