@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -553,5 +554,21 @@ func TestConfigRefusesToStartOpen(t *testing.T) {
 				t.Errorf("serverOptions error = %v, want error: %v", err, c.wantErr)
 			}
 		})
+	}
+}
+
+// When no process can be given the clock, the error names the first one and why.
+func TestInjectSaysWhyEveryProcessRefused(t *testing.T) {
+	inj := newFakeInjector()
+	inj.setContainer(testContainer, 11, 12)
+	inj.injectErr[11] = errors.New("operation not permitted")
+	inj.injectErr[12] = errors.New("no such process")
+	c, _ := startServerWith(t, inj)
+
+	_, err := c.Inject(context.Background(), &agentpb.InjectRequest{
+		ContainerId: testContainer, TargetTime: timestamppb.New(time.Unix(2_000_000_000, 0)),
+	})
+	if err == nil || !strings.Contains(err.Error(), "pid 11: operation not permitted") {
+		t.Errorf("err = %v, want what pid 11 said", err)
 	}
 }

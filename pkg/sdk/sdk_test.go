@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -899,5 +900,16 @@ func TestWithTimeStillDeletesAfterTheContextIsCancelled(t *testing.T) {
 	}
 	if deleted.Load() != 1 {
 		t.Errorf("DELETE requests = %d, want 1: the cleanup was lost with the cancelled context", deleted.Load())
+	}
+}
+
+// A proxy in front of the controller may answer a delete with 200 and a page of its own.
+func TestDeleteIgnoresTheBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "deleted") //nolint:errcheck
+	}))
+	defer srv.Close()
+	if err := sdk.NewClient(srv.URL).DeleteTimeshift(context.Background(), "x"); err != nil {
+		t.Errorf("DeleteTimeshift = %v, want nil", err)
 	}
 }
