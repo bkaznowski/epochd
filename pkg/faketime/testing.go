@@ -135,6 +135,8 @@ func WithChildTracker(t *testing.T, cmd *exec.Cmd, target time.Time, fn func(*te
 // then calls fn. t.Cleanup resets all handles, closes any active trackers, and
 // waits on any commands added via session.Start. Pass WithTracking() in opts to
 // enable automatic child-process injection.
+//
+// NewTestSession does the same without a callback, and with tracking on.
 func WithSession(t *testing.T, target time.Time, setup func(*Session) error, fn func(*testing.T, *Session), opts ...SessionOption) {
 	t.Helper()
 	s := NewSession(target, opts...)

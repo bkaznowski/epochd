@@ -282,6 +282,24 @@ func ExampleWithChildTracker() {
 
 // WithSession is the idiomatic way to run a multi-process test with a shared
 // fake clock.
+// The usual way to use the package in a test: one clock for all the programs that the test
+// needs, and nothing to clean up. This example is compiled but not executed by go test.
+func ExampleNewTestSession() {
+	var t *testing.T // replaced by the real *testing.T in your test function
+
+	s := faketime.NewTestSession(t, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+	for _, cmd := range []*exec.Cmd{exec.Command("./database"), exec.Command("./service")} {
+		if err := s.Start(cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// ... start a 14-day trial ...
+	if err := s.Advance(15 * 24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	// ... check that it has expired ...
+}
+
 // In a real test t comes from the testing framework; the nil here is for
 // illustration only — this example is not executed by go test.
 func ExampleWithSession() {

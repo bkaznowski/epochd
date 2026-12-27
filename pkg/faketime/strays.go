@@ -5,6 +5,8 @@ package faketime
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -216,4 +218,47 @@ func parentOf(pid int) int {
 		}
 	}
 	return 0
+}
+
+// warnAboutChildren logs which processes have children that the clock change just made did
+// not reach, because the session does not track them: a child that was only forked keeps
+// the clock it was born with, and one that ran another program is on real time. The caller
+// must hold opMu.
+func (s *Session) warnAboutChildren() {
+	log := s.log
+	if log == nil {
+		log = slog.Default().With("component", "faketime")
+	}
+	s.mu.Lock()
+	known := map[int]bool{}
+	for _, ct := range s.trackers {
+		known[ct.parentPID] = true
+	}
+	var untracked []*Handle
+	for _, h := range s.handles {
+		// In preload mode, children inherit the library and with it the session's clock.
+		if h.pre == nil && !known[h.PID()] {
+			untracked = append(untracked, h)
+		}
+		known[h.PID()] = true
+	}
+	s.mu.Unlock()
+
+	for _, h := range untracked {
+		if h.warned {
+			continue
+		}
+		var children []string
+		for _, pid := range childrenOf(h.PID()) {
+			if !known[pid] && processRunning(pid) {
+				children = append(children, fmt.Sprintf("%s (pid %d)", filepath.Base(readBinaryPath(pid)), pid))
+			}
+		}
+		if len(children) == 0 {
+			continue
+		}
+		h.warned = true
+		log.Warn("child processes do not follow the session's clock; use WithTracking to include them",
+			"path", h.path, "pid", h.PID(), "children", children)
+	}
 }

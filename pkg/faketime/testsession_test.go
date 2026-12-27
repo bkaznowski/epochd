@@ -1,0 +1,200 @@
+//go:build linux && (amd64 || arm64)
+
+package faketime
+
+import (
+	"bufio"
+	"bytes"
+	"log/slog"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// startReading starts cmd in s and returns the lines it writes.
+func startReading(t *testing.T, s *Session, cmd *exec.Cmd) *bufio.Scanner {
+	t.Helper()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	return bufio.NewScanner(out)
+}
+
+func readPID(t *testing.T, lines *bufio.Scanner) int {
+	t.Helper()
+	if !lines.Scan() {
+		t.Fatal("no pid written")
+	}
+	pid, err := strconv.Atoi(lines.Text())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func requireGone(t *testing.T, what string, pid int) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); processRunning(pid); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
+			t.Errorf("%s (pid %d) still runs after the test", what, pid)
+			return
+		}
+	}
+}
+
+func TestNewTestSessionFollowsChildren(t *testing.T) {
+	needTool(t, "sh", "date")
+	s := NewTestSession(t, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+	cmd := exec.Command("sh", "-c", "while read x; do date -u +%Y; done")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := startReading(t, s, cmd)
+	for _, year := range []string{"2030", "2035"} {
+		target, _ := time.Parse("2006", year)
+		if err := s.SetTime(target); err != nil {
+			t.Fatal(err)
+		}
+		in.Write([]byte("\n")) //nolint:errcheck
+		if lines.Scan(); lines.Text() != year {
+			t.Errorf("a child process sees the year %q, want %s", lines.Text(), year)
+		}
+	}
+}
+
+// Whatever a test leaves running has to go when it ends, and quickly.
+func TestNewTestSessionCleansUp(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	for name, script := range map[string]string{
+		"program and child":         "sleep 300 & echo $!; echo $$; wait",
+		"child of a finished one":   "sleep 300 >/dev/null & echo $!; echo $$",
+		"child that ignores a stop": "sh -c 'trap \"\" TERM; echo $$; while :; do sleep 0.05; done' & sleep 0.2; echo $$; wait",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var child, parent int
+			var ended time.Time
+			t.Run("test", func(t *testing.T) {
+				s := NewTestSession(t, time.Now().Add(24*time.Hour))
+				lines := startReading(t, s, exec.Command("sh", "-c", script))
+				child, parent = readPID(t, lines), readPID(t, lines)
+				time.Sleep(50 * time.Millisecond)
+				ended = time.Now()
+			})
+			if took := time.Since(ended); took > leftoverTimeout+3*time.Second {
+				t.Errorf("cleanup took %v", took)
+			}
+			requireGone(t, "the child", child)
+			requireGone(t, "the program", parent)
+		})
+	}
+}
+
+func TestNewTestSessionLetsAProgramShutDown(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	var lines *bufio.Scanner
+	t.Run("test", func(t *testing.T) {
+		s := NewTestSession(t, time.Now().Add(24*time.Hour))
+		lines = startReading(t, s, exec.Command("sh", "-c", "trap 'echo bye; exit' TERM; echo ready; while :; do sleep 0.05; done"))
+		if !lines.Scan() {
+			t.Fatal("the program wrote nothing")
+		}
+	})
+	if lines.Scan(); lines.Text() != "bye" {
+		t.Errorf("the program was not asked to stop: it wrote %q", lines.Text())
+	}
+}
+
+func TestNewTestSessionLeavesAttachedProcessesRunning(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	cmd := exec.Command("sh", "-c", "read x; sleep 300 & echo $!; wait")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	child := 0
+	t.Run("test", func(t *testing.T) {
+		s := NewTestSession(t, time.Now().Add(24*time.Hour))
+		if err := s.Attach(cmd.Process.Pid); err != nil {
+			t.Skipf("cannot attach here: %v", err)
+		}
+		in.Write([]byte("\n")) //nolint:errcheck
+		child = readPID(t, bufio.NewScanner(out))
+		time.Sleep(50 * time.Millisecond)
+	})
+	if child == 0 {
+		return
+	}
+	defer syscall.Kill(child, syscall.SIGKILL) //nolint:errcheck
+	time.Sleep(50 * time.Millisecond)
+	if !processRunning(cmd.Process.Pid) {
+		t.Error("the process that the session attached to was stopped")
+	}
+	if !processRunning(child) {
+		t.Error("a child of the process that the session attached to was stopped")
+	}
+}
+
+func TestWithChildWarnings(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	const warning = "do not follow the session's clock"
+	for _, c := range []struct {
+		name string
+		opts []SessionOption
+		cmd  string
+		want int
+	}{
+		{"untracked", []SessionOption{WithChildWarnings()}, "sleep 300 & echo $!; wait", 1},
+		{"no children", []SessionOption{WithChildWarnings()}, "echo 0; read x", 0},
+		{"tracked", []SessionOption{WithChildWarnings(), WithTracking()}, "sleep 300 & echo $!; wait", 0},
+		{"preload", []SessionOption{WithChildWarnings(), WithMode(ModePreloadEnv)}, "sleep 300 & echo $!; wait", 0},
+		{"not asked for", nil, "sleep 300 & echo $!; wait", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			opts := append(c.opts, func(s *Session) { s.log = slog.New(slog.NewTextHandler(&buf, nil)) })
+			s := NewSession(time.Now().Add(time.Hour), opts...)
+			cmd := exec.Command("sh", "-c", c.cmd)
+			if _, err := cmd.StdinPipe(); err != nil { // so that read waits
+				t.Fatal(err)
+			}
+			child := readPID(t, startReading(t, s, cmd))
+			t.Cleanup(func() {
+				if child != 0 {
+					syscall.Kill(child, syscall.SIGKILL) //nolint:errcheck
+				}
+				s.Stop(cmd, syscall.SIGKILL) //nolint:errcheck
+				s.Close()                    //nolint:errcheck
+			})
+			time.Sleep(20 * time.Millisecond)
+			for range 3 {
+				if err := s.Advance(time.Hour); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := buf.String()
+			if n := strings.Count(got, warning); n != c.want {
+				t.Errorf("%d warnings for three clock changes, want %d:\n%s", n, c.want, got)
+			}
+			if want := "sleep (pid " + strconv.Itoa(child) + ")"; c.want > 0 && !strings.Contains(got, want) {
+				t.Errorf("the warning does not name the child, %s:\n%s", want, got)
+			}
+		})
+	}
+}

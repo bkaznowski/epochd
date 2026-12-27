@@ -170,6 +170,13 @@ func WithChildTracker(t *testing.T, _ *exec.Cmd, _ time.Time, _ func(*testing.T,
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
+// NewTestSession skips the test on non-Linux platforms.
+func NewTestSession(tb testing.TB, _ time.Time, _ ...SessionOption) *Session {
+	tb.Helper()
+	tb.Skip("faketime: not supported on this platform (Linux only)")
+	return nil
+}
+
 // WithSession skips the test on non-Linux platforms.
 func WithSession(t *testing.T, _ time.Time, _ func(*Session) error, _ func(*testing.T, *Session), _ ...SessionOption) {
 	t.Helper()
@@ -216,6 +223,7 @@ func WithPreloadDir(_ string) SessionOption { return func(*Session) {} }
 // WithLogger makes the session log what it does. On platforms without injection it is
 // accepted but has no effect.
 func WithLogger(_ *slog.Logger) SessionOption { return func(*Session) {} }
+func WithChildWarnings() SessionOption        { return func(*Session) {} }
 
 // Diagnose reports that the fake clock does not exist on this platform.
 func Diagnose(opts diag.Options) diag.Report { return diag.Run(opts) }

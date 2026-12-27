@@ -26,19 +26,18 @@
 <pre><code class="sh">go get github.com/bkaznowski/epochd/pkg/faketime</code></pre>
 <p>Start a program on a fake clock, then move the clock while it runs:</p>
 <pre><code class="go">func TestRenewal(t *testing.T) {
-    cmd := exec.Command(&quot;./myservice&quot;)
-    target := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+    s := faketime.NewTestSession(t, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+    if err := s.Start(exec.Command(&quot;./myservice&quot;)); err != nil {
+        t.Fatal(err)
+    }
+    // myservice now believes it is 2030.
 
-    faketime.WithProcess(t, cmd, target, func(t *testing.T, h *faketime.Handle) {
-        // myservice now believes it is 2030.
-
-        if err := h.Advance(24 * time.Hour); err != nil {
-            t.Fatal(err)
-        }
-        // ...and now it is 2 January.
-    })
+    if err := s.Advance(24 * time.Hour); err != nil {
+        t.Fatal(err)
+    }
+    // ...and now it is 2 January.
 }</code></pre>
-<p><code>WithProcess</code> starts the command, and puts the clock back when the function returns, even if the test fails. It needs no special permissions.</p>
+<p>Start as many programs as you need: they share the clock, and so do the processes that they start. When the test ends, even if it fails, they are all stopped. It needs no special permissions.</p>
 <aside class="note "><strong>It fakes other processes, not your test</strong><p>Put the code under test in a program you start. The test process itself keeps real time.</p></aside>
 
 <h2 id="handle">Controlling one process</h2>
@@ -55,7 +54,7 @@ h.Advance(-30 * time.Minute)      // move it, keeping the mode</code></pre>
 <div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>SetTime(t)</code></td><td>Advancing clock starting at <code>t</code></td></tr><tr><td><code>Freeze(t)</code></td><td>Clock pinned at <code>t</code></td></tr><tr><td><code>Advance(d)</code></td><td>Moves the clock by <code>d</code>, which may be negative</td></tr><tr><td><code>Reset()</code></td><td>Back to the real clock</td></tr><tr><td><code>EffectiveTime()</code></td><td>What the process currently reads</td></tr><tr><td><code>IsFrozen()</code>, <code>IsAlive()</code>, <code>PID()</code></td><td>State of the handle</td></tr></tbody></table></div>
 
 <h2 id="session">Several processes, one clock</h2>
-<p>A <code>Session</code> keeps a group of processes on the same time.</p>
+<p>A <code>Session</code> keeps a group of processes on the same time. <code>NewTestSession</code>, used above, makes one that belongs to a test, with tracking on, and cleans up after it. Outside a test, or to share a session between tests, use <code>NewSession</code>:</p>
 <pre><code class="go">s := faketime.NewSession(target, faketime.WithTracking())
 defer s.Reset()
 defer s.Close()
@@ -70,6 +69,22 @@ if err := s.Start(worker); err != nil {
 s.Advance(time.Hour) // both move together</code></pre>
 <p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. A tracked program cannot be paused with <code>SIGSTOP</code> or have a debugger attached. Without tracking, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
 <p>To stop a program, call <code>s.Stop(cmd, syscall.SIGTERM)</code>. It waits until the program has exited, and kills it if that takes more than 10 seconds. Do not use <code>cmd.Wait()</code> for a tracked program, as the signal can get lost.</p>
+<p>To run your programs once for all the tests in a package, start them in <code>TestMain</code>:</p>
+<pre><code class="go">var session *faketime.Session
+
+func TestMain(m *testing.M) {
+    session = faketime.NewSession(target, faketime.WithTracking())
+    defer session.Close()
+
+    service := exec.Command(&quot;./myservice&quot;)
+    if err := session.Start(service); err != nil {
+        panic(err) // unlike log.Fatal, this still runs the defers
+    }
+    defer session.Stop(service, syscall.SIGTERM)
+
+    m.Run() // do not call os.Exit, which would skip the cleanup
+}</code></pre>
+<p>Each test finds the clock where the last one left it, so start with <code>session.SetTime</code>. For tests that run at the same time, see <a href="#parallel">Tests in parallel</a>.</p>
 
 <h2 id="skew">Clocks that disagree</h2>
 <p>The clocks of real servers can be some seconds apart. That can break login tokens, locks and the order of events, and is hard to see on one machine, where every program shares a clock. Give each service a <code>Handle</code> of its own, instead of one <code>Session</code>:</p>
@@ -81,8 +96,8 @@ checker, err := faketime.StartFrozen(checkerCmd, now.Add(-30*time.Second))
 <p>Frozen clocks stay exactly as far apart as you set them. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/clockskew">complete example</a> also tests a checker that allows for a minute of difference.</p>
 
 <h2 id="helpers">Test helpers</h2>
-<p>Each one sets up the fake clock, runs your function and cleans up.</p>
-<div class="table"><table><thead><tr><th>Helper</th><th>Use it for</th><th>Needs <code>CAP_SYS_PTRACE</code></th></tr></thead><tbody><tr><td><code>WithProcess</code>, <code>WithFrozenProcess</code></td><td>A command the test starts</td><td>No</td></tr><tr><td><code>WithChildTracker</code>, <code>WithFrozenChildTracker</code></td><td>A command and everything it starts</td><td>No</td></tr><tr><td><code>WithSession</code></td><td>Several commands on one clock</td><td>No</td></tr><tr><td><code>WithPID</code>, <code>WithFrozenPID</code></td><td>A process that is already running</td><td>Yes</td></tr></tbody></table></div>
+<p>Most tests only need <code>NewTestSession</code>. The others set up the fake clock, run a function that you give them and clean up.</p>
+<div class="table"><table><thead><tr><th>Helper</th><th>Use it for</th><th>Needs <code>CAP_SYS_PTRACE</code></th></tr></thead><tbody><tr><td><code>NewTestSession</code></td><td>Any number of commands on one clock, and everything they start</td><td>No</td></tr><tr><td><code>WithProcess</code>, <code>WithFrozenProcess</code></td><td>A command the test starts</td><td>No</td></tr><tr><td><code>WithChildTracker</code>, <code>WithFrozenChildTracker</code></td><td>A command and everything it starts</td><td>No</td></tr><tr><td><code>WithSession</code></td><td>Several commands on one clock</td><td>No</td></tr><tr><td><code>WithPID</code>, <code>WithFrozenPID</code></td><td>A process that is already running</td><td>Yes</td></tr></tbody></table></div>
 
 <h2 id="parallel">Tests in parallel</h2>
 <p>Tests that share a session cannot each call <code>SetTime</code> when they like: one test’s jump is a surprise to the others. Two optional packages in <code>faketime/experimental</code> get around that.</p>
@@ -144,7 +159,7 @@ func TestTrialExpires(t *testing.T) {
 <p>In Docker, add <code>--cap-add SYS_PTRACE --security-opt seccomp=unconfined</code>.</p>
 
 <h2 id="problems">When it does not work</h2>
-<p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>epochd doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
+<p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>epochd doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. If a program seems to be on the wrong time, add <code>faketime.WithChildWarnings()</code>: it logs a warning about child processes that do not follow the clock because the session does not track them. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
 <p>Complete, runnable examples (certificate expiry, a daily job, token expiry, clocks that disagree, a service with PostgreSQL) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
 
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
