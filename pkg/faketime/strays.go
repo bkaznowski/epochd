@@ -187,6 +187,16 @@ func tracerOf(pid int) int {
 	return -1
 }
 
+// processName returns the name that ps shows for pid. It says more than the path of the
+// executable where many commands share one, as with BusyBox.
+func processName(pid int) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return "?"
+	}
+	return string(bytes.TrimSpace(b))
+}
+
 // processRunning reports whether pid exists and is not a zombie, which is gone
 // as far as a clock is concerned but still answers kill(pid, 0).
 func processRunning(pid int) bool {
@@ -251,7 +261,7 @@ func (s *Session) warnAboutChildren() {
 		var children []string
 		for _, pid := range childrenOf(h.PID()) {
 			if !known[pid] && processRunning(pid) {
-				children = append(children, fmt.Sprintf("%s (pid %d)", filepath.Base(readBinaryPath(pid)), pid))
+				children = append(children, fmt.Sprintf("%s (pid %d)", processName(pid), pid))
 			}
 		}
 		if len(children) == 0 {

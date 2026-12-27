@@ -153,6 +153,12 @@ func TestNewTestSessionLeavesAttachedProcessesRunning(t *testing.T) {
 
 func TestWithChildWarnings(t *testing.T) {
 	needTool(t, "sh", "sleep")
+	// By its full path, because BusyBox's shell can run its own sleep without an exec.
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := sleep + " 300 & echo $!; wait"
 	const warning = "do not follow the session's clock"
 	for _, c := range []struct {
 		name string
@@ -160,11 +166,11 @@ func TestWithChildWarnings(t *testing.T) {
 		cmd  string
 		want int
 	}{
-		{"untracked", []SessionOption{WithChildWarnings()}, "sleep 300 & echo $!; wait", 1},
+		{"untracked", []SessionOption{WithChildWarnings()}, child, 1},
 		{"no children", []SessionOption{WithChildWarnings()}, "echo 0; read x", 0},
-		{"tracked", []SessionOption{WithChildWarnings(), WithTracking()}, "sleep 300 & echo $!; wait", 0},
-		{"preload", []SessionOption{WithChildWarnings(), WithMode(ModePreloadEnv)}, "sleep 300 & echo $!; wait", 0},
-		{"not asked for", nil, "sleep 300 & echo $!; wait", 0},
+		{"tracked", []SessionOption{WithChildWarnings(), WithTracking()}, child, 0},
+		{"preload", []SessionOption{WithChildWarnings(), WithMode(ModePreloadEnv)}, child, 0},
+		{"not asked for", nil, child, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var buf bytes.Buffer
@@ -182,7 +188,12 @@ func TestWithChildWarnings(t *testing.T) {
 				s.Stop(cmd, syscall.SIGKILL) //nolint:errcheck
 				s.Close()                    //nolint:errcheck
 			})
-			time.Sleep(20 * time.Millisecond)
+			// The shell writes the pid before the child has become sleep.
+			for end := time.Now().Add(5 * time.Second); child != 0 && processName(child) != "sleep"; time.Sleep(time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("the child is %q, not sleep", processName(child))
+				}
+			}
 			for range 3 {
 				if err := s.Advance(time.Hour); err != nil {
 					t.Fatal(err)
