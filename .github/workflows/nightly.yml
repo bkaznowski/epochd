@@ -1,0 +1,82 @@
+name: Nightly
+
+# What takes too long, or changes too often on its own, to check on every pull request.
+# A failure in "Repeat the tests" is a real bug that shows only now and then: see its
+# output, in the run's artifacts.
+on:
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long to repeat the tests for, in seconds
+        default: "900"
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    name: Repeat the tests (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Call a session's methods in random order
+        working-directory: pkg/faketime
+        env:
+          EPOCHD_RANDOM_TIME: 3m
+        run: go test -race -count=1 -v -run '^TestSessionInRandomOrder$' .
+
+      - name: Repeat the tests, several at once
+        if: success() || failure()
+        env:
+          DURATION: ${{ inputs.seconds || '900' }}
+        run: scripts/stress.sh "$DURATION"
+
+      - name: Keep the output of what failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-failures-${{ matrix.arch }}
+          path: stress-failures/
+          if-no-files-found: ignore
+
+  # Not on pull requests: a vulnerability published today would fail them all, whatever
+  # they change. It reports only what the code can reach.
+  vulnerabilities:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Check every module
+        run: |
+          status=0
+          for module in . pkg/faketime pkg/faketime/examples/postgres; do
+            echo "::group::$module"
+            (cd "$module" && govulncheck -test ./...) || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"

@@ -11,7 +11,8 @@ a minute and a half (four with cold caches) and needs ptrace: root, or `CAP_SYS_
 
 It does not cover what CI adds: the race detector, arm64 hardware, Alpine and Debian, the
 oldest supported Go, and a Kubernetes cluster. For changes to process tracking, also run
-the affected tests with `-race` and `-count=20`.
+`scripts/stress.sh`, which repeats the tests that depend on timing, several at once. The
+`Nightly` workflow does so for longer, and looks for known vulnerabilities.
 
 ## Go modules
 
