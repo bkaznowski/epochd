@@ -168,7 +168,7 @@ func TestSessionForgetsStoppedCommands(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := NewSession(time.Now().Add(24*time.Hour), opts...)
 			defer s.Close() //nolint:errcheck
-			stopped, running := startShell(t, s, "echo ready; read x"), startShell(t, s, "echo ready; read x")
+			stopped, running := startShell(t, s, "echo ready; exec sleep 60"), startShell(t, s, "echo ready; exec sleep 60")
 			if err := s.Stop(stopped, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
@@ -181,6 +181,9 @@ func TestSessionForgetsStoppedCommands(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("the session still holds a command that has exited")
 				}
+			}
+			if !isRunning(running.Process.Pid) {
+				t.Fatal("the other program has exited")
 			}
 			if !held(running) {
 				t.Error("the session let go of a command that is still running")
