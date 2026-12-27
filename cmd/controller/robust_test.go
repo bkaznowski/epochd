@@ -838,3 +838,76 @@ func TestShortIDIsSafeOnShortInput(t *testing.T) {
 		}
 	}
 }
+
+// The only pod of a timeshift is the case where nothing else can make it look affected.
+func TestWatcherDropsTheOnlyPod(t *testing.T) {
+	ctrl, _, _ := newestController(t, podOf("web-1", "web", "main=aaaaaaaa1111"))
+	s := mustCreate(t, ctrl, "app=web", false)
+
+	ctrl.handlePodDeleted(context.Background(), "default", "web-2")
+	if got, _ := ctrl.getTimeshift(s.id); len(got.handles) != 1 {
+		t.Fatalf("%d handles after another pod was deleted, want 1", len(got.handles))
+	}
+	ctrl.handlePodDeleted(context.Background(), "default", "web-1")
+	if got, _ := ctrl.getTimeshift(s.id); len(got.handles) != 0 {
+		t.Errorf("handles = %+v after its pod was deleted, want none", got.handles)
+	}
+}
+
+func TestAllContainersHandled(t *testing.T) {
+	pod := podOf("web-1", "web", "main=aaaa", "sidecar=bbbb")
+	h := func(pod, id string) containerHandle { return containerHandle{pod: pod, containerID: id} }
+	for name, tc := range map[string]struct {
+		handles []containerHandle
+		want    bool
+	}{
+		"every container":  {[]containerHandle{h("web-1", "aaaa"), h("web-1", "bbbb")}, true},
+		"one missing":      {[]containerHandle{h("web-1", "aaaa")}, false},
+		"one replaced":     {[]containerHandle{h("web-1", "aaaa"), h("web-1", "old")}, false},
+		"only another pod": {[]containerHandle{h("web-2", "aaaa"), h("web-2", "bbbb")}, false},
+	} {
+		if got := allContainersHandled(tc.handles, &pod); got != tc.want {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestIsUnimplemented(t *testing.T) {
+	old := grpcstatus.Error(codes.Unimplemented, "unknown method Release")
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{old, true},
+		{fmt.Errorf("release: %w", old), true},
+		{notFound("no such handle"), false},
+		{errors.New("connection refused"), false},
+		{nil, false},
+	} {
+		if got := isUnimplemented(tc.err); got != tc.want {
+			t.Errorf("isUnimplemented(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+// A request that cannot be read is answered once. Carrying on with an empty request
+// would add a second, misleading error to the first.
+func TestUnreadableRequestIsAnsweredOnce(t *testing.T) {
+	ctrl, _, _ := newestController(t, podOf("web-1", "web", "main=aaaaaaaa1111"))
+	s := mustCreate(t, ctrl, "app=web", false)
+	for name, tc := range map[string]struct {
+		body string
+		want int
+	}{
+		"not JSON":  {`{"namespace":`, http.StatusBadRequest},
+		"too large": {`{"namespace":"` + strings.Repeat("a", maxRequestBody) + `"}`, http.StatusRequestEntityTooLarge},
+	} {
+		for _, to := range [][2]string{{"POST", "/timeshifts"}, {"PATCH", "/timeshifts/" + s.id}} {
+			rec := do(t, ctrl, to[0], to[1], tc.body)
+			var answer api.ErrorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil || answer.Error == "" || rec.Code != tc.want {
+				t.Errorf("%s, %s: status %d, want %d and one error: %v\n%s", name, to[0], rec.Code, tc.want, err, rec.Body)
+			}
+		}
+	}
+}

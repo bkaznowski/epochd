@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Repeats the tests that depend on timing, several copies at once and with the race
+# detector, to find failures that a single run rarely shows.
+#
+#   scripts/stress.sh [seconds]     how long to repeat them for; 60 if not given
+#
+# A failure is a bug to find, not noise. The output of each failed run is kept in
+# stress-failures/. It needs what the tests need: Linux on amd64 or arm64, and ptrace.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+seconds=${1:-60}
+failures=$PWD/stress-failures
+mkdir -p "$failures"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# These measure speed, which means nothing on a machine this busy.
+skip='^(TestReliabilityTrackedForkExecIsFast|TestReliabilityIdleTrackedProcessesCostLittle)$'
+
+# Package directories, once for each copy to run.
+packages=(pkg/faketime pkg/faketime pkg/faketime/experimental/sharedclock
+  pkg/inject pkg/procmem pkg/preload cmd/agent cmd/controller)
+
+for dir in $(printf '%s\n' "${packages[@]}" | sort -u); do
+  (cd "$dir" && go test -race -c -o "$tmp/${dir//\//-}.test" .)
+done
+
+# repeat DIR COPY: run the tests of DIR until the time is up, at least once.
+repeat() {
+  local dir=$1 name=${1//\//-} runs=0 failed=0
+  local log=$tmp/$name.$2.log
+  cd "$dir"
+  while [ "$runs" = 0 ] || [ "$SECONDS" -lt "$end" ]; do
+    runs=$((runs + 1))
+    if ! "$tmp/$name.test" -test.skip "$skip" -test.timeout 10m >"$log" 2>&1; then
+      failed=$((failed + 1))
+      cp "$log" "$failures/$name.$2.$runs.log"
+    fi
+  done
+  echo "$dir, copy $2: $runs runs, $failed failed"
+  [ "$failed" = 0 ]
+}
+
+end=$((SECONDS + seconds))
+pids=()
+for i in "${!packages[@]}"; do
+  repeat "${packages[$i]}" "$i" &
+  pids+=("$!")
+done
+status=0
+for pid in "${pids[@]}"; do
+  wait "$pid" || status=1
+done
+
+if [ "$status" != 0 ]; then
+  echo
+  echo "What failed (the whole output is in stress-failures/):"
+  grep -hE -- '--- FAIL|_test\.go:[0-9]+:|DATA RACE|^panic:' "$failures"/*.log | sort | uniq -c | sort -rn | head -40 || true
+fi
+exit "$status"

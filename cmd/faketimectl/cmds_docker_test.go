@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -108,9 +110,11 @@ func TestClockFrom(t *testing.T) {
 	}
 }
 
-// TestDockerContainer changes the clock of a real container. It needs root and Docker;
-// CI sets EPOCHD_REQUIRE_DOCKER so that it cannot be skipped there unnoticed.
-func TestDockerContainer(t *testing.T) {
+// testContainer starts a container that prints the time every second, and returns its name
+// and a function that runs docker. It needs root and Docker; CI sets EPOCHD_REQUIRE_DOCKER
+// so that the tests using it cannot be skipped there unnoticed.
+func testContainer(t *testing.T) (name string, docker func(args ...string) string) {
+	t.Helper()
 	if os.Getenv("EPOCHD_REQUIRE_DOCKER") == "" {
 		if os.Geteuid() != 0 {
 			t.Skip("needs root")
@@ -119,7 +123,7 @@ func TestDockerContainer(t *testing.T) {
 			t.Skip("needs Docker")
 		}
 	}
-	docker := func(args ...string) string {
+	docker = func(args ...string) string {
 		t.Helper()
 		out, err := exec.Command("docker", args...).CombinedOutput()
 		if err != nil {
@@ -138,22 +142,30 @@ func TestDockerContainer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\nCOPY clockprinter /clockprinter\nENTRYPOINT [\"/clockprinter\"]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	name := fmt.Sprintf("epochd-test-%d", os.Getpid())
+	name = fmt.Sprintf("epochd-%s-%d", strings.ToLower(t.Name()), os.Getpid())
 	docker("build", "-q", "-t", name, dir)
 	t.Cleanup(func() { exec.Command("docker", "rmi", "-f", name).Run() }) //nolint:errcheck
 	docker("run", "-d", "--name", name, name)
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() }) //nolint:errcheck
+	return name, docker
+}
 
-	waitForYear := func(year string) {
-		t.Helper()
-		var last string
-		for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-			if last = docker("logs", "--tail", "1", name); strings.HasPrefix(last, year) {
-				return
-			}
+// waitForYear waits until the last line the container printed is in the given year.
+func waitForYear(t *testing.T, docker func(args ...string) string, name, year string) {
+	t.Helper()
+	var last string
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		if last = docker("logs", "--tail", "1", name); strings.HasPrefix(last, year) {
+			return
 		}
-		t.Fatalf("the container never printed year %s; last line %q", year, last)
 	}
+	t.Fatalf("the container never printed year %s; last line %q", year, last)
+}
+
+// TestDockerContainer changes the clock of a real container.
+func TestDockerContainer(t *testing.T) {
+	name, docker := testContainer(t)
+	waitForYear := func(year string) { t.Helper(); waitForYear(t, docker, name, year) }
 
 	var out bytes.Buffer
 	old := stdout
@@ -201,4 +213,99 @@ func TestDockerContainer(t *testing.T) {
 		t.Fatalf("reset %d, %v; want 2", n, err)
 	}
 	waitForYear(now)
+}
+
+// lockedBuffer is a buffer that one goroutine reads while another writes.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// awaitStdout collects what the command prints, and returns a function that waits for
+// some text to be in it.
+func awaitStdout(t *testing.T) (await func(what string)) {
+	t.Helper()
+	var out lockedBuffer
+	old := stdout
+	stdout = &out
+	t.Cleanup(func() { stdout = old })
+	return func(what string) {
+		t.Helper()
+		for deadline := time.Now().Add(15 * time.Second); !strings.Contains(out.String(), what); time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("never printed %q:\n%s", what, out.String())
+			}
+		}
+	}
+}
+
+// TestDockerWatch runs docker set --watch as a user does: programs started later get the
+// clock too, and Ctrl-C puts them all back on real time.
+func TestDockerWatch(t *testing.T) {
+	name, docker := testContainer(t)
+	await := awaitStdout(t)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- run([]string{"docker", "set", name, "--time=2040-06-01T00:00:00Z", "--freeze", "--watch"})
+	}()
+	await("watching for new processes") // from here on, an interrupt ends the watch and not the test
+	waitForYear(t, docker, name, "2040")
+	first := docker("logs", "--tail", "1", name)
+	time.Sleep(1500 * time.Millisecond)
+	if second := docker("logs", "--tail", "1", name); first != second {
+		t.Errorf("a frozen container printed %s, then %s", first, second)
+	}
+	docker("exec", "-d", name, "/clockprinter")
+	await(name + ": 1 process joined")
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("docker set --watch: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Ctrl-C did not end the watch")
+	}
+	await("clock reset to real time (2 processes)")
+	waitForYear(t, docker, name, time.Now().UTC().Format("2006"))
+}
+
+// A container that restarts gets the clock again, and the watch ends when it is removed.
+func TestDockerWatchFollowsARestart(t *testing.T) {
+	name, docker := testContainer(t)
+	await := awaitStdout(t)
+	done := make(chan error, 1)
+	go func() { done <- run([]string{"docker", "set", name, "--time=2040-06-01T00:00:00Z", "--watch"}) }()
+	await("watching for new processes")
+
+	docker("restart", "-t", "0", name)
+	await(name + ": 1 process joined")
+	waitForYear(t, docker, name, "2040")
+
+	docker("rm", "-f", name)
+	await(name + ": removed")
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "every container has been removed") {
+			t.Errorf("err = %v, want it to say that the container is gone", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the watch did not end")
+	}
 }
