@@ -248,17 +248,22 @@ func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) 
 	for _, d := range slices.Sorted(maps.Keys(s.tests)) {
 		names = append(names, relative(d)+": "+shortList(s.tests[d]))
 		tests += len(s.tests[d])
+		for _, t := range s.tests[d] {
+			s.leftOut = append(s.leftOut, scanLeftOut{relative(d), t, "fails today"})
+		}
 	}
 	whole := len(s.skip)
 	for _, d := range s.skip {
 		names = append(names, relative(d)+" (the whole package)")
+		s.leftOut = append(s.leftOut, scanLeftOut{relative(d), "", "fails today"})
 	}
 	for _, m := range unbuilt.FindAllStringSubmatch(output, -1) {
 		names = append(names, m[1]+" (does not build)")
+		s.leftOut = append(s.leftOut, scanLeftOut{m[1], "", "does not build"})
 		whole++
 	}
 	if len(names) == 0 {
-		fmt.Fprintln(stdout, "works, but not every time")
+		fmt.Fprintln(s.out, "works, but not every time")
 		return true, nil
 	}
 	var left []string
@@ -269,9 +274,9 @@ func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) 
 		left = append(left, count(whole, "package"))
 	}
 	s.left = strings.Join(left, " and ")
-	fmt.Fprintf(stdout, "fails in part. Left out of the scan:\n")
+	fmt.Fprintf(s.out, "fails in part. Left out of the scan:\n")
 	for _, n := range names {
-		fmt.Fprintf(stdout, "%-24s%s\n", "", n)
+		fmt.Fprintf(s.out, "%-24s%s\n", "", n)
 	}
 	return true, nil
 }
@@ -429,12 +434,12 @@ func (s *scanner) findStart(ctx context.Context, works, fails time.Time, dirs []
 // start by s.limit. One whose start is not found counts, as it may be soon.
 func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes []scanPass) (near int, err error) {
 	slices.SortStableFunc(failures, func(a, b scanFailure) int { return a.date.Time.Compare(b.date.Time) })
-	fmt.Fprintf(stdout, "\nLooking for the day it starts to fail:\n")
+	fmt.Fprintf(s.out, "\nLooking for the day it starts to fail:\n")
 	var found []scanStart
 	// Grows as packages turn out to start failing later than others.
 	for i := 0; i < len(failures); i++ {
 		f := failures[i]
-		fmt.Fprintf(stdout, "  %-15s ", f.date.Name) // first, as the rest takes a while
+		fmt.Fprintf(s.out, "  %-15s ", f.date.Name) // first, as the rest takes a while
 		var works time.Time
 		for _, p := range passes {
 			if covers(p.dirs, f.dirs) && p.at.Before(f.date.Time) && p.at.After(works) {
@@ -442,7 +447,7 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 			}
 		}
 		if works.IsZero() {
-			fmt.Fprintf(stdout, "it is in the past, so there is no earlier day to compare with\n")
+			fmt.Fprintf(s.out, "it is in the past, so there is no earlier day to compare with\n")
 			near++
 			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, note: "with no earlier day to compare with"})
 			continue
@@ -450,18 +455,18 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 		if k := slices.IndexFunc(found, func(e scanStart) bool {
 			return !e.worksAgain && !e.fails.Before(works) && !e.fails.After(f.date.Time) && covers(e.dirs, f.dirs)
 		}); k >= 0 {
-			fmt.Fprintf(stdout, "still fails since %s\n", found[k].fails.Format("2 January 2006"))
+			fmt.Fprintf(s.out, "still fails since %s\n", found[k].fails.Format("2 January 2006"))
 			continue
 		}
 		start, err := s.findStart(ctx, works, f.date.Time, f.dirs)
 		if errors.Is(err, errUnsteady) {
-			fmt.Fprintf(stdout, "not found: %v\n", err)
+			fmt.Fprintf(s.out, "not found: %v\n", err)
 			near++
 			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, note: "or earlier: the result changes from run to run"})
 			continue
 		}
 		if err != nil {
-			fmt.Fprintln(stdout)
+			fmt.Fprintln(s.out)
 			return near, err
 		}
 		found = append(found, start)
@@ -480,9 +485,9 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 		s.findings = append(s.findings, scanFinding{
 			fails: start.fails, works: start.works, once: start.worksAgain, late: s.late(start.fails), dirs: start.dirs, tests: start.tests,
 		})
-		fmt.Fprintf(stdout, "works at %s, fails at %s%s\n", start.works.Format(layout), start.fails.Format(layout), more)
+		fmt.Fprintf(s.out, "works at %s, fails at %s%s\n", start.works.Format(layout), start.fails.Format(layout), more)
 		for _, d := range start.dirs {
-			fmt.Fprintf(stdout, "  %-15s   in %s\n", "", relative(d))
+			fmt.Fprintf(s.out, "  %-15s   in %s\n", "", relative(d))
 		}
 		later := slices.DeleteFunc(slices.Clone(f.dirs), func(d string) bool { return slices.Contains(start.dirs, d) })
 		if len(later) > 0 {

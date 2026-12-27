@@ -39,8 +39,12 @@ type scanFailed struct {
 // scanChecked is the outcome at one date.
 type scanChecked struct {
 	date    scanDate
-	verdict string
+	verdict string // ok, FAIL or flaky
+	took    time.Duration
 }
+
+// scanLeftOut is a test that is not scanned, or a package if it has no name.
+type scanLeftOut struct{ place, test, reason string }
 
 // logLine matches a line that a test logged, such as "    a_test.go:12: message".
 var logLine = regexp.MustCompile(`^\s+(\S+\.go:\d+: .*)$`)
@@ -132,7 +136,7 @@ func (s *scanner) printFindings() {
 	if len(s.findings) == 0 {
 		return
 	}
-	fmt.Fprintf(stdout, "\nTime bombs, by the day they start to fail:\n")
+	fmt.Fprintf(s.out, "\nTime bombs, by the day they start to fail:\n")
 	for _, f := range s.findings {
 		more := ""
 		if f.once {
@@ -144,18 +148,18 @@ func (s *scanner) printFindings() {
 		if f.late {
 			more += " (later than --within, so no error)"
 		}
-		fmt.Fprintf(stdout, "\n  Fails %s, %s%s\n", f.when(), away(s.now, f.fails), more)
+		fmt.Fprintf(s.out, "\n  Fails %s, %s%s\n", f.when(), away(s.now, f.fails), more)
 		for i, p := range s.places(f) {
-			fmt.Fprintf(stdout, "    %s\n", p)
+			fmt.Fprintf(s.out, "    %s\n", p)
 			tests := f.testsIn(i)
 			for _, t := range tests[:min(len(tests), most)] {
-				fmt.Fprintf(stdout, "      %s\n", t.name)
+				fmt.Fprintf(s.out, "      %s\n", t.name)
 				if t.why != "" {
-					fmt.Fprintf(stdout, "        %s\n", t.why)
+					fmt.Fprintf(s.out, "        %s\n", t.why)
 				}
 			}
 			if n := len(tests) - most; n > 0 {
-				fmt.Fprintf(stdout, "      and %s more\n", count(n, "test"))
+				fmt.Fprintf(s.out, "      and %s more\n", count(n, "test"))
 			}
 		}
 	}
@@ -281,8 +285,7 @@ func (s *scanner) markdown() string {
 		b.WriteString("\n\n")
 	}
 	if s.printed != "" {
-		lines := digest(strings.Split(strings.TrimRight(s.printed, "\n"), "\n"))
-		fmt.Fprintf(&b, "What it printed when it failed:\n<pre>\n%s\n</pre>\n\n", html.EscapeString(shorten(strings.Join(lines, "\n"), 20_000)))
+		fmt.Fprintf(&b, "What it printed when it failed:\n<pre>\n%s\n</pre>\n\n", html.EscapeString(s.printedDigest()))
 	}
 	if s.left != "" {
 		fmt.Fprintf(&b, "**Not scanned:** %s failing today. The full report names them.\n\n", s.left)

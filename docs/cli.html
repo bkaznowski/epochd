@@ -39,7 +39,9 @@ epochd run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
 epochd scan --list                              # show the dates
 epochd scan --only=leap-day,year-2038 -- ./check.sh
 epochd scan --at=2030-06-01 -- npm test         # only this date
-epochd scan --within=2y -- go test ./...        # no error for later failures</code></pre>
+epochd scan --within=2y -- go test ./...        # no error for later failures
+epochd scan --json -- go test ./... &gt; scan.json
+epochd scan --junitxml=scan.xml -- go test ./...</code></pre>
 <p>It covers the 31st, New Year, 29 February, both clock changes in your time zone, a year from now, and 2038. It exits with status 1 if any date fails, so it can run as a nightly job. With <code>--within=2y</code>, it still reports failures that start later than that, but they are no error. It takes years, months or days: <code>2y</code>, <code>18m</code>, <code>90d</code>.</p>
 <ul>
 <li>The command runs once per date, plus once at today’s date to check that it works.</li>
@@ -50,6 +52,13 @@ epochd scan --within=2y -- go test ./...        # no error for later failures</c
 <li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
 <li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
 </ul>
+
+<h3 id="formats">Output for other programs</h3>
+<p><code>--json</code> prints the result as JSON when the scan ends. The usual report goes to standard error, so you can still follow it. To list each time bomb with <code>jq</code>:</p>
+<pre><code class="sh">epochd scan --json -- go test ./... | jq -r '.time_bombs[] | "\(.fails[:10]) \(.package) \(.test)"'</code></pre>
+<div class="table"><table><thead><tr><th>Field</th><th>Holds</th></tr></thead><tbody><tr><td><code>failed</code></td><td>Whether <code>scan</code> exits with an error. Time bombs after the limit set with <code>--within</code> do not count.</td></tr><tr><td><code>time_bombs</code></td><td>One entry per test, soonest first: <code>package</code>, <code>test</code> and <code>message</code> if known, and <code>fails</code>. <code>last_works</code> is there if the first day was found; if not, <code>note</code> says why. <code>after_limit</code> is true for those after the limit, and <code>works_again_next_day</code> for those that last one day.</td></tr><tr><td><code>dates</code></td><td>Each date, with a <code>result</code> of <code>ok</code>, <code>fail</code> or <code>flaky</code></td></tr><tr><td><code>not_scanned</code></td><td>Tests and packages left out because they already fail today, or do not build</td></tr><tr><td><code>command</code>, <code>started</code>, <code>limit</code></td><td>What ran, when, and the date <code>--within</code> stands for</td></tr><tr><td><code>output</code></td><td>What the command printed when it failed, if the tests are not known</td></tr></tbody></table></div>
+<p><code>--junitxml=FILE</code> also writes a JUnit XML file, which most CI systems can show. Each time bomb is a failed test, or a skipped one if it is after the limit. The dates are listed too, so a scan that finds nothing has tests that passed.</p>
+<p>If the scan itself cannot run, it prints no JSON and leaves the XML file empty.</p>
 
 <h3 id="zones">Time zones</h3>
 <p>A test can also pass on a server in UTC and fail on a laptop in another time zone. You do not need <code>scan</code> to find those: most programs read the zone from <code>TZ</code>.</p>
