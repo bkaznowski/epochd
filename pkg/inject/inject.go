@@ -480,8 +480,7 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 		}
 
 		// Build the payload with the initial state values pre-written.
-		payload := make([]byte, len(trampoline.Payload))
-		copy(payload, trampoline.Payload)
+		payload := pageCode()
 		copy(payload[trampoline.StateOffset:], trampoline.EncodeState(sec, nsec, mask, 0))
 
 		// Write the trampoline into the new rwx page.
@@ -497,12 +496,6 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 		}
 	}
 	for _, hook := range hooks {
-		jump, err := encodeJump(hook.addr, page+uintptr(hook.entryOffset))
-		if err != nil {
-			rollback()
-			return nil, fmt.Errorf("inject: %s: %w", hook.name, err)
-		}
-
 		// Save the original bytes at the vDSO entry for a later uninstall.
 		ph := patchedHook{addr: hook.addr}
 		if _, err := procmem.ReadMem(pid, hook.addr, ph.orig[:]); err != nil {
@@ -511,6 +504,11 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 		}
 
 		// Overwrite the vDSO entry with our jump.
+		jump, err := encodeJump(hook.addr, page+uintptr(landing(hook, ph.orig)), ph.orig)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("inject: %s: %w", hook.name, err)
+		}
 		if err := tr.PokeText(hook.addr, jump[:]); err != nil {
 			rollback()
 			return nil, fmt.Errorf("inject: %s: PokeText jump: %w", hook.name, err)
@@ -525,14 +523,14 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 	}, nil
 }
 
-// hookTarget returns where the jump at addr in pid goes, or ok=false if the
-// bytes there are not one of ours.
-func hookTarget(pid int, addr uintptr) (target uintptr, ok bool) {
+// hookedTo returns the page that the hook in pid jumps to, or ok=false if there is no jump.
+func hookedTo(pid int, hook hook) (page uintptr, ok bool) {
 	var b [hookLen]byte
-	if _, err := procmem.ReadMem(pid, addr, b[:]); err != nil {
+	if _, err := procmem.ReadMem(pid, hook.addr, b[:]); err != nil {
 		return 0, false
 	}
-	return decodeJump(addr, b)
+	target, ok := decodeJump(hook.addr, b)
+	return target - uintptr(landing(hook, b)), ok
 }
 
 // existingTrampoline reports whether every hooked vDSO entry point of pid already
@@ -541,11 +539,10 @@ func hookTarget(pid int, addr uintptr) (target uintptr, ok bool) {
 // there, so a trampoline installed by an earlier run of the agent counts.
 func existingTrampoline(pid int, info *vdso.VDSOInfo) (page uintptr, ok bool) {
 	for i, hook := range hooksFor(info) {
-		target, isJmp := hookTarget(pid, hook.addr)
-		if !isJmp {
+		p, ok := hookedTo(pid, hook)
+		if !ok {
 			return 0, false
 		}
-		p := target - uintptr(hook.entryOffset)
 		if i == 0 {
 			page = p
 		} else if p != page {
@@ -557,11 +554,13 @@ func existingTrampoline(pid int, info *vdso.VDSOInfo) (page uintptr, ok bool) {
 
 // holdsTrampoline reports whether page in pid contains this build's trampoline code.
 func holdsTrampoline(pid int, page uintptr) bool {
-	code := make([]byte, trampoline.StateOffset)
-	if _, err := procmem.ReadMem(pid, page, code); err != nil {
+	want := pageCode()
+	got := make([]byte, len(want))
+	if _, err := procmem.ReadMem(pid, page, got); err != nil {
 		return false
 	}
-	return bytes.Equal(code, trampoline.Payload[:trampoline.StateOffset])
+	const state, end = trampoline.StateOffset, trampoline.StateOffset + trampoline.StateSize
+	return bytes.Equal(got[:state], want[:state]) && bytes.Equal(got[end:], want[end:])
 }
 
 // leftoverTrampoline finds the page that Uninstall left in pid, if there is one within

@@ -203,8 +203,8 @@ func TestInjectMechanics(t *testing.T) {
 	newPage := h.StateAddr - uintptr(trampoline.StateOffset)
 	if dest, ok := decodeJump(info.ClockGettimeAddr, jmpBytes); !ok {
 		t.Errorf("vDSO entry is % x, want a jump", jmpBytes)
-	} else if dest != newPage {
-		t.Errorf("jump goes to 0x%x, want 0x%x", dest, newPage)
+	} else if want := newPage + uintptr(landing(hooksFor(info)[0], jmpBytes)); dest != want {
+		t.Errorf("jump goes to 0x%x, want 0x%x", dest, want)
 	}
 
 	// 3 — writeState: write new values and read them back.
