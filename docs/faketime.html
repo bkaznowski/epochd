@@ -11,7 +11,7 @@
 <body>
 <header class="top">
   <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
-  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html" aria-current="page">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html" aria-current="page">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">epochd · CLI</a></nav>
   <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
 </header>
 
@@ -144,7 +144,7 @@ func TestTrialExpires(t *testing.T) {
 <p>In Docker, add <code>--cap-add SYS_PTRACE --security-opt seccomp=unconfined</code>.</p>
 
 <h2 id="problems">When it does not work</h2>
-<p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>faketimectl doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
+<p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>epochd doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
 <p>Complete, runnable examples (certificate expiry, a daily job, token expiry, clocks that disagree, a service with PostgreSQL) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
 
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>

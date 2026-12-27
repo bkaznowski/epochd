@@ -14,9 +14,9 @@ name: Release
 #   install.yaml         attached to the vX.Y.Z release: that version's manifests with
 #                        the images pinned to it
 #
-#   faketimectl_linux_ARCH.tar.gz, SHA256SUMS
+#   epochd_linux_ARCH.tar.gz, SHA256SUMS
 #                        attached to the vX.Y.Z release: the command line tool
-#   epochd-faketimectl:vX.Y.Z
+#   epochd-cli:vX.Y.Z
 #                        an image of those same binaries; also :latest
 #
 # Both tags and the follow-up commit are published in ONE atomic push, so a failure
@@ -245,15 +245,15 @@ jobs:
 
       # From a checkout of the tag, not of the bump commit after it, so that the binaries
       # report the version. In a dry run too: both must build before anything is published.
-      - name: Build faketimectl
+      - name: Build the command line tool
         run: |
           git -c advice.detachedHead=false clone --quiet --branch "$VERSION" . "$RUNNER_TEMP/tag-src"
-          bash scripts/build-faketimectl.sh "$RUNNER_TEMP/dist" "$RUNNER_TEMP/tag-src"
-          reported=$("$RUNNER_TEMP/dist/image/amd64/faketimectl" version)
+          bash scripts/build-cli.sh "$RUNNER_TEMP/dist" "$RUNNER_TEMP/tag-src"
+          reported=$("$RUNNER_TEMP/dist/image/amd64/epochd" version)
           echo "$reported"
-          [[ "$reported" == "faketimectl $VERSION "* ]] || { echo "::error::the binary does not report $VERSION"; exit 1; }
+          [[ "$reported" == "epochd $VERSION "* ]] || { echo "::error::the binary does not report $VERSION"; exit 1; }
           docker buildx build --platform linux/amd64,linux/arm64 \
-            --file Dockerfile.faketimectl "$RUNNER_TEMP/dist/image"
+            --file Dockerfile.cli "$RUNNER_TEMP/dist/image"
 
       # `git push --dry-run` talks to the remote and reports what it would accept
       # (credentials, branch rules, a main that moved) without changing anything. The
@@ -317,18 +317,18 @@ jobs:
           done
 
       # Safe to repeat. :latest is added with the release page's "latest" mark, below.
-      - name: Publish the faketimectl image
+      - name: Publish the command line image
         if: ${{ !inputs.dry_run }}
         env:
           OWNER: ${{ github.repository_owner }}
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --push \
-            --tag "ghcr.io/$OWNER/epochd-faketimectl:$VERSION" \
-            --file Dockerfile.faketimectl "$RUNNER_TEMP/dist/image"
+            --tag "ghcr.io/$OWNER/epochd-cli:$VERSION" \
+            --file Dockerfile.cli "$RUNNER_TEMP/dist/image"
 
       # Safe to repeat: a page that exists is left alone, and its files are replaced.
       # Only the root release may be "latest": the install instructions download
-      # install.yaml and faketimectl from releases/latest.
+      # install.yaml and epochd from releases/latest.
       - name: Create GitHub releases
         id: publish
         if: ${{ !inputs.dry_run }}
@@ -352,7 +352,7 @@ jobs:
           newest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate \
                      --jq '.[].ref | sub("^refs/tags/"; "")' | sort -V | tail -n 1)
           if [ "$newest" = "$VERSION" ]; then
-            image="ghcr.io/$OWNER/epochd-faketimectl"
+            image="ghcr.io/$OWNER/epochd-cli"
             docker buildx imagetools create --tag "$image:latest" "$image:$VERSION"
             gh release edit "$VERSION" --latest
             echo "latest=true" >> "$GITHUB_OUTPUT"

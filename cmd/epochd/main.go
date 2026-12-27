@@ -1,10 +1,10 @@
-// Command faketimectl manages epochd fake-time operations.
+// Command epochd changes the time that programs see. It is epochd's command line tool.
 // Controller subcommands talk to a running epochd controller (EPOCHD_URL or --url).
 // Injection subcommands directly patch a process via ptrace (Linux only).
 //
 // Usage:
 //
-//	faketimectl [--url=EPOCHD_URL] <command> [flags] [args]
+//	epochd [--url=EPOCHD_URL] <command> [flags] [args]
 //
 // Controller subcommands:
 //
@@ -48,7 +48,7 @@ var exitFunc = os.Exit
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(stderr, "faketimectl: "+err.Error())
+		fmt.Fprintln(stderr, "epochd: "+err.Error())
 		os.Exit(1)
 	}
 }
@@ -93,11 +93,11 @@ func run(args []string) error {
 	case "version", "--version", "-version":
 		return cmdVersion(args[1:])
 	default:
-		return fmt.Errorf("unknown command %q\nRun 'faketimectl help' for usage", args[0])
+		return fmt.Errorf("unknown command %q\nRun 'epochd help' for usage", args[0])
 	}
 }
 
-const usageText = `Usage: faketimectl <command> [flags]
+const usageText = `Usage: epochd <command> [flags]
 
 Controller subcommands (require --url flag or EPOCHD_URL environment variable):
   create   --namespace=NS --selector=SEL --time=RFC3339 [--ttl=DURATION]

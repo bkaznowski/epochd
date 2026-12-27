@@ -22,35 +22,35 @@ Kubernetes cluster.
 
 ## Try it
 
-`faketimectl run` starts a command on a fake clock. It needs no root and no cluster.
+`epochd run` starts a command on a fake clock. It needs no root and no cluster.
 
 ```bash
-curl -fsSL https://github.com/bkaznowski/epochd/releases/latest/download/faketimectl_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin faketimectl
+curl -fsSL https://github.com/bkaznowski/epochd/releases/latest/download/epochd_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin epochd
 
-faketimectl run --time=2030-01-01T00:00:00Z -- date -u
-faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u
+epochd run --time=2030-01-01T00:00:00Z -- date -u
+epochd run --time=2030-01-01T00:00:00Z --freeze -- date -u
 ```
 
-On an arm64 machine, use `faketimectl_linux_arm64.tar.gz`. With Go, you can instead run
-`go install github.com/bkaznowski/epochd/cmd/faketimectl@latest`.
+On an arm64 machine, use `epochd_linux_arm64.tar.gz`. With Go, you can instead run
+`go install github.com/bkaznowski/epochd/cmd/epochd@latest`.
 
 Find tests that will break on a leap day, at New Year or a year from now:
 
 ```bash
-faketimectl scan -- go test ./...
+epochd scan -- go test ./...
 ```
 
 The [GitHub Action](#github-action) does this every night.
 
-If it does not work, `faketimectl doctor` checks what your machine or container allows.
+If it does not work, `epochd doctor` checks what your machine or container allows.
 
 ## Ways to use it
 
 | You want to | Use | Docs |
 |-------------|-----|------|
-| Run a command, or change the clock of a running process | `faketimectl` | [Local processes](docs/local-processes.md) |
-| Find tests that will break at a future date | `faketimectl scan`, or the [GitHub Action](#github-action) | [CLI](https://bkaznowski.github.io/epochd/cli.html#scan) |
-| Change the clock of a running Docker container | `faketimectl docker` | [CLI](https://bkaznowski.github.io/epochd/cli.html#docker) |
+| Run a command, or change the clock of a running process | `epochd` | [Local processes](docs/local-processes.md) |
+| Find tests that will break at a future date | `epochd scan`, or the [GitHub Action](#github-action) | [CLI](https://bkaznowski.github.io/epochd/cli.html#scan) |
+| Change the clock of a running Docker container | `epochd docker` | [CLI](https://bkaznowski.github.io/epochd/cli.html#docker) |
 | Control the clock from Go tests on one machine | `pkg/faketime` | [Local processes](docs/local-processes.md#from-go) |
 | Control the clock of pods in a cluster | the controller and agent | [Below](#kubernetes) |
 
@@ -106,9 +106,9 @@ privileges. Then point the CLI at the controller:
 export EPOCHD_URL=http://localhost:8080   # for example, through kubectl port-forward
 export EPOCHD_TOKEN="$(kubectl -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d)"
 
-faketimectl create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
-faketimectl advance <id> --by=24h
-faketimectl delete <id>                   # back to the real clock
+epochd create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
+epochd advance <id> --by=24h
+epochd delete <id>                   # back to the real clock
 ```
 
 | Command | What it does |
@@ -139,7 +139,7 @@ The SDK is `github.com/bkaznowski/epochd/pkg/sdk`. See the
 
 Images are published as `ghcr.io/bkaznowski/epochd-agent` and
 `ghcr.io/bkaznowski/epochd-controller`. Each release is tagged with its version
-(`vX.Y.Z`); `latest` follows `main`. The CLI is in `ghcr.io/bkaznowski/epochd-faketimectl`,
+(`vX.Y.Z`); `latest` follows `main`. The CLI is in `ghcr.io/bkaznowski/epochd-cli`,
 where `latest` is the newest release.
 
 ## Known limitations

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// container is what faketimectl needs to know about a Docker container.
+// container is what epochd needs to know about a Docker container.
 type container struct {
 	ID    string
 	Name  string

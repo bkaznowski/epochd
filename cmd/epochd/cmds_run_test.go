@@ -148,9 +148,9 @@ func captureExit(t *testing.T) *int {
 	return &code
 }
 
-// `docker stop` sends SIGTERM to PID 1, which is faketimectl when it is a
+// `docker stop` sends SIGTERM to PID 1, which is epochd when it is a
 // container's entry point. It must reach the command it started, not just stop
-// faketimectl and orphan it.
+// epochd and orphan it.
 func TestRunForwardsSIGTERMToTheCommand(t *testing.T) {
 	requireTool(t, "sh")
 	requireTool(t, "sleep")
@@ -382,7 +382,7 @@ func TestRunVDSOTrackReachesChildren(t *testing.T) {
 	}
 }
 
-// The command's own exit status is faketimectl's.
+// The command's own exit status is epochd's.
 func TestRunPropagatesTheExitStatus(t *testing.T) {
 	requireTool(t, "sh")
 	captureStderr(t)

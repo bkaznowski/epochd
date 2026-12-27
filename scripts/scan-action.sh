@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# What the GitHub Action in action.yml runs: download faketimectl, run its scan, and put
+# What the GitHub Action in action.yml runs: download epochd, run its scan, and put
 # the report in the job's summary. The SCAN_ variables are the action's inputs.
 #
-# SCAN_FAKETIMECTL names a faketimectl to use instead of downloading one. CI sets it, to
+# SCAN_EPOCHD names an epochd to use instead of downloading one. CI sets it, to
 # test the action with the code of a pull request.
 set -euo pipefail
 
@@ -11,18 +11,18 @@ error() {
   exit 1
 }
 
-[ "$(uname -s)" = Linux ] || error "faketimectl scan needs a Linux runner, such as ubuntu-latest"
+[ "$(uname -s)" = Linux ] || error "epochd scan needs a Linux runner, such as ubuntu-latest"
 [ -n "${SCAN_COMMAND// /}" ] || error "the command input is empty"
 
-tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/faketimectl-XXXXXX")
+tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/epochd-XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-bin=${SCAN_FAKETIMECTL:-}
+bin=${SCAN_EPOCHD:-}
 if [ -z "$bin" ]; then
   case "$(uname -m)" in
     x86_64) arch=amd64 ;;
     aarch64) arch=arm64 ;;
-    *) error "there is no faketimectl for $(uname -m)" ;;
+    *) error "there is no epochd for $(uname -m)" ;;
   esac
   version=${SCAN_VERSION:-}
   if [ -z "$version" ] && [[ "${SCAN_REF:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -33,13 +33,14 @@ if [ -z "$bin" ]; then
     "" | latest) from=$releases/latest/download ;;
     *) from=$releases/download/$version ;;
   esac
-  file=faketimectl_linux_$arch.tar.gz
-  for f in "$file" SHA256SUMS; do
-    curl -fsSL --retry 3 -o "$tmp/$f" "$from/$f" || error "cannot download $from/$f"
-  done
+  curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$from/SHA256SUMS" || error "cannot download $from/SHA256SUMS"
+  name=epochd
+  grep -q " ${name}_linux_$arch.tar.gz\$" "$tmp/SHA256SUMS" || name=faketimectl # up to v0.22; remove once a later one is out
+  file=${name}_linux_$arch.tar.gz
+  curl -fsSL --retry 3 -o "$tmp/$file" "$from/$file" || error "cannot download $from/$file"
   (cd "$tmp" && grep " $file\$" SHA256SUMS | sha256sum --check --quiet) || error "the checksum of $file is wrong"
-  tar -xzf "$tmp/$file" -C "$tmp" faketimectl
-  bin=$tmp/faketimectl
+  tar -xzf "$tmp/$file" -C "$tmp" "$name"
+  bin=$tmp/$name
 fi
 "$bin" version
 
@@ -56,7 +57,7 @@ command=${SCAN_COMMAND%"${SCAN_COMMAND##*[![:space:]]}"}
 fail=${SCAN_FAIL:-true}
 unset "${!SCAN_@}" # the command does not need them
 mkdir "$tmp/github"
-export FAKETIMECTL_SCAN_GITHUB=$tmp/github # see scanresult.go; a faketimectl before v0.22.0 ignores it
+export EPOCHD_SCAN_GITHUB=$tmp/github # see scanresult.go; older versions ignore it
 
 # The shell splits the command into words, so quotes in it work.
 status=0
@@ -99,7 +100,7 @@ if [ "$found" = true ]; then
     [ "$fail" = false ] || exit "$status"
     exit 0
   fi
-  # From here on, for a faketimectl without those files.
+  # From here on, for a version without those files.
   starts=$(sed -nE 's/^  \S+ +(works at .*, fails at .*)$/\1/p' "$tmp/report")
   if [ -n "$starts" ]; then
     while read -r line; do

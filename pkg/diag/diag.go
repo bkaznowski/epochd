@@ -1,5 +1,5 @@
 // Package diag checks whether this machine, user and sandbox can run epochd's fake
-// clock, and says what to change when it cannot. It is what `faketimectl doctor`
+// clock, and says what to change when it cannot. It is what `epochd doctor`
 // prints, what faketime.Diagnose returns, and what to paste into a bug report.
 //
 // The checks read what the kernel exposes (ptrace_scope, capabilities, seccomp, the

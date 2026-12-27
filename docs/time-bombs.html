@@ -15,7 +15,7 @@
 <body>
 <header class="top">
   <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
-  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">epochd · CLI</a></nav>
   <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
 </header>
 
@@ -67,9 +67,9 @@ parse("7-4-76")   # 31 December 2026: 4 July 1976
 
 <h2 id="check">Check your own project</h2>
 <p>I did this with <a href="https://github.com/bkaznowski/epochd">epochd</a>, an open source tool I maintain that changes the time a Linux program sees. Its <code>scan</code> command runs your tests at awkward dates and finds the day they start to fail:</p>
-<pre><code class="sh">faketimectl scan -- go test ./...
-faketimectl scan -- pytest
-faketimectl scan -- npm test</code></pre>
+<pre><code class="sh">epochd scan -- go test ./...
+epochd scan -- pytest
+epochd scan -- npm test</code></pre>
 <p>It runs on Linux, needs no code changes, and has a <a href="cli.html#action">GitHub Action</a> for nightly checks. It has limits: tests that need the network, or that already fail, can’t be checked, and I had to skip some of those here.</p>
 <p>If it finds something in your project, I’d love to hear about it.</p>
 <p><em>I used Claude, an AI assistant, to run the scans, track down the causes and help write this post.</em></p>

@@ -3,43 +3,43 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>faketimectl — command line</title>
-<meta name="description" content="Reference for the faketimectl command line tool.">
+<title>epochd — command line</title>
+<meta name="description" content="Reference for the epochd command line tool.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%237c6cff' stroke-width='3'/%3E%3Cpath d='M16 8v8l6 4' fill='none' stroke='%237c6cff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="top">
   <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
-  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html" aria-current="page">faketimectl · CLI</a></nav>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html" aria-current="page">epochd · CLI</a></nav>
   <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
 </header>
 
 <div class="wrap doc">
 <nav class="toc" aria-label="On this page"><span>On this page</span><a href="#install">Install</a><a href="#run">Run a command</a><a href="#scan">Find time bombs</a><a href="#action">GitHub Action</a><a href="#inject">Running process</a><a href="#docker">Change a container</a><a href="#cluster">Cluster</a><a href="#doctor">Doctor</a></nav>
 <main>
-<h1>faketimectl</h1>
+<h1>The epochd command</h1>
 <p class="lead">The command line tool. Run a command on a fake clock, change a running process, or manage timeshifts on a cluster.</p>
 
 <h2 id="install">Install</h2>
-<p>For Linux on x86-64. On arm64, use <code>faketimectl_linux_arm64.tar.gz</code>.</p>
-<pre><code class="sh">curl -fsSL https://github.com/bkaznowski/epochd/releases/latest/download/faketimectl_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin faketimectl</code></pre>
-<p>Checksums are on the <a href="https://github.com/bkaznowski/epochd/releases/latest">release page</a>. There is also a container image, <code>ghcr.io/bkaznowski/epochd-faketimectl</code>. With Go:</p>
-<pre><code class="sh">go install github.com/bkaznowski/epochd/cmd/faketimectl@latest</code></pre>
+<p>For Linux on x86-64. On arm64, use <code>epochd_linux_arm64.tar.gz</code>.</p>
+<pre><code class="sh">curl -fsSL https://github.com/bkaznowski/epochd/releases/latest/download/epochd_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin epochd</code></pre>
+<p>Checksums are on the <a href="https://github.com/bkaznowski/epochd/releases/latest">release page</a>. There is also a container image, <code>ghcr.io/bkaznowski/epochd-cli</code>. With Go:</p>
+<pre><code class="sh">go install github.com/bkaznowski/epochd/cmd/epochd@latest</code></pre>
 
 <h2 id="run">Run a command</h2>
 <p>No root and no cluster needed. Linux only.</p>
-<pre><code class="sh">faketimectl run --time=2030-12-31T23:59:55Z --track -- sh -c &#x27;date -u; sleep 10; date -u&#x27;
-faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
+<pre><code class="sh">epochd run --time=2030-12-31T23:59:55Z --track -- sh -c &#x27;date -u; sleep 10; date -u&#x27;
+epochd run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
 <div class="table"><table><thead><tr><th>Flag</th><th>Does</th></tr></thead><tbody><tr><td><code>--time</code></td><td>The time to fake, in RFC 3339</td></tr><tr><td><code>--freeze</code></td><td>Pin the clock there</td></tr><tr><td><code>--track</code></td><td>Fake the processes the command starts too</td></tr><tr><td><code>--mode</code></td><td><code>vdso</code> (default) or <code>preload</code>. See <a href="faketime.html#modes">modes</a>.</td></tr></tbody></table></div>
 
 <h2 id="scan">Find time bombs</h2>
 <p>Some tests pass today and fail on 29 February, or a year from now when a test certificate expires. <code>scan</code> runs a command at a set of awkward dates and reports where it fails. No root and no cluster needed. Linux only.</p>
-<pre><code class="sh">faketimectl scan -- go test ./...
-faketimectl scan --list                              # show the dates
-faketimectl scan --only=leap-day,year-2038 -- ./check.sh
-faketimectl scan --at=2030-06-01 -- npm test         # only this date
-faketimectl scan --within=2y -- go test ./...        # no error for later failures</code></pre>
+<pre><code class="sh">epochd scan -- go test ./...
+epochd scan --list                              # show the dates
+epochd scan --only=leap-day,year-2038 -- ./check.sh
+epochd scan --at=2030-06-01 -- npm test         # only this date
+epochd scan --within=2y -- go test ./...        # no error for later failures</code></pre>
 <p>It covers the 31st, New Year, 29 February, both clock changes in your time zone, a year from now, and 2038. It exits with status 1 if any date fails, so it can run as a nightly job. With <code>--within=2y</code>, it still reports failures that start later than that, but they are no error. It takes years, months or days: <code>2y</code>, <code>18m</code>, <code>90d</code>.</p>
 <ul>
 <li>The command runs once per date, plus once at today’s date to check that it works.</li>
@@ -60,7 +60,7 @@ TZ=Asia/Kathmandu go test -count=1 ./...     # not a whole number of hours from 
 
 <h3 id="languages">Other languages</h3>
 <p><code>scan</code> takes any command that exits with an error when a test fails. These find a planted time bomb, to the day:</p>
-<div class="table"><table><thead><tr><th>Language</th><th>Command</th></tr></thead><tbody><tr><td>Python</td><td><code>faketimectl scan -- pytest</code>, also with <code>pytest-xdist</code></td></tr><tr><td>JavaScript</td><td><code>faketimectl scan -- npm test</code>, with Jest or Node’s own test runner</td></tr><tr><td>Java, Maven</td><td><code>faketimectl scan -- mvn test</code></td></tr><tr><td>Java, Gradle</td><td><code>faketimectl scan -- ./gradlew --no-daemon test --rerun</code></td></tr><tr><td>Ruby</td><td><code>faketimectl scan -- ruby test/my_test.rb</code>, with Minitest</td></tr><tr><td>Rust</td><td><code>faketimectl scan -- cargo test</code></td></tr><tr><td>PHP</td><td><code>faketimectl scan -- php my_test.php</code></td></tr></tbody></table></div>
+<div class="table"><table><thead><tr><th>Language</th><th>Command</th></tr></thead><tbody><tr><td>Python</td><td><code>epochd scan -- pytest</code>, also with <code>pytest-xdist</code></td></tr><tr><td>JavaScript</td><td><code>epochd scan -- npm test</code>, with Jest or Node’s own test runner</td></tr><tr><td>Java, Maven</td><td><code>epochd scan -- mvn test</code></td></tr><tr><td>Java, Gradle</td><td><code>epochd scan -- ./gradlew --no-daemon test --rerun</code></td></tr><tr><td>Ruby</td><td><code>epochd scan -- ruby test/my_test.rb</code>, with Minitest</td></tr><tr><td>Rust</td><td><code>epochd scan -- cargo test</code></td></tr><tr><td>PHP</td><td><code>epochd scan -- php my_test.php</code></td></tr></tbody></table></div>
 <p><strong>The tests must really run, and be started by the command.</strong> A tool that hands them to a background process that is already running, or that reuses earlier passes, reports no time bombs whatever the date. Gradle does both, so <code>scan</code> refuses it without the two flags above. It cannot tell if a script runs Gradle, or for other tools that work this way, such as Bazel, Nx and Turborepo: turn off their daemon and cache yourself.</p>
 <p>Leaving out tests that fail today only works with <code>go test</code>. With other tools, skip them with the tool’s own option, such as <code>pytest --deselect</code>.</p>
 
@@ -85,36 +85,36 @@ jobs:
         with:
           command: go test ./...
           within: 2y</code></pre>
-<div class="table"><table><thead><tr><th>Input</th><th>Does</th></tr></thead><tbody><tr><td><code>command</code></td><td>What to run, as one simple command. <code>go test ./...</code> if not set. Put several commands in a script.</td></tr><tr><td><code>working-directory</code></td><td>Where to run it</td></tr><tr><td><code>at</code></td><td>Dates to use instead of the built-in ones, separated by spaces</td></tr><tr><td><code>only</code></td><td>Which built-in dates to use, separated by commas</td></tr><tr><td><code>within</code></td><td>Only fail the job for failures that start within this time, such as <code>2y</code>, <code>18m</code> or <code>90d</code>. Later ones are warnings. Without it, any failure counts.</td></tr><tr><td><code>quick</code></td><td><code>true</code> to run once per date, without the extra runs</td></tr><tr><td><code>timezone</code></td><td>Such as <code>Europe/London</code>. Runners use UTC, where the clocks never change, so the two clock-change dates are left out unless you set this.</td></tr><tr><td><code>fail</code></td><td><code>false</code> to report time bombs without failing the job</td></tr><tr><td><code>version</code></td><td>The faketimectl release to use, if not the action’s own</td></tr></tbody></table></div>
+<div class="table"><table><thead><tr><th>Input</th><th>Does</th></tr></thead><tbody><tr><td><code>command</code></td><td>What to run, as one simple command. <code>go test ./...</code> if not set. Put several commands in a script.</td></tr><tr><td><code>working-directory</code></td><td>Where to run it</td></tr><tr><td><code>at</code></td><td>Dates to use instead of the built-in ones, separated by spaces</td></tr><tr><td><code>only</code></td><td>Which built-in dates to use, separated by commas</td></tr><tr><td><code>within</code></td><td>Only fail the job for failures that start within this time, such as <code>2y</code>, <code>18m</code> or <code>90d</code>. Later ones are warnings. Without it, any failure counts.</td></tr><tr><td><code>quick</code></td><td><code>true</code> to run once per date, without the extra runs</td></tr><tr><td><code>timezone</code></td><td>Such as <code>Europe/London</code>. Runners use UTC, where the clocks never change, so the two clock-change dates are left out unless you set this.</td></tr><tr><td><code>fail</code></td><td><code>false</code> to report time bombs without failing the job</td></tr><tr><td><code>version</code></td><td>The epochd release to use, if not the action’s own</td></tr></tbody></table></div>
 <p>To see a real report, or a workflow to copy, look at the <a href="https://github.com/bkaznowski/epochd-action-example">example project</a>. Its <code>Time bombs</code> workflow fails on purpose.</p>
 <p>The output <code>found</code> is <code>true</code> or <code>false</code>. If the scan itself cannot run, the job fails whatever <code>fail</code> says.</p>
 
 <h2 id="inject">Change a running process</h2>
 <p>Needs <code>root</code> or <code>CAP_SYS_PTRACE</code>. Linux only.</p>
-<pre><code class="sh">sudo faketimectl inject --pid=1234 --time=2030-01-01T00:00:00Z
-sudo faketimectl reset --pid=1234</code></pre>
+<pre><code class="sh">sudo epochd inject --pid=1234 --time=2030-01-01T00:00:00Z
+sudo epochd reset --pid=1234</code></pre>
 
 <h2 id="docker">Change a Docker container</h2>
 <p>Works on a container that is already running, with no change to its image. Give a container name or ID, or the name of a Compose service. Needs <code>root</code>, and Docker on the same Linux machine.</p>
-<pre><code class="sh">sudo faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z
-sudo faketimectl docker reset my-postgres</code></pre>
+<pre><code class="sh">sudo epochd docker set my-postgres --time=2030-01-01T00:00:00Z
+sudo epochd docker reset my-postgres</code></pre>
 <p>This covers the processes running at that moment. Programs started afterwards, by <code>docker exec</code> or a shell script, read real time. To cover those too, add <code>--watch</code>. It keeps running, checks twice a second, follows the container through a restart, and puts the clock back when you press Ctrl-C. A program that finishes between two checks is still missed.</p>
-<aside class="note"><strong>Without root, or inside a virtual machine</strong><p>faketimectl can also run in a helper container that shares the host’s process list:</p></aside>
+<aside class="note"><strong>Without root, or inside a virtual machine</strong><p>The command can also run in a helper container that shares the host’s process list:</p></aside>
 <pre><code class="sh">docker run --rm --pid=host --cap-add SYS_PTRACE \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  ghcr.io/bkaznowski/epochd-faketimectl docker set my-postgres --time=2030-01-01T00:00:00Z</code></pre>
+  ghcr.io/bkaznowski/epochd-cli docker set my-postgres --time=2030-01-01T00:00:00Z</code></pre>
 <p>This may also work with Docker Desktop on Mac and Windows, but that has not been tested.</p>
 
 <h2 id="cluster">Manage a cluster</h2>
 <p>Needs <a href="epochd.html#install">epochd installed</a>, with <code>EPOCHD_URL</code> and <code>EPOCHD_TOKEN</code> set.</p>
-<pre><code class="sh">faketimectl create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
-faketimectl advance &lt;id&gt; --by=24h
-faketimectl delete &lt;id&gt;</code></pre>
+<pre><code class="sh">epochd create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
+epochd advance &lt;id&gt; --by=24h
+epochd delete &lt;id&gt;</code></pre>
 <div class="table"><table><thead><tr><th>Command</th><th>Does</th></tr></thead><tbody><tr><td><code>create --namespace --selector --time [--ttl] [--freeze]</code></td><td>Fake the clock of matching pods</td></tr><tr><td><code>list</code>, <code>get &lt;id&gt;</code></td><td>Show timeshifts</td></tr><tr><td><code>update &lt;id&gt; --time [--freeze]</code></td><td>Move to a new time</td></tr><tr><td><code>advance &lt;id&gt; --by</code></td><td>Move by a duration</td></tr><tr><td><code>delete &lt;id&gt;</code></td><td>Back to the real clock</td></tr><tr><td><code>status &lt;id&gt;</code></td><td>Per-container state</td></tr><tr><td><code>resolve --namespace --selector</code></td><td>Preview matching pods</td></tr></tbody></table></div>
 
 <h2 id="doctor">Check a machine</h2>
 <p><code>doctor</code> reports whether this machine, user and container can fake a clock, and what to change if not. Include its output in bug reports.</p>
-<pre><code class="sh">faketimectl doctor</code></pre>
+<pre><code class="sh">epochd doctor</code></pre>
 
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
 </main>

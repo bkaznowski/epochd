@@ -2223,7 +2223,7 @@ func scrubPreloadEnv(cmd *exec.Cmd) {
 // preload library is extracted to, and, unless opts.NoProbe, a live probe of each mode
 // (a short program is started with its clock faked two days ahead and what it prints is
 // checked). Print the report with its String method, or marshal it to JSON. It is what
-// `faketimectl doctor` runs, and what to include in a bug report. It starts and traces a
+// `epochd doctor` runs, and what to include in a bug report. It starts and traces a
 // short-lived process, so call it from a program that is allowed to, at startup rather
 // than in a hot path.
 func Diagnose(opts diag.Options) diag.Report {
@@ -2235,7 +2235,7 @@ func Diagnose(opts diag.Options) diag.Report {
 // problem with the program being started.
 func explainPtrace(err error) error {
 	if errors.Is(err, syscall.EPERM) {
-		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child, CAP_SYS_PTRACE or kernel.yama.ptrace_scope of 0 or 1; ModePreload needs none of this; faketime.Diagnose, or `faketimectl doctor`, shows which applies here)", err)
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child, CAP_SYS_PTRACE or kernel.yama.ptrace_scope of 0 or 1; ModePreload needs none of this; faketime.Diagnose, or `epochd doctor`, shows which applies here)", err)
 	}
 	return err
 }

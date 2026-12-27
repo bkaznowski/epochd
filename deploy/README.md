@@ -24,7 +24,7 @@ code.
 
 | Secret key | Who presents it | Who requires it |
 |------------|-----------------|-----------------|
-| `api-token` | clients of the controller API (`faketimectl`, the Go SDK, your tests) | the controller |
+| `api-token` | clients of the controller API (`epochd`, the Go SDK, your tests) | the controller |
 | `agent-token` | the controller, when it calls an agent | each node agent |
 
 The agent can change the clock of any process on its node (it runs with `hostPID` and attaches to them), so it must not trust anyone who merely reaches its port. It is not a privileged container, but see "What the agent can do" below before treating that as safe.
@@ -36,7 +36,7 @@ Clients pass their token as `Authorization: Bearer <token>`:
 ```bash
 export EPOCHD_URL=http://epochd-controller.epochd.svc
 export EPOCHD_TOKEN="$(kubectl -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d)"
-faketimectl list
+epochd list
 ```
 
 ```go

@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	dockerUsage = "usage: faketimectl docker set CONTAINER --time=RFC3339 [--freeze] [--watch]\n" +
-		"       faketimectl docker reset CONTAINER"
+	dockerUsage = "usage: epochd docker set CONTAINER --time=RFC3339 [--freeze] [--watch]\n" +
+		"       epochd docker reset CONTAINER"
 	// watchInterval is how often --watch looks for new processes.
 	watchInterval = 500 * time.Millisecond
 	// maxWatchAttempts is how often --watch tries a process it cannot fake.
@@ -173,7 +173,7 @@ func findContainers(ctx context.Context, name string) (*dockerAPI, []container, 
 	for _, c := range found {
 		if _, err := k8sresolve.LookupPIDs(c.ID); err != nil {
 			return nil, nil, fmt.Errorf("%s is running, but its processes cannot be seen from here. "+
-				"Docker may be running in a virtual machine, as Docker Desktop does, or faketimectl in a container without --pid=host", c.Name)
+				"Docker may be running in a virtual machine, as Docker Desktop does, or epochd in a container without --pid=host", c.Name)
 		}
 	}
 	return api, found, nil
@@ -314,7 +314,7 @@ func watchContainers(ctx context.Context, api *dockerAPI, fakes []*containerFake
 				continue
 			}
 			if _, lookup := k8sresolve.LookupPIDs(f.c.ID); lookup == nil {
-				fmt.Fprintf(stderr, "faketimectl: %s: %v\n", f.c.Name, err)
+				fmt.Fprintf(stderr, "epochd: %s: %v\n", f.c.Name, err)
 				continue
 			}
 			// It has no processes: stopped, which may be a restart, or removed.
