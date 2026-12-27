@@ -34,13 +34,11 @@ if [ -z "$bin" ]; then
     *) from=$releases/download/$version ;;
   esac
   curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$from/SHA256SUMS" || error "cannot download $from/SHA256SUMS"
-  name=epochd
-  grep -q " ${name}_linux_$arch.tar.gz\$" "$tmp/SHA256SUMS" || name=faketimectl # up to v0.22; remove once a later one is out
-  file=${name}_linux_$arch.tar.gz
+  file=epochd_linux_$arch.tar.gz
   curl -fsSL --retry 3 -o "$tmp/$file" "$from/$file" || error "cannot download $from/$file"
   (cd "$tmp" && grep " $file\$" SHA256SUMS | sha256sum --check --quiet) || error "the checksum of $file is wrong"
-  tar -xzf "$tmp/$file" -C "$tmp" "$name"
-  bin=$tmp/$name
+  tar -xzf "$tmp/$file" -C "$tmp" epochd
+  bin=$tmp/epochd
 fi
 "$bin" version
 
