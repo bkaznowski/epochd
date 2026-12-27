@@ -1562,7 +1562,7 @@ func (c *ChildTracker) watchLoop() {
 		// One wait covers everything this tracker follows, however many threads that is.
 		// It cannot take another tracker's events: WNOTHREAD limits it to what the
 		// calling thread started or attached to, and each tracker does both on a thread
-		// of its own.
+		// of its own, which had started nothing before.
 		found := c.drain()
 
 		if !found {

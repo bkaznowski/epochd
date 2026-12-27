@@ -87,10 +87,12 @@ func NewTracer() *Tracer {
 // given, once it holds that thread.
 func (t *Tracer) loop(locked chan<- struct{}) {
 	runtime.LockOSThread()
-	if unix.Gettid() == unix.Getpid() {
+	if unix.Gettid() == unix.Getpid() || threadHasChildren() {
 		// Go cannot end the process's main thread: it parks it for good, and
-		// anything still traced from it would stay traced. Move to another
-		// thread, holding this one until the new goroutine has its own.
+		// anything still traced from it would stay traced. And a thread that has
+		// started processes is told about them by wait4(-1), whoever they belong
+		// to. Move to another thread, holding this one until the new goroutine has
+		// its own.
 		next := make(chan struct{})
 		go t.loop(next)
 		<-next
@@ -115,6 +117,17 @@ func (t *Tracer) loop(locked chan<- struct{}) {
 				waitGone(t.hold)
 			}
 			return
+		}
+	}
+}
+
+// threadHasChildren reports whether the calling thread has a child process. Go reuses
+// threads, so it can be one that any part of the program started.
+func threadHasChildren() bool {
+	for {
+		err := unix.Waitid(unix.P_ALL, 0, nil, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT|unix.WNOTHREAD|unix.WALL, nil)
+		if !errors.Is(err, unix.EINTR) {
+			return !errors.Is(err, unix.ECHILD)
 		}
 	}
 }
