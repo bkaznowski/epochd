@@ -560,7 +560,7 @@ func holdsTrampoline(pid int, page uintptr) bool {
 		return false
 	}
 	const state, end = trampoline.StateOffset, trampoline.StateOffset + trampoline.StateSize
-	return bytes.Equal(got[:state], want[:state]) && bytes.Equal(got[end:], want[end:])
+	return bytes.Equal(got[:state-32], want[:state-32]) && bytes.Equal(got[end:], want[end:])
 }
 
 // leftoverTrampoline finds the page that Uninstall left in pid, if there is one within
@@ -751,7 +751,7 @@ func (h *Handle) verifyTrampoline() error {
 		}
 		return fmt.Errorf("%w: %v", ErrHooksLost, err)
 	}
-	if !bytes.Equal(code, trampoline.Payload[:trampoline.StateOffset]) {
+	if !bytes.Equal(code[:trampoline.StateOffset-32], trampoline.Payload[:trampoline.StateOffset-32]) {
 		return ErrHooksLost
 	}
 	return nil

@@ -1,0 +1,1 @@
+SECTIONS { . = 0; .text : { *(.text.entry) *(.text.wait) } . = ALIGN(16); .data : { *(.state) } /DISCARD/ : { *(.comment) *(.eh_frame) *(.note*) } }

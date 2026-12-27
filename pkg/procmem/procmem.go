@@ -1316,3 +1316,8 @@ func procState(pid int) string {
 	}
 	return strings.Join(out, ", ")
 }
+
+// SetRegsPID is part of an experiment.
+func (t *Tracer) SetRegsPID(tid int, r *unix.PtraceRegs) error {
+	return t.do(func() error { return unix.PtraceSetRegs(tid, r) })
+}

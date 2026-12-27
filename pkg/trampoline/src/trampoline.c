@@ -98,6 +98,10 @@ struct state {
 __attribute__((section(".tramp_state"), used))
 static volatile struct state g_state = { 0, 0, MASK_ENABLED, 0, 0 };
 
+/* EXPERIMENT: nanoseconds added to CLOCK_MONOTONIC and friends. Only ever grows. */
+__attribute__((section(".tramp_mono"), used, aligned(16)))
+static volatile int64_t g_mono[2] = { 0, 0 };
+
 #if defined(__x86_64__)
 
 /* The `syscall` instruction clobbers rcx (return rip) and r11 (rflags). */
@@ -225,7 +229,15 @@ __attribute__((section(".tramp_text.clock_gettime"), used))
 int clock_gettime_entry(int clk_id, struct timespec *tp)
 {
     if (clk_id != CLOCK_REALTIME && clk_id != CLOCK_REALTIME_COARSE)
-        return (int)raw_syscall2(SYS_clock_gettime, clk_id, (long)tp);
+    {
+        long rc = raw_syscall2(SYS_clock_gettime, clk_id, (long)tp);
+        int64_t m = g_mono[0];
+        if (rc || !m || !(clk_id == 1 || clk_id == 4 || clk_id == 6 || clk_id == 7))
+            return (int)rc;
+        int64_t sec = tp->tv_sec + g_mono[1], nsec = tp->tv_nsec;
+        tp->tv_sec = sec; tp->tv_nsec = nsec;
+        return 0;
+    }
 
     struct snap st = read_state();
     if (!(st.mask & MASK_ENABLED))

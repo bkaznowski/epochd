@@ -19,8 +19,9 @@ SECTIONS
         *(.tramp_text.time)
     }
 
-    . = ALIGN(8);
+    . = ALIGN(16);
     .data : {
+        *(.tramp_mono)
         *(.tramp_state)
     }
 
