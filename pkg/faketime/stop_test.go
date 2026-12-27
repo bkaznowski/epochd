@@ -150,4 +150,41 @@ func TestSessionStopBeforeTheSessionForgets(t *testing.T) {
 	if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
 		t.Errorf("Stop of a program that has exited: %v", err)
 	}
+
+	// It can also let go just after Stop has looked, before Stop waits.
+	s.mu.Lock()
+	delete(s.cmds, cmd.Process.Pid)
+	delete(s.cmdWaiters, cmd.Process.Pid)
+	s.mu.Unlock()
+	if err := s.waitStopped(cmd, nil); err != nil {
+		t.Errorf("waiting for a program that the session has let go of: %v", err)
+	}
+}
+
+// A session lets go of a command once it is known to have exited, and only then: each
+// one it keeps holds a file descriptor.
+func TestSessionForgetsStoppedCommands(t *testing.T) {
+	for name, opts := range stopModes {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(24*time.Hour), opts...)
+			defer s.Close() //nolint:errcheck
+			stopped, running := startShell(t, s, "echo ready; read x"), startShell(t, s, "echo ready; read x")
+			if err := s.Stop(stopped, syscall.SIGKILL); err != nil {
+				t.Fatal(err)
+			}
+			held := func(cmd *exec.Cmd) bool {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.cmds[cmd.Process.Pid] == cmd
+			}
+			for deadline := time.Now().Add(5 * time.Second); held(stopped); time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the session still holds a command that has exited")
+				}
+			}
+			if !held(running) {
+				t.Error("the session let go of a command that is still running")
+			}
+		})
+	}
 }

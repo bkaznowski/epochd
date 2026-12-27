@@ -2022,6 +2022,9 @@ func (s *Session) PIDs() []int {
 	return pids
 }
 
+// errNotInSession is what WaitPID says of a pid the session does not know, or no longer does.
+var errNotInSession = errors.New("not found in this session")
+
 // WaitPID blocks until pid — the top-level pid from a previous call to
 // Start (not a forked descendant) — exits, and returns its final wait
 // status. Works the same way regardless of whether tracking is enabled for
@@ -2069,7 +2072,7 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 	if !ok {
 		if cmd == nil {
 			s.mu.Unlock()
-			return unix.WaitStatus(0), fmt.Errorf("faketime: Session.WaitPID: pid %d not found in this session", pid)
+			return unix.WaitStatus(0), fmt.Errorf("faketime: Session.WaitPID: pid %d %w", pid, errNotInSession)
 		}
 		if s.cmdWaiters == nil {
 			s.cmdWaiters = make(map[int]*cmdWaiter)

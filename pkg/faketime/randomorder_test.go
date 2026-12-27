@@ -193,3 +193,46 @@ func (p *randomProgram) expect(now func() time.Time) error {
 	}
 	return nil
 }
+
+// A process forked by a program that was itself started with exec has its hooks where
+// that program's are, not where the first program's are.
+func TestTrackedForkAfterExecFollowsTheClock(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("needs bash")
+	}
+	start := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	s := NewSession(start, WithTracking())
+	defer s.Close() //nolint:errcheck
+	// sh starts bash with exec, and bash forks a subshell, which does the reading. The
+	// echo keeps each shell from replacing itself with the last command.
+	cmd := exec.Command("sh", "-c", `bash -c '(while read -r _; do printf "%(%s)T\n" -1; done; :); echo' ; echo`)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	p := &randomProgram{cmd: cmd, in: in, out: bufio.NewReader(out)}
+	since := time.Now()
+	if err := p.expect(func() time.Time { return start.Add(time.Since(since)) }); err != nil {
+		t.Fatal(err)
+	}
+	for year := 2031; year < 2041; year++ {
+		date := time.Date(year, 6, 1, 0, 0, 0, 0, time.UTC)
+		if err := s.Freeze(date); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.expect(func() time.Time { return date }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in.Close() //nolint:errcheck
+	if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+		t.Error(err)
+	}
+}

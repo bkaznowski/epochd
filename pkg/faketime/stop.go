@@ -74,11 +74,13 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 // waitStopped waits for cmd to exit. ct is its tracker, if it has one.
 func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 	if ct == nil {
-		// ECHILD: its tracker has seen it exit, but the session has not let go of it yet.
-		if _, err := s.WaitPID(cmd.Process.Pid); !errors.Is(err, syscall.ECHILD) {
-			return err
+		// The session lets go of a tracked program some time after it has exited. Before
+		// that there is no child left to wait for, and after it the pid is unknown.
+		_, err := s.WaitPID(cmd.Process.Pid)
+		if errors.Is(err, syscall.ECHILD) || errors.Is(err, errNotInSession) {
+			return nil
 		}
-		return nil
+		return err
 	}
 	if _, err := ct.Wait(); err == nil {
 		return nil
