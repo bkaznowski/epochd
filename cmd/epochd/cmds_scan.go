@@ -35,6 +35,8 @@ func cmdScan(args []string) error {
 	verbose := fs.Bool("verbose", false, "show the command's output as it runs")
 	quick := fs.Bool("quick", false, "run once per date: do not check failures again, or look for the day they start")
 	within := fs.String("within", "", "only exit with an error for failures that start within this `time` from now, such as 2y, 18m or 90d (years, months, days)")
+	asJSON := fs.Bool("json", false, "print the result as JSON when the scan ends; the usual report goes to standard error")
+	junit := fs.String("junitxml", "", "also write the result to this `file`, in the JUnit XML format that CI systems read")
 	var extra []string
 	fs.Func("at", "also run at this `date`, 2030-01-31 or RFC 3339; may be repeated. Without --only, replaces the built-in dates", func(s string) error {
 		extra = append(extra, s)
@@ -72,6 +74,9 @@ func cmdScan(args []string) error {
 		}
 	}
 	if *list {
+		if *asJSON || *junit != "" {
+			return errors.New("scan: --list runs nothing, so it cannot be combined with --json or --junitxml")
+		}
 		for _, d := range dates {
 			fmt.Fprintf(stdout, "%-15s %s  %s\n", d.Name, d.Time.Format("2006-01-02 15:04"), d.Why)
 		}
@@ -80,7 +85,7 @@ func cmdScan(args []string) error {
 
 	command := fs.Args()
 	if len(command) == 0 {
-		return fmt.Errorf("scan: a command is required\nusage: epochd scan [--only=NAMES] [--at=DATE]... [--within=TIME] [--quick] [--verbose] [--] COMMAND [ARGS]")
+		return fmt.Errorf("scan: a command is required\nusage: epochd scan [--only=NAMES] [--at=DATE]... [--within=TIME] [--quick] [--verbose] [--json] [--junitxml=FILE] [--] COMMAND [ARGS]")
 	}
 	self, err := scanSelf()
 	if err != nil {
@@ -92,7 +97,18 @@ func cmdScan(args []string) error {
 	github := os.Getenv(scanGitHubEnv)
 	os.Unsetenv(scanGitHubEnv) //nolint:errcheck // not for the command
 
-	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick, limit: limit, now: now}
+	s := &scanner{self: self, command: command, verbose: *verbose, quick: *quick, limit: limit, now: now, out: stdout}
+	if *asJSON {
+		s.out = stderr
+	}
+	var junitFile *os.File
+	if *junit != "" {
+		// Now, as a scan takes long. If it fails, the result of an earlier one is gone too.
+		if junitFile, err = os.Create(*junit); err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
+		defer junitFile.Close() //nolint:errcheck // closed below if it matters
+	}
 	if err := s.prepare(); err != nil {
 		return fmt.Errorf("scan: %w", err)
 	}
@@ -104,6 +120,16 @@ func cmdScan(args []string) error {
 	}
 	if github != "" {
 		if err := s.writeGitHub(github); err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
+	}
+	if junitFile != nil {
+		if err := errors.Join(s.writeJUnit(junitFile), junitFile.Close()); err != nil {
+			return fmt.Errorf("scan: %w", err)
+		}
+	}
+	if *asJSON {
+		if err := s.writeJSON(stdout, failed > 0); err != nil {
 			return fmt.Errorf("scan: %w", err)
 		}
 	}
@@ -121,6 +147,7 @@ type scanner struct {
 	verbose bool
 	quick   bool
 	limit   time.Time // failures that start later do not fail the scan; zero for no limit
+	out     io.Writer // for the report
 
 	goTool bool   // the command is the go tool, so only what it runs is faked
 	dir    string // holds the two below
@@ -132,6 +159,7 @@ type scanner struct {
 	skip    []string            // those left out as a whole
 	tests   map[string][]string // the tests to leave out of the others
 	left    string              // how much is left out, in words
+	leftOut []scanLeftOut       // what is left out
 	record  bool                // keep the output of the test binaries of the next run
 
 	// What to tell at the end. See scanresult.go.
@@ -264,18 +292,18 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 		return 0, fmt.Errorf("cannot fake the clock here: %s\n  (run epochd doctor to see why)", strings.TrimSpace(string(out)))
 	}
 
-	fmt.Fprintf(stdout, "%-6s %-15s ", "", "today")
+	fmt.Fprintf(s.out, "%-6s %-15s ", "", "today")
 	now := time.Now()
 	ok, failing, out, err := s.runAt(ctx, now, nil)
 	if err != nil {
 		return 0, err
 	}
 	if ok {
-		fmt.Fprintln(stdout, "works")
+		fmt.Fprintln(s.out, "works")
 	} else if some, err := s.leaveOut(ctx, failing, out); err != nil {
 		return 0, err
 	} else if !some {
-		fmt.Fprintln(stdout, "fails")
+		fmt.Fprintln(s.out, "fails")
 		s.show(out)
 		return 0, errors.New("the command fails at today's date, so the other dates would show nothing. Check that it passes on its own first")
 	}
@@ -313,8 +341,8 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 			verdict = "flaky"
 			unsteady++
 		}
-		s.checked = append(s.checked, scanChecked{d, verdict})
-		fmt.Fprintf(stdout, "%-6s %-15s %s  %s (%.1fs)\n", verdict, d.Name, d.Time.Format("2006-01-02 15:04"), d.Why, time.Since(began).Seconds())
+		s.checked = append(s.checked, scanChecked{d, verdict, time.Since(began)})
+		fmt.Fprintf(s.out, "%-6s %-15s %s  %s (%.1fs)\n", verdict, d.Name, d.Time.Format("2006-01-02 15:04"), d.Why, time.Since(began).Seconds())
 		if !ok {
 			s.show(out)
 		}
@@ -333,18 +361,18 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 	s.addHidden(failures)
 	s.sortFindings()
 	if unsteady > 0 {
-		fmt.Fprintf(stdout, "\nThe failures marked flaky are not due to the date: run again, the command worked there, or failed today too.\n")
+		fmt.Fprintf(s.out, "\nThe failures marked flaky are not due to the date: run again, the command worked there, or failed today too.\n")
 	}
 	switch {
 	case failed == 0:
-		fmt.Fprintf(stdout, "\nNo time bombs found at %d dates.\n", len(dates))
+		fmt.Fprintf(s.out, "\nNo time bombs found at %d dates.\n", len(dates))
 	case bad == 0:
-		fmt.Fprintf(stdout, "\nFailed at %d of %d dates, but not before %s, so this is no error.\n", failed, len(dates), s.limit.Format("2 January 2006"))
+		fmt.Fprintf(s.out, "\nFailed at %d of %d dates, but not before %s, so this is no error.\n", failed, len(dates), s.limit.Format("2 January 2006"))
 	default:
-		fmt.Fprintf(stdout, "\nFailed at %d of %d dates.\n", failed, len(dates))
+		fmt.Fprintf(s.out, "\nFailed at %d of %d dates.\n", failed, len(dates))
 	}
 	if s.left != "" {
-		fmt.Fprintf(stdout, "Not scanned: %s failing today.\n", s.left)
+		fmt.Fprintf(s.out, "Not scanned: %s failing today.\n", s.left)
 	}
 	s.printFindings()
 	return bad, nil
@@ -357,7 +385,7 @@ func (s *scanner) show(output string) {
 		return
 	}
 	for _, l := range digest(strings.Split(strings.TrimRight(output, "\n"), "\n")) {
-		fmt.Fprintf(stdout, "       | %s\n", l)
+		fmt.Fprintf(s.out, "       | %s\n", l)
 	}
 }
 
