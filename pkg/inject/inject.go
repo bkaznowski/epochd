@@ -317,13 +317,16 @@ func (h *Handle) Freeze(target time.Time) error {
 }
 
 // Uninstall takes the hooks out of the target: each patched vDSO entry point
-// goes back to exactly the bytes it had before, and the trampoline page is
-// unmapped. After it the process reads the clock through the kernel's own vDSO
+// goes back to exactly the bytes it had before. After it the process reads the clock through the kernel's own vDSO
 // fast path again, which Reset alone never restores (a reset trampoline still
 // turns every CLOCK_REALTIME read into a real syscall).
 //
-// Every thread of the target is stopped while this runs, and any thread that is
-// inside the trampoline is stepped out of it first. If the process has already
+// The 4 KiB trampoline page stays, unused and returning the real time. A thread that is
+// in a signal handler goes back to where the signal found it, which can be inside the
+// page, and nothing outside the process can tell. With the page gone, that would crash
+// the process. A later injection uses the same page again.
+//
+// Every thread of the target is stopped while this runs. If the process has already
 // exited there is nothing to remove and Uninstall succeeds. The Handle is
 // unusable afterwards: SetTime and Freeze return ErrUninstalled.
 //
@@ -347,13 +350,12 @@ func (h *Handle) Uninstall() error {
 	}
 	defer tr.Detach() //nolint:errcheck // runs before tr.Close: LIFO
 
-	page := h.StateAddr - uintptr(trampoline.StateOffset)
-	ranges := []procmem.AddrRange{{Start: page, End: page + pageSize}}
-	for _, ph := range h.patched {
-		ranges = append(ranges, procmem.AddrRange{Start: ph.addr, End: ph.addr + patchSpan})
+	ranges := make([]procmem.AddrRange, len(h.patched))
+	for i, ph := range h.patched {
+		ranges[i] = procmem.AddrRange{Start: ph.addr, End: ph.addr + patchSpan}
 	}
-	// No thread may be inside the trampoline or the bytes we are about to
-	// restore when they change under it.
+	// No thread may be inside the bytes we are about to restore when they change
+	// under it.
 	if err := tr.StepOutOf(ranges...); err != nil {
 		return fmt.Errorf("inject: uninstall pid %d: %w", h.PID, err)
 	}
@@ -362,9 +364,9 @@ func (h *Handle) Uninstall() error {
 			return fmt.Errorf("inject: uninstall pid %d: restore vDSO bytes at 0x%x: %w", h.PID, ph.addr, err)
 		}
 	}
-	// Nothing can reach the page now. Unmapping it is tidiness, not safety, so
-	// a failure here leaves a harmless 4 KiB behind rather than failing the call.
-	remoteSyscall(tr, h.PID, h.patched[0].addr, syscall.SYS_MUNMAP, uint64(page), uint64(pageSize)) //nolint:errcheck
+	// Only a thread that was in the page already can still run it, once. The process is
+	// back on its own clock, so failing to tell that thread too is not an error.
+	writeSeqlocked(h.PID, h.StateAddr, trampoline.EncodeState(0, 0, 0, 0)) //nolint:errcheck
 	h.uninstalled = true
 	return nil
 }
@@ -462,22 +464,30 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 		return nil, fmt.Errorf("inject: moving threads out of the vDSO patch range: %w", err)
 	}
 
-	// Find a free page in the target's address space within reach of the jump
-	// from the vDSO entry points, which all live in one few-KB mapping. The
-	// process is ptrace-stopped so /proc/<pid>/maps is stable.
-	newPage, err := mapTrampolinePage(tr, pid, info.ClockGettimeAddr)
-	if err != nil {
-		return nil, err
-	}
+	page, ok := leftoverTrampoline(pid, info.ClockGettimeAddr)
+	if ok {
+		stateAddr := page + uintptr(trampoline.StateOffset)
+		if err := writeSeqlocked(pid, stateAddr, trampoline.EncodeState(sec, nsec, mask, 0)); err != nil {
+			return nil, fmt.Errorf("inject: rewriting the state of the trampoline left by Uninstall: %w", err)
+		}
+	} else {
+		// Find a free page in the target's address space within reach of the jump
+		// from the vDSO entry points, which all live in one few-KB mapping. The
+		// process is ptrace-stopped so /proc/<pid>/maps is stable.
+		var err error
+		if page, err = mapTrampolinePage(tr, pid, info.ClockGettimeAddr); err != nil {
+			return nil, err
+		}
 
-	// Build the payload with the initial state values pre-written.
-	payload := make([]byte, len(trampoline.Payload))
-	copy(payload, trampoline.Payload)
-	copy(payload[trampoline.StateOffset:], trampoline.EncodeState(sec, nsec, mask, 0))
+		// Build the payload with the initial state values pre-written.
+		payload := make([]byte, len(trampoline.Payload))
+		copy(payload, trampoline.Payload)
+		copy(payload[trampoline.StateOffset:], trampoline.EncodeState(sec, nsec, mask, 0))
 
-	// Write the trampoline into the new rwx page.
-	if err := writeCode(tr, pid, newPage, payload); err != nil {
-		return nil, fmt.Errorf("inject: write payload: %w", err)
+		// Write the trampoline into the new rwx page.
+		if err := writeCode(tr, pid, page, payload); err != nil {
+			return nil, fmt.Errorf("inject: write payload: %w", err)
+		}
 	}
 
 	patched := make([]patchedHook, 0, len(hooks))
@@ -487,7 +497,7 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 		}
 	}
 	for _, hook := range hooks {
-		jump, err := encodeJump(hook.addr, newPage+uintptr(hook.entryOffset))
+		jump, err := encodeJump(hook.addr, page+uintptr(hook.entryOffset))
 		if err != nil {
 			rollback()
 			return nil, fmt.Errorf("inject: %s: %w", hook.name, err)
@@ -510,7 +520,7 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 
 	return &Handle{
 		PID:       pid,
-		StateAddr: newPage + uintptr(trampoline.StateOffset),
+		StateAddr: page + uintptr(trampoline.StateOffset),
 		patched:   patched,
 	}, nil
 }
@@ -542,14 +552,43 @@ func existingTrampoline(pid int, info *vdso.VDSOInfo) (page uintptr, ok bool) {
 			return 0, false
 		}
 	}
+	return page, holdsTrampoline(pid, page)
+}
+
+// holdsTrampoline reports whether page in pid contains this build's trampoline code.
+func holdsTrampoline(pid int, page uintptr) bool {
 	code := make([]byte, trampoline.StateOffset)
 	if _, err := procmem.ReadMem(pid, page, code); err != nil {
+		return false
+	}
+	return bytes.Equal(code, trampoline.Payload[:trampoline.StateOffset])
+}
+
+// leftoverTrampoline finds the page that Uninstall left in pid, if there is one within
+// reach of the vDSO entry near. Without it, a process whose clock is changed and restored
+// again and again would gain a page each time.
+func leftoverTrampoline(pid int, near uintptr) (page uintptr, ok bool) {
+	maps, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", pid))
+	if err != nil {
 		return 0, false
 	}
-	if !bytes.Equal(code, trampoline.Payload[:trampoline.StateOffset]) {
-		return 0, false
+	for _, line := range strings.Split(string(maps), "\n") {
+		var start, end uintptr
+		var perms string
+		if n, _ := fmt.Sscanf(line, "%x-%x %s", &start, &end, &perms); n != 3 || perms != "rwxp" {
+			continue
+		}
+		// The kernel can join it with a neighbour, but not into something large.
+		if end-start > 16*pageSize {
+			continue
+		}
+		for page := start; page < end; page += pageSize {
+			if max(page, near)-min(page, near) < jumpReach && holdsTrampoline(pid, page) {
+				return page, true
+			}
+		}
 	}
-	return page, true
+	return 0, false
 }
 
 // pristineEntry returns the first hookLen bytes of the vDSO function at
