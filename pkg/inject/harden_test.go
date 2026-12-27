@@ -201,8 +201,8 @@ func TestInjectReusesAnExistingTrampoline(t *testing.T) {
 		t.Fatalf("Uninstall: %v", err)
 	}
 	assertVDSOPristine(t, pid)
-	if n := rwxPages(t, pid); n != 0 {
-		t.Errorf("%d trampoline pages left after Uninstall, want 0", n)
+	if n := rwxPages(t, pid); n != 1 {
+		t.Errorf("%d trampoline pages after Uninstall, want the 1 it leaves", n)
 	}
 }
 
@@ -230,8 +230,8 @@ func assertVDSOPristine(t *testing.T, pid int) {
 	}
 }
 
-// Uninstall puts the vDSO back and unmaps the page, so the process gets the
-// kernel's fast path (and real time) again; the Handle is then unusable.
+// Uninstall puts the vDSO back, so the process gets the kernel's fast path (and real
+// time) again; the Handle is then unusable.
 func TestUninstallRestoresTheVDSO(t *testing.T) {
 	cmd, sc := startBusyClockChild(t)
 	pid := cmd.Process.Pid
@@ -255,8 +255,8 @@ func TestUninstallRestoresTheVDSO(t *testing.T) {
 	}
 	requireAlive(t, pid, "being uninstalled")
 	assertVDSOPristine(t, pid)
-	if n := rwxPages(t, pid); n != 0 {
-		t.Errorf("%d trampoline pages left after Uninstall, want 0", n)
+	if n := rwxPages(t, pid); n != 1 {
+		t.Errorf("%d trampoline pages after Uninstall, want the 1 it leaves", n)
 	}
 	awaitTimestampNear(t, sc, time.Now(), 5*time.Second) // back on real time
 

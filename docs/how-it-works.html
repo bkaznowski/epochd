@@ -52,7 +52,7 @@
 </ul>
 
 <h2 id="undo">Putting it back</h2>
-<p>Deleting a timeshift on Kubernetes restores the original code. <code>faketime</code> and <code>epochd reset</code> return the process to real time but leave the jump in place.</p>
+<p>Deleting a timeshift on Kubernetes, and <code>epochd docker reset</code>, restore the original code. The small page that was added stays in the process, unused, because a thread could still be about to return to it. <code>faketime</code> and <code>epochd reset</code> return the process to real time but leave the jump in place.</p>
 
 <h2 id="preload">Preload mode</h2>
 <p><code>faketime</code> and <code>epochd run</code> also offer a mode that patches nothing. A library loaded with <code>LD_PRELOAD</code> replaces the clock functions in dynamically linked programs. It does not work for Go or static binaries. See <a href="faketime.html#modes">the two modes</a>.</p>
