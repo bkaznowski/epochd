@@ -1772,11 +1772,23 @@ func (c *ChildTracker) handleExec(pid int) {
 		newIH, err = inject.ReInjectAtTimeAfterExec(c.tracer, c.parentPID, pid, target)
 	}
 	if err != nil {
-		c.mu.Lock()
-		if c.loopErr == nil {
-			c.loopErr = fmt.Errorf("faketime: re-inject after exec pid %d: %w", pid, err)
+		// A process that was killed meanwhile is not a failure. If its exit was reported
+		// to the injection, no wait of ours will see it.
+		deaths := c.tracer.TakeDeaths()
+		for _, d := range deaths {
+			c.handleEvent(d.PID, d.Status)
 		}
-		c.mu.Unlock()
+		if len(deaths) > 0 {
+			return
+		}
+		// Were it alive it would still be stopped, and answer.
+		if _, gone := c.tracer.GetEventMsgPID(pid); gone == nil {
+			c.mu.Lock()
+			if c.loopErr == nil {
+				c.loopErr = fmt.Errorf("faketime: re-inject after exec pid %d: %w", pid, err)
+			}
+			c.mu.Unlock()
+		}
 		c.tracer.ContPID(pid, 0) //nolint:errcheck
 		return
 	}

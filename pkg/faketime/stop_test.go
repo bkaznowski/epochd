@@ -168,7 +168,7 @@ func TestSessionForgetsStoppedCommands(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := NewSession(time.Now().Add(24*time.Hour), opts...)
 			defer s.Close() //nolint:errcheck
-			stopped, running := startShell(t, s, "echo ready; read x"), startShell(t, s, "echo ready; read x")
+			stopped, running := startShell(t, s, "echo ready; exec sleep 60"), startShell(t, s, "echo ready; exec sleep 60")
 			if err := s.Stop(stopped, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
@@ -182,8 +182,39 @@ func TestSessionForgetsStoppedCommands(t *testing.T) {
 					t.Fatal("the session still holds a command that has exited")
 				}
 			}
+			if !isRunning(running.Process.Pid) {
+				t.Fatal("the other program has exited")
+			}
 			if !held(running) {
 				t.Error("the session let go of a command that is still running")
+			}
+		})
+	}
+}
+
+// A program can be killed while the tracker puts the clock into what it has just
+// replaced itself with. Its exit then reaches the code that does so, which used to lose
+// it: Stop and WaitPID waited for good.
+func TestStopDuringExec(t *testing.T) {
+	for name, opts := range stopModes {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+				s := NewSession(time.Now().Add(24*time.Hour), opts...)
+				cmd := startShell(t, s, "echo ready; exec sleep 60") // killed about when it execs
+				done := make(chan error, 1)
+				go func() { done <- s.Stop(cmd, syscall.SIGKILL) }()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatalf("Stop does not return; pid %d is running: %v", cmd.Process.Pid, isRunning(cmd.Process.Pid))
+				}
+				if err := s.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
 			}
 		})
 	}
