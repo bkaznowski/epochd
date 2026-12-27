@@ -3,10 +3,12 @@
 package inject
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
 	"github.com/bkaznowski/epochd/pkg/procmem"
+	"github.com/bkaznowski/epochd/pkg/trampoline"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,8 +24,15 @@ const (
 // jumpReach is how far from a vDSO entry point the trampoline page may be.
 const jumpReach = uintptr(1 << 31) // JMP rel32: ±2 GB
 
+// pageCode returns what the trampoline page holds.
+func pageCode() []byte { return bytes.Clone(trampoline.Payload) }
+
+// landing returns the offset in the trampoline page that the jump from a vDSO entry point
+// goes to.
+func landing(h hook, _ [hookLen]byte) int { return h.entryOffset }
+
 // encodeJump returns the JMP rel32 that, placed at from, goes to to.
-func encodeJump(from, to uintptr) ([hookLen]byte, error) {
+func encodeJump(from, to uintptr, _ [hookLen]byte) ([hookLen]byte, error) {
 	var b [hookLen]byte
 	// E9 <disp32> jumps to RIP+disp, where RIP is the address after the JMP.
 	disp := int64(to) - int64(from+hookLen)

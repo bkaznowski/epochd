@@ -106,13 +106,23 @@ The sequence is the same, with other instructions (`pkg/inject/arch_arm64.go`):
 | | x86-64 | arm64 |
 |---|---|---|
 | Hooked functions | `clock_gettime`, `gettimeofday`, `time` | `clock_gettime`, `gettimeofday`; the vDSO has no `time` |
-| Jump over the entry | `JMP rel32`, 5 bytes | `bti c` and `b`, 8 bytes |
+| Jump over the entry | `JMP rel32`, 5 bytes | `b`, 4 bytes, usually in place of the second instruction |
 | Reach of the jump | ±2 GB | ±128 MB |
 | Remote system call | `syscall; int3` | `mov x0, x9; svc #0; brk #0` |
 | Trampoline code written with | `process_vm_writev` | `PTRACE_POKETEXT`, so that the kernel flushes the instruction cache |
 
-`bti c` is there because the vDSO can be mapped guarded, where an indirect call has to land
-on such an instruction.
+The first instruction usually stays, for two reasons. The vDSO can be mapped guarded, where
+an indirect call has to land on `bti c` or `paciasp`. And `paciasp` signs the return address,
+which a later instruction checks. A signal can stop a thread between the first two
+instructions, and the hook can go in or out before the handler returns there. Because only
+the second one changes, the return address is signed either way. After `paciasp`, the jump
+goes to a short piece of code in the trampoline page that takes the signature off
+(`pageCode` in `arch_arm64.go`).
+
+On x86-64, taking the hook out is safe in the same way. Putting it in while a thread is in a
+handler that returns to the middle of the overwritten bytes is not, and cannot be detected
+from outside. It needs a signal to arrive within the first instructions of the function, in
+a process that is already running.
 
 ## The trampoline
 
