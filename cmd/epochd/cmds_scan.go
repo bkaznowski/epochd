@@ -24,7 +24,7 @@ import (
 // scanTailLines is how long an output may be to be shown as it is without --verbose.
 const scanTailLines = 30
 
-// scanSelf is the faketimectl binary a scan starts for each run; tests replace it.
+// scanSelf is the epochd binary a scan starts for each run; tests replace it.
 var scanSelf = os.Executable
 
 func cmdScan(args []string) error {
@@ -80,7 +80,7 @@ func cmdScan(args []string) error {
 
 	command := fs.Args()
 	if len(command) == 0 {
-		return fmt.Errorf("scan: a command is required\nusage: faketimectl scan [--only=NAMES] [--at=DATE]... [--within=TIME] [--quick] [--verbose] [--] COMMAND [ARGS]")
+		return fmt.Errorf("scan: a command is required\nusage: epochd scan [--only=NAMES] [--at=DATE]... [--within=TIME] [--quick] [--verbose] [--] COMMAND [ARGS]")
 	}
 	self, err := scanSelf()
 	if err != nil {
@@ -163,7 +163,7 @@ func (s *scanner) prepare() error {
 		}
 		for _, path := range []string{s.self, os.TempDir()} {
 			if strings.ContainsAny(path, `"'`) {
-				return fmt.Errorf("the paths of faketimectl and of the temporary directory must not contain quotes: %s", path)
+				return fmt.Errorf("the paths of epochd and of the temporary directory must not contain quotes: %s", path)
 			}
 		}
 		s.goTool = true
@@ -172,7 +172,7 @@ func (s *scanner) prepare() error {
 			return err
 		}
 	}
-	dir, err := os.MkdirTemp("", "faketimectl-scan-")
+	dir, err := os.MkdirTemp("", "epochd-scan-")
 	if err != nil {
 		return err
 	}
@@ -261,7 +261,7 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 	// Before anything is blamed on a date, check that a clock can be faked at all.
 	probe := exec.CommandContext(ctx, s.self, "run", "--quiet", "--track", "--time=2030-01-01T00:00:00Z", "--", s.self, "version")
 	if out, err := probe.CombinedOutput(); err != nil {
-		return 0, fmt.Errorf("cannot fake the clock here: %s\n  (run faketimectl doctor to see why)", strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("cannot fake the clock here: %s\n  (run epochd doctor to see why)", strings.TrimSpace(string(out)))
 	}
 
 	fmt.Fprintf(stdout, "%-6s %-15s ", "", "today")

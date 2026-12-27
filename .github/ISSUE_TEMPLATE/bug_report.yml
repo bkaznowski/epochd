@@ -12,7 +12,7 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: "`faketimectl version` and `faketimectl doctor`"
+      label: "`epochd version` and `epochd doctor`"
       description: Paste the output of both. If `doctor` itself fails, paste that and say what you ran.
       render: text
     validations:
@@ -29,7 +29,7 @@ body:
     attributes:
       label: How are you using epochd?
       description: |
-        The `faketimectl` command line, the Go session options (`WithMode`, `WithAutoMode`,
+        The `epochd` command line, the Go session options (`WithMode`, `WithAutoMode`,
         `WithTracking`, ...) or the TimeShift object. Include the program being faked: its path,
         the output of `file` on it, and its language (Go, Python, Java, ...). On Kubernetes, the
         Kubernetes version and the agent's `securityContext`.

@@ -14,12 +14,12 @@ import (
 	"time"
 )
 
-// runScan runs scan with a real faketimectl binary, and returns its report, the
+// runScan runs scan with a real epochd binary, and returns its report, the
 // status it exited with and its error.
 func runScan(t *testing.T, args ...string) (report string, exit int, err error) {
 	t.Helper()
 	requireTool(t, "go")
-	bin := filepath.Join(t.TempDir(), "faketimectl")
+	bin := filepath.Join(t.TempDir(), "epochd")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}

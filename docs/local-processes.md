@@ -6,7 +6,7 @@ Linux only.
 ## Running a command: `run`
 
 ```bash
-faketimectl run --time=2030-01-01T00:00:00Z [--freeze] [--track] [--mode=vdso|preload] -- COMMAND [ARGS]
+epochd run --time=2030-01-01T00:00:00Z [--freeze] [--track] [--mode=vdso|preload] -- COMMAND [ARGS]
 ```
 
 `run` needs no privileges for a process it starts itself.
@@ -26,14 +26,14 @@ It also tells you when the library was never loaded by the command, in which cas
 command ran on real time:
 
 ```
-faketimectl: warning: the preload library was never loaded by "mydaemon", so it ran on real time.
+epochd: warning: the preload library was never loaded by "mydaemon", so it ran on real time.
 ```
 
 ## Changing a running process: `inject` and `reset`
 
 ```
-faketimectl inject --pid=PID --time=RFC3339 [--freeze]
-faketimectl reset  --pid=PID
+epochd inject --pid=PID --time=RFC3339 [--freeze]
+epochd reset  --pid=PID
 ```
 
 | Flag | Description |
@@ -88,7 +88,7 @@ err = handle.Advance(24 * time.Hour)
 err = session.Advance(-time.Hour)
 ```
 
-`faketime.Diagnose` returns the same report as `faketimectl doctor`.
+`faketime.Diagnose` returns the same report as `epochd doctor`.
 
 ## Choosing a mode
 
@@ -118,7 +118,7 @@ forked the child is kept for its lifetime, because the signal fires when that th
 `Session.SetTime` and friends skip a process that has exited (even one not yet waited for), so
 calling `Prune` first is not needed.
 
-`WithTracking` and `faketimectl run --track` follow every thread and process the program
+`WithTracking` and `epochd run --track` follow every thread and process the program
 starts, so a program started from any thread is on the fake clock from its first instruction.
 What that costs:
 

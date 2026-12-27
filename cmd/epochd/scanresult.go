@@ -16,8 +16,8 @@ import (
 
 // scanGitHubEnv names a directory for the GitHub Action's files: summary.md for the page
 // of the job, and annotations, with one time bomb per line: "near" or "later", a tab, and
-// a message. It is not a flag so that the action also works with a faketimectl without it.
-const scanGitHubEnv = "FAKETIMECTL_SCAN_GITHUB"
+// a message. It is not a flag so that the action also works with a version without it.
+const scanGitHubEnv = "EPOCHD_SCAN_GITHUB"
 
 // scanFinding is a time bomb, as told to the user at the end of a scan.
 type scanFinding struct {

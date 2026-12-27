@@ -41,7 +41,7 @@ a database driver. It needs `go mod tidy` then too.
 - **Only a traced thread reports the processes it starts**, and Go starts them from any
   thread.
 - **Never run the `go` tool on a fake clock.** It deletes build cache entries that look
-  old, and answers from its test cache. `faketimectl scan` fakes only the test binaries.
+  old, and answers from its test cache. `epochd scan` fakes only the test binaries.
 - **Only the wall clock is faked.** Sleeps, timers and `CLOCK_MONOTONIC` stay real, so
   tests should not wait for a sleeping program to notice a jump.
 - A new test should fail without the change it is for. Check that it does.

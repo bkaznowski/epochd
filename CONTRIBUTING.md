@@ -51,7 +51,7 @@ CGO_ENABLED=0 GOOS=linux go build ./...
 # Build individual binaries
 CGO_ENABLED=0 GOOS=linux go build -o agent      ./cmd/agent
 CGO_ENABLED=0 GOOS=linux go build -o controller ./cmd/controller
-CGO_ENABLED=0 GOOS=linux go build -o faketimectl ./cmd/faketimectl
+CGO_ENABLED=0 GOOS=linux go build -o epochd ./cmd/epochd
 ```
 
 Cross-compiling from macOS or Windows: set `GOARCH` to `amd64` or `arm64`, whichever the
@@ -69,11 +69,11 @@ docker build -f Dockerfile.agent --platform linux/arm64 -t epochd-agent:dev .
 docker build -f Dockerfile.controller --platform linux/arm64 -t epochd-controller:dev .
 ```
 
-The `faketimectl` image and downloads are only published by a release. To build them:
+The command line tool's image and downloads are only published by a release. To build them:
 
 ```bash
-scripts/build-faketimectl.sh /tmp/dist
-docker build -f Dockerfile.faketimectl -t faketimectl:dev /tmp/dist/image
+scripts/build-cli.sh /tmp/dist
+docker build -f Dockerfile.cli -t epochd-cli:dev /tmp/dist/image
 ```
 
 All images use `scratch` as the runtime base: no shell and no libc. They are about 5 to 16 MB
@@ -87,7 +87,7 @@ epochd/
 ├── cmd/
 │   ├── agent/            # Node-level gRPC daemon (runs as DaemonSet)
 │   ├── controller/       # Control-plane HTTP+JSON API
-│   └── faketimectl/      # The CLI: run, scan, docker, inject, doctor and cluster commands
+│   └── epochd/      # The CLI: run, scan, docker, inject, doctor and cluster commands
 ├── pkg/
 │   ├── vdso/             # vDSO discovery and ELF symbol resolution
 │   ├── procmem/          # ptrace wrapper + process_vm_readv/writev
@@ -96,7 +96,7 @@ epochd/
 │   ├── preload/          # The LD_PRELOAD library and its loader
 │   ├── faketime/         # The Go library for local processes (its own module)
 │   │   └── experimental/ # For parallel tests: one shared session, or a pool of them
-│   ├── diag/             # The checks behind faketimectl doctor
+│   ├── diag/             # The checks behind epochd doctor
 │   ├── agentpb/          # Generated gRPC types (agent.proto)
 │   ├── agentclient/      # gRPC connection pool (controller → agents)
 │   ├── auth/             # Tokens and TLS for the agent and controller

@@ -31,7 +31,7 @@ inputs:
     description: Set to false to only report time bombs, without failing the job.
     default: "true"
   version:
-    description: The faketimectl release to use. The default is the version of this action, or the latest if it is not used by a release tag.
+    description: The epochd release to use. The default is the version of this action, or the latest if it is not used by a release tag.
     default: ""
 
 outputs:

@@ -29,17 +29,17 @@ go test ./... -v
 
 ## Command line
 
-`faketimectl run` starts any command on a fake clock:
+`epochd run` starts any command on a fake clock:
 
 ```bash
-go build -o faketimectl ./cmd/faketimectl
+go build -o epochd ./cmd/epochd
 
 # What does this script do at the turn of the year?
-./faketimectl run --time=2030-12-31T23:59:55Z --track -- \
+./epochd run --time=2030-12-31T23:59:55Z --track -- \
   sh -c 'date -u; sleep 10; date -u'
 
 # The same instant every time, for reproducible output.
-./faketimectl run --time=2030-01-01T00:00:00Z --freeze -- date -u
+./epochd run --time=2030-01-01T00:00:00Z --freeze -- date -u
 ```
 
 ## Kubernetes

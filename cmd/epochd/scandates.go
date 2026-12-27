@@ -78,7 +78,7 @@ func pickDates(dates []scanDate, names string) ([]scanDate, error) {
 		}
 	}
 	for n := range want {
-		return nil, fmt.Errorf("--only: no date is called %q; see faketimectl scan --list", n)
+		return nil, fmt.Errorf("--only: no date is called %q; see epochd scan --list", n)
 	}
 	return out, nil
 }

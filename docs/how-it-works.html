@@ -11,7 +11,7 @@
 <body>
 <header class="top">
   <a class="brand" href="index.html"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><path d="M16 8v8l6 4"/></svg>epochd</a>
-  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">faketimectl · CLI</a></nav>
+  <nav class="tabs" aria-label="Methods"><a href="index.html">Overview</a><a href="faketime.html">faketime · Go tests</a><a href="epochd.html">epochd · Kubernetes</a><a href="cli.html">epochd · CLI</a></nav>
   <a class="gh" href="https://github.com/bkaznowski/epochd">GitHub</a>
 </header>
 
@@ -52,10 +52,10 @@
 </ul>
 
 <h2 id="undo">Putting it back</h2>
-<p>Deleting a timeshift on Kubernetes restores the original code. <code>faketime</code> and <code>faketimectl reset</code> return the process to real time but leave the jump in place.</p>
+<p>Deleting a timeshift on Kubernetes restores the original code. <code>faketime</code> and <code>epochd reset</code> return the process to real time but leave the jump in place.</p>
 
 <h2 id="preload">Preload mode</h2>
-<p><code>faketime</code> and <code>faketimectl run</code> also offer a mode that patches nothing. A library loaded with <code>LD_PRELOAD</code> replaces the clock functions in dynamically linked programs. It does not work for Go or static binaries. See <a href="faketime.html#modes">the two modes</a>.</p>
+<p><code>faketime</code> and <code>epochd run</code> also offer a mode that patches nothing. A library loaded with <code>LD_PRELOAD</code> replaces the clock functions in dynamically linked programs. It does not work for Go or static binaries. See <a href="faketime.html#modes">the two modes</a>.</p>
 
 <h2 id="access">Access it needs</h2>
 <div class="table"><table><thead><tr><th>Case</th><th>Needs</th></tr></thead><tbody><tr><td>A command you start</td><td>No special permissions</td></tr><tr><td>A process already running</td><td><code>root</code> or <code>CAP_SYS_PTRACE</code>, and <code>ptrace_scope</code> of 1 or lower</td></tr><tr><td>Kubernetes</td><td>An agent on each node with <code>CAP_SYS_PTRACE</code> and <code>hostPID</code>. See <a href="epochd.html#security">security</a>.</td></tr></tbody></table></div>

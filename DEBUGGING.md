@@ -6,7 +6,7 @@ things: the wrong mode for the program, ptrace being refused, the program not re
 the clock the way the mode assumes, a clock the program reads that epochd leaves alone
 by design, or a process left stopped by an earlier failure.
 
-**Start with `faketimectl doctor`** (section 3), run in the environment that has the problem. It
+**Start with `epochd doctor`** (section 3), run in the environment that has the problem. It
 checks ptrace permission, capabilities, seccomp, security modules and the preload directory,
 starts a short probe under each mode, and says what to change. When you report a bug, its
 output is the most useful thing to include.
@@ -69,8 +69,8 @@ grep -E 'vdso|rwxp|epochd' /proc/PID/maps
 tr '\0' '\n' < /proc/PID/environ | grep -E '^(LD_PRELOAD|EPOCHD_STATE_FILE)='
 ```
 
-**Does it read the faked clock at all?** Ask the process, not epochd. `faketimectl run`
-prints the clock a command sees; for a running process, `faketimectl inject --pid PID
+**Does it read the faked clock at all?** Ask the process, not epochd. `epochd run`
+prints the clock a command sees; for a running process, `epochd inject --pid PID
 --time ...` prints the state address, and a program that prints `date` in a loop shows
 the effect directly. A program that reads time through `CLOCK_MONOTONIC`, or through a
 system call it makes itself (`syscall(SYS_clock_gettime, ...)`), is unaffected by design
@@ -78,12 +78,12 @@ system call it makes itself (`syscall(SYS_clock_gettime, ...)`), is unaffected b
 
 ## 3. Debug switches and logs
 
-### `faketimectl doctor`: check this machine first
+### `epochd doctor`: check this machine first
 
 ```bash
-faketimectl doctor            # reads the system and runs a short probe of each mode
-faketimectl doctor --no-probe # only reads; starts nothing
-faketimectl doctor --json     # the same report, for a script or an issue
+epochd doctor            # reads the system and runs a short probe of each mode
+epochd doctor --no-probe # only reads; starts nothing
+epochd doctor --json     # the same report, for a script or an issue
 ```
 
 It answers the question behind most reports, "can this machine, as this user, in this
@@ -116,12 +116,12 @@ job can gate on it. In Go, `faketime.Diagnose(diag.Options{})` returns the same 
 Run it **in the environment that has the problem**: the same container, with the same user
 and security context as the process that fails, not on your laptop.
 
-`faketimectl version` prints the build. The agent logs its own startup diagnostics (problems
+`epochd version` prints the build. The agent logs its own startup diagnostics (problems
 at warn or error, the rest at debug) and its version when it starts.
 
 ### `--debug` and `WithLogger`: what epochd did
 
-**From the CLI**, `faketimectl run`, `inject` and `reset` take `--debug`, which traces the
+**From the CLI**, `epochd run`, `inject` and `reset` take `--debug`, which traces the
 ptrace steps to standard error (the same as `EPOCHD_PTRACE_DEBUG=1`):
 
 ```
@@ -167,7 +167,7 @@ goes to standard error, as `slog` text, at debug level. It is ignored when a log
 installed. It traces starting a traced child, seizing a process, detaching, and the
 code that stops tracees and lets go of them: `Tracer.DetachAll` and `InterruptDetach`,
 which are what a tracking session's cleanup (`Session.Close`, `Prune` of a dead tracker,
-`ChildTracker.Close`) and `faketimectl run --track` use when they end. It is the first
+`ChildTracker.Close`) and `epochd run --track` use when they end. It is the first
 thing to turn on when a tracked process is left stopped or traced after `Close`, or when
 `Close` takes about two seconds.
 
@@ -196,13 +196,13 @@ The controller and the agent log JSON to standard error. `LOG_LEVEL=debug` (or `
 
 ### CLI
 
-`faketimectl run --track` prints a line for each fork it follows and each exec it
+`epochd run --track` prints a line for each fork it follows and each exec it
 re-injects:
 
 ```
-faketimectl: pid 2953: clock set to 2031-01-01T00:00:00Z (advancing, tracking children)
-faketimectl: fork: pid 2953 -> child 2954
-faketimectl: exec: re-injected pid 2954
+epochd: pid 2953: clock set to 2031-01-01T00:00:00Z (advancing, tracking children)
+epochd: fork: pid 2953 -> child 2954
+epochd: exec: re-injected pid 2954
 ```
 
 A child that forks but never shows an `exec: re-injected` line was a plain fork (it
@@ -222,7 +222,7 @@ refusing or failing; then read the agent's log.
 ### 4.1 `operation not permitted` from a start or attach
 
 ptrace is being refused. The error already says so ("ptrace seems not to be permitted
-here"). `faketimectl doctor` runs the checks below for you, and its vdso probe fails exactly
+here"). `epochd doctor` runs the checks below for you, and its vdso probe fails exactly
 when this error would. By hand, check in this order:
 
 1. **seccomp.** A restrictive profile can block `ptrace` and `process_vm_writev`, and
@@ -252,7 +252,7 @@ cannot touch), or a binary for another architecture. Use `ModeVDSO` for it, or
 
 ### 4.3 Preload is silently not applied
 
-`faketimectl run` warns when the command never loaded the library ("the preload library
+`epochd run` warns when the command never loaded the library ("the preload library
 was never loaded"). A program started *by* a preloaded one can lose the variable if it
 clears its environment. Check section 2: `LD_PRELOAD` present in `/proc/PID/environ`, the
 library in `/proc/PID/maps`. If the library is there but the time is wrong, the program is
@@ -273,7 +273,7 @@ fresh, unpatched vDSO. What follows it depends on how the target was faked:
 - **With `WithMainThreadTracking()`**, a child started from another thread is only found by a
   `/proc` sweep, within about 100 ms. Use `WithTracking()` to close that gap.
 - **On Kubernetes**, the agent looks for new processes every second (`--sync-interval`), and
-  `faketimectl docker set --watch` does so twice a second. Without `--watch`, a container's
+  `epochd docker set --watch` does so twice a second. Without `--watch`, a container's
   later programs are not covered.
 
 In preload mode, descendants inherit the clock through the environment.
@@ -378,7 +378,7 @@ and for a flaky one, run it many times in fresh processes, ideally on one CPU
 `go test -tags explore -run Explore -v .` runs the exploratory checks that are too slow or
 too destructive for CI.
 
-**Compare the two preload and vDSO results.** `faketimectl run --mode=preload` and
+**Compare the two preload and vDSO results.** `epochd run --mode=preload` and
 `--mode=vdso` on the same command show which mode a discrepancy belongs to.
 
 **Use `strace`.** `strace -f -e trace=ptrace,wait4,process_vm_writev -p <pid of the epochd
@@ -394,8 +394,8 @@ gRPC, and the agent injects the containers' processes (it needs `hostPID` and
 ```bash
 kubectl -n epochd logs deploy/epochd-controller
 kubectl -n epochd logs ds/epochd-agent
-faketimectl status <id>
-faketimectl resolve --namespace=NS --selector=SEL
+epochd status <id>
+epochd resolve --namespace=NS --selector=SEL
 ```
 
 - `resolve` shows what the selector matches, before any time is set: an empty answer is a
@@ -416,13 +416,13 @@ faketimectl resolve --namespace=NS --selector=SEL
 
 Please include:
 
-0. The output of `faketimectl version` and `faketimectl doctor` (or `doctor --json`), run in the
+0. The output of `epochd version` and `epochd doctor` (or `doctor --json`), run in the
    container or on the host where it fails. It covers the kernel, distribution, ptrace_scope,
    capabilities, seccomp, security modules and a live probe of each mode, which makes most of
    items 1 and 3 below unnecessary.
 1. The container runtime and version, and whether it is Kubernetes (which version, and the
    agent's `securityContext`).
-2. The mode (`faketimectl` flags or the session options), and what the target is: its path,
+2. The mode (`epochd` flags or the session options), and what the target is: its path,
    `file` output (dynamic, static, Go, setuid), and the language runtime.
 3. Only if `doctor` cannot run there: `cat /proc/sys/kernel/yama/ptrace_scope` and `grep -E
    'Seccomp|CapEff' /proc/PID/status`.

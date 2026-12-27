@@ -19,7 +19,7 @@ import (
 
 // scanStateEnv tells the run commands that a scan makes go start where to note which
 // test binaries fail. See scanNote.
-const scanStateEnv = "FAKETIMECTL_SCAN_STATE"
+const scanStateEnv = "EPOCHD_SCAN_STATE"
 
 // scanNote is how one run of a test binary, in a scan of go test, talks to the scan. It
 // goes through files in the directory that scanStateEnv names:
@@ -48,7 +48,7 @@ func newScanNote() (*scanNote, error) {
 	if n.state == "" {
 		return n, nil
 	}
-	os.Unsetenv(scanStateEnv) //nolint:errcheck // the command may run faketimectl too
+	os.Unsetenv(scanStateEnv) //nolint:errcheck // the command may run epochd too
 	dir, err := os.Getwd()
 	if err != nil {
 		return nil, err

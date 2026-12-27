@@ -35,17 +35,17 @@ func enableTrace() {
 	procmem.SetLogger(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 }
 
-// withDoctorHint points at faketimectl doctor when err looks like ptrace being refused.
+// withDoctorHint points at epochd doctor when err looks like ptrace being refused.
 func withDoctorHint(err error) error {
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here; run faketimectl doctor to see why)", err)
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here; run epochd doctor to see why)", err)
 	}
 	return err
 }
 
 // forwardedSignals are relayed to the command run starts. Without this the
-// signal would stop faketimectl and leave the command running: `docker stop`
-// sends SIGTERM to PID 1, and faketimectl is PID 1 when it is a container's entry
+// signal would stop epochd and leave the command running: `docker stop`
+// sends SIGTERM to PID 1, and epochd is PID 1 when it is a container's entry
 // point.
 var forwardedSignals = []os.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2}
 
@@ -108,7 +108,7 @@ func cmdRun(args []string) error {
 
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
-		return fmt.Errorf("run: a command is required\nusage: faketimectl run --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--] COMMAND [ARGS]")
+		return fmt.Errorf("run: a command is required\nusage: epochd run --time=RFC3339 [--freeze] [--track] [--mode=vdso|preload] [--] COMMAND [ARGS]")
 	}
 	if *timeStr == "" {
 		return fmt.Errorf("run: --time is required")
@@ -178,10 +178,10 @@ func cmdRun(args []string) error {
 		mode = "frozen"
 	}
 	if *track {
-		fmt.Fprintf(info, "faketimectl: pid %d: clock set to %s (%s, tracking children)\n",
+		fmt.Fprintf(info, "epochd: pid %d: clock set to %s (%s, tracking children)\n",
 			pid, target.Format(time.RFC3339), mode)
 	} else {
-		fmt.Fprintf(info, "faketimectl: pid %d: clock set to %s (%s)\n",
+		fmt.Fprintf(info, "epochd: pid %d: clock set to %s (%s)\n",
 			pid, target.Format(time.RFC3339), mode)
 	}
 
@@ -196,7 +196,7 @@ func cmdRun(args []string) error {
 		ws, known, watchErr := runWatchLoop(tr, pid, target, time.Now(), *freeze, info)
 		cmd.Process.Release() //nolint:errcheck // the tracer has already reaped it
 		if watchErr != nil {
-			fmt.Fprintf(stderr, "faketimectl: watch: %v\n", watchErr)
+			fmt.Fprintf(stderr, "epochd: watch: %v\n", watchErr)
 		}
 		if !known {
 			return fmt.Errorf("run: lost track of pid %d before it exited", pid)
@@ -283,7 +283,7 @@ func runPreload(cmdArgs []string, target time.Time, freeze bool, info io.Writer)
 	if freeze {
 		clockMode = "frozen"
 	}
-	fmt.Fprintf(info, "faketimectl: pid %d: clock set to %s (%s, preload; children inherit it)\n",
+	fmt.Fprintf(info, "epochd: pid %d: clock set to %s (%s, preload; children inherit it)\n",
 		cmd.Process.Pid, target.Format(time.RFC3339), clockMode)
 
 	exitCode := 0
@@ -316,7 +316,7 @@ func warnIfNeverLoaded(w io.Writer, h *preload.Handle, command string) {
 	if h.Attached() != 0 {
 		return
 	}
-	fmt.Fprintf(w, "faketimectl: warning: the preload library was never loaded by %q, so it ran on real time.\n"+
+	fmt.Fprintf(w, "epochd: warning: the preload library was never loaded by %q, so it ran on real time.\n"+
 		"  Likely causes: a static or Go binary behind a wrapper, a scrubbed environment (env -i),\n"+
 		"  or a noexec $TMPDIR. Try --mode=%s.\n", command, modeVDSO)
 }
@@ -404,7 +404,7 @@ func runWatchLoop(
 					born[child] = true
 				}
 				if event != unix.PTRACE_EVENT_CLONE {
-					fmt.Fprintf(info, "faketimectl: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), child)
+					fmt.Fprintf(info, "epochd: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), child)
 				}
 			}
 
@@ -416,9 +416,9 @@ func runWatchLoop(
 			}
 			seen[tid] = true
 			if err := reinject(tr, parentPID, tid, target, injectedAt, frozen); err != nil {
-				fmt.Fprintf(stderr, "faketimectl: exec re-inject pid %d: %v\n", tid, err)
+				fmt.Fprintf(stderr, "epochd: exec re-inject pid %d: %v\n", tid, err)
 			} else {
-				fmt.Fprintf(info, "faketimectl: exec: re-injected pid %d\n", tid)
+				fmt.Fprintf(info, "epochd: exec: re-injected pid %d\n", tid)
 			}
 
 		case ws.StopSignal() != syscall.SIGTRAP:

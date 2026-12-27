@@ -56,9 +56,9 @@ jobs:
       # Need root to reach a container's processes, so the step above skips them.
       - name: Test (a Docker container's clock)
         run: |
-          go test -c -race -covermode=atomic -o "$RUNNER_TEMP/faketimectl.test" ./cmd/faketimectl
+          go test -c -race -covermode=atomic -o "$RUNNER_TEMP/epochd.test" ./cmd/epochd
           profile=$RUNNER_TEMP/coverage-docker.out
-          (cd cmd/faketimectl && sudo env "PATH=$PATH" EPOCHD_REQUIRE_DOCKER=1 "$RUNNER_TEMP/faketimectl.test" \
+          (cd cmd/epochd && sudo env "PATH=$PATH" EPOCHD_REQUIRE_DOCKER=1 "$RUNNER_TEMP/epochd.test" \
             -test.run '^TestDocker' -test.v -test.coverprofile="$profile")
           # Counted with the rest: coverage.sh adds up the lines of a block listed twice.
           tail -n +2 "$profile" >> coverage-root.out
@@ -398,7 +398,7 @@ jobs:
           name: lint
           mode: save
 
-  # The action in action.yml, with the faketimectl of this commit.
+  # The action in action.yml, with the epochd of this commit.
   scan-action:
     name: Scan action${{ matrix.suffix }}
     runs-on: ${{ matrix.runner }}
@@ -420,7 +420,7 @@ jobs:
 
       - name: Set up
         run: |
-          go build -o "$RUNNER_TEMP/faketimectl" ./cmd/faketimectl
+          go build -o "$RUNNER_TEMP/epochd" ./cmd/epochd
           mkdir "$RUNNER_TEMP/bomb"
           cd "$RUNNER_TEMP/bomb"
           printf 'module bomb\n\ngo 1.26\n' > go.mod
@@ -445,7 +445,7 @@ jobs:
         uses: ./
         continue-on-error: true
         env:
-          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+          SCAN_EPOCHD: ${{ runner.temp }}/epochd
         with:
           working-directory: ${{ runner.temp }}/bomb
           at: 2029-01-01 2031-01-01
@@ -453,7 +453,7 @@ jobs:
       - id: report
         uses: ./
         env:
-          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+          SCAN_EPOCHD: ${{ runner.temp }}/epochd
         with:
           working-directory: ${{ runner.temp }}/bomb
           at: 2031-01-01
@@ -464,13 +464,13 @@ jobs:
       - id: later
         uses: ./
         env:
-          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+          SCAN_EPOCHD: ${{ runner.temp }}/epochd
         with:
           working-directory: ${{ runner.temp }}/bomb
           at: 2031-01-01
           within: 30d
 
-      # With the published faketimectl, to test the download.
+      # With the published epochd, to test the download.
       - id: fine
         uses: ./
         with:
@@ -493,7 +493,7 @@ jobs:
       # A step cannot read the summary of another one, so run the script by itself.
       - name: Check the summary and the messages
         env:
-          SCAN_FAKETIMECTL: ${{ runner.temp }}/faketimectl
+          SCAN_EPOCHD: ${{ runner.temp }}/epochd
           SCAN_COMMAND: go test ./...
           SCAN_AT: "2031-01-01"
           SCAN_FAIL: "false"
@@ -542,20 +542,20 @@ jobs:
           cache: false
 
       # As the release builds them, then used as the docs say.
-      - name: Build and try the faketimectl downloads and image
+      - name: Build and try the command line downloads and image
         run: |
           dist="$RUNNER_TEMP/dist"
-          bash scripts/build-faketimectl.sh "$dist"
+          bash scripts/build-cli.sh "$dist"
           (cd "$dist" && sha256sum --check SHA256SUMS)
           mkdir "$RUNNER_TEMP/bin"
-          tar -xzf "$dist/faketimectl_linux_amd64.tar.gz" -C "$RUNNER_TEMP/bin" faketimectl
-          "$RUNNER_TEMP/bin/faketimectl" run --time=2030-01-01T00:00:00Z -- date -u +%Y | tee /dev/stderr | grep -qx 2030
+          tar -xzf "$dist/epochd_linux_amd64.tar.gz" -C "$RUNNER_TEMP/bin" epochd
+          "$RUNNER_TEMP/bin/epochd" run --time=2030-01-01T00:00:00Z -- date -u +%Y | tee /dev/stderr | grep -qx 2030
 
-          docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.faketimectl "$dist/image"
-          docker buildx build --load --tag faketimectl --file Dockerfile.faketimectl "$dist/image"
+          docker buildx build --platform linux/amd64,linux/arm64 --file Dockerfile.cli "$dist/image"
+          docker buildx build --load --tag epochd --file Dockerfile.cli "$dist/image"
           docker run -d --name target redis:7-alpine
           docker run --rm --pid=host --cap-add SYS_PTRACE -v /var/run/docker.sock:/var/run/docker.sock \
-            faketimectl docker set target --time=2040-01-01T00:00:00Z
+            epochd docker set target --time=2040-01-01T00:00:00Z
           now=$(docker exec target redis-cli time | head -n 1)
           [ "$now" -ge 2208988800 ] || { echo "::error::the container's clock reads $now"; exit 1; }
 
