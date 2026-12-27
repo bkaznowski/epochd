@@ -72,7 +72,7 @@ func (t *Tracer) syscallStopLocked() error {
 		if err := unix.PtraceSyscall(t.pid, 0); err != nil {
 			return fmt.Errorf("procmem: PTRACE_SYSCALL: %w", err)
 		}
-		ws, err := waitStopBounded(t.pid, trapWait)
+		ws, err := t.waitDriven(t.pid, trapWait)
 		if err != nil {
 			return fmt.Errorf("procmem: waiting for tracee %d to reach a system call: %w", t.pid, err)
 		}

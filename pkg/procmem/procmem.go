@@ -59,6 +59,13 @@ type Tracer struct {
 	tgid    int
 	threads []int        // the other seized threads of tgid, when Seize stopped a whole group
 	held    []heldSignal // signals pulled off threads while we manipulated them; see RequeueSignals
+	deaths  []Death      // exits seen while we manipulated threads; see TakeDeaths
+}
+
+// Death is the exit of a process or thread, as wait4 reported it.
+type Death struct {
+	PID    int
+	Status unix.WaitStatus
 }
 
 // heldSignal is a signal that was caught in a signal-delivery-stop while the
@@ -605,11 +612,33 @@ func waitStopBounded(tid int, d time.Duration) (unix.WaitStatus, error) {
 	grace := time.Now().Add(interruptGrace)
 	for time.Now().Before(grace) {
 		if p, err := unix.Wait4(tid, &ws, unix.WNOHANG|unix.WALL, nil); err == nil && p == tid {
+			if ws.Exited() || ws.Signaled() {
+				return ws, nil // it did not overrun: it died
+			}
 			break
 		}
 		time.Sleep(time.Millisecond)
 	}
 	return ws, errStopTimeout
+}
+
+// waitDriven is waitStopBounded for a thread that the Tracer is driving. The kernel
+// reports an exit once, so one that is seen here is kept for TakeDeaths.
+func (t *Tracer) waitDriven(tid int, d time.Duration) (unix.WaitStatus, error) {
+	ws, err := waitStopBounded(tid, d)
+	if err == nil && (ws.Exited() || ws.Signaled()) {
+		t.deaths = append(t.deaths, Death{tid, ws})
+	}
+	return ws, err
+}
+
+// TakeDeaths returns the exits seen since the last call while ContUntilTrap or StepOutOf
+// drove a thread. No later wait reports them again, so a caller that follows the process
+// has to deal with them as if a wait of its own had returned them.
+func (t *Tracer) TakeDeaths() []Death {
+	var deaths []Death
+	t.run(func() { deaths, t.deaths = t.deaths, nil })
+	return deaths
 }
 
 // maxTrapSignals bounds how many unrelated signals ContUntilTrap will absorb
@@ -629,7 +658,7 @@ func (t *Tracer) ContUntilTrap() error {
 			if e := unix.PtraceCont(t.pid, 0); e != nil {
 				return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
 			}
-			ws, e := waitStopBounded(t.pid, trapWait)
+			ws, e := t.waitDriven(t.pid, trapWait)
 			if e != nil {
 				return fmt.Errorf("procmem: waiting for tracee %d to reach the trap: %w", t.pid, e)
 			}
@@ -702,7 +731,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		if e := unix.PtraceSingleStep(tid); e != nil {
 			return fmt.Errorf("procmem: PTRACE_SINGLESTEP thread %d: %w", tid, e)
 		}
-		ws, e := waitStopBounded(tid, stepWait)
+		ws, e := t.waitDriven(tid, stepWait)
 		if e != nil {
 			return fmt.Errorf("procmem: stepping thread %d out of the patch range: %w", tid, e)
 		}
