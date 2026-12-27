@@ -156,6 +156,16 @@ only the failures. What each line tells you:
 | `start failed` / `attach failed` | at warn, with the error. |
 | `SetTime` / `Freeze` | a clock change reached `processes` processes. At warn, `... did not reach every process` carries the per-process errors. |
 
+**`WithChildWarnings`** adds one more check, for a session without tracking. When the clock
+changes, it looks for child processes that do not follow the change:
+
+```
+level=WARN msg="child processes do not follow the session's clock; use WithTracking to include them" component=faketime path=/usr/lib/postgresql/16/bin/postgres pid=4121 children="[postgres (pid 4125) postgres (pid 4126)]"
+```
+
+It is off by default, warns once for each program, and does not turn tracking on. It works
+without `WithLogger` too, and then writes to `slog.Default`.
+
 The ptrace trace is a property of the whole program, not of one session: the last
 `WithLogger` wins, and it applies to every session and to `inject` called directly.
 `procmem.SetLogger` sets it without a session.

@@ -44,6 +44,9 @@ type Handle struct {
 	// path is the executable the session was asked to start, for error messages
 	// (what /proc/<pid>/exe shows after an exec is a different program).
 	path string
+	// warned is set once the log has a warning about this process's children, see
+	// warnAboutChildren. Guarded by the session's opMu.
+	warned bool
 
 	mu sync.Mutex
 	// For advancing mode: fake_time = time.Now() + offset.
@@ -602,6 +605,18 @@ func WithLogger(l *slog.Logger) SessionOption {
 	}
 }
 
+// WithChildWarnings makes the session look, each time its clock changes, for child
+// processes that do not follow the change because the session does not track them. It logs
+// a warning about each program that has some, once, to the logger from WithLogger or else
+// to slog.Default. It is for finding out why a program is on the wrong time.
+//
+// It changes no clock: use WithTracking to include the children. A child that starts and
+// ends between two changes is not noticed. Looking takes some microseconds for each program
+// that is not tracked, and longer for one with hundreds of threads.
+func WithChildWarnings() SessionOption {
+	return func(s *Session) { s.childWarnings = true }
+}
+
 // logger returns the session's logger, or one that discards everything.
 func (s *Session) logger() *slog.Logger {
 	if s.log != nil {
@@ -722,6 +737,7 @@ type Session struct {
 	trackers       []*ChildTracker
 	cmdWaiters     map[int]*cmdWaiter // lazily populated by WaitPID, keyed by pid
 	log            *slog.Logger       // WithLogger; nil means silent, use logger()
+	childWarnings  bool
 
 	// opMu serialises whatever changes the session's clock or the set of processes
 	// it controls: SetTime, Freeze and Advance, and publishing a new process (see
@@ -879,6 +895,7 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 			return err
 		}
 		ct.Handle.path = cmd.Path
+		ct.started = true
 		return s.publish(gen0, cmd.Process.Pid, func() {
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
@@ -1095,6 +1112,9 @@ func (s *Session) logClockChange(op string, target time.Time, err error) error {
 	} else {
 		l.Debug(op, "target", target, "processes", s.Len())
 	}
+	if s.childWarnings {
+		s.warnAboutChildren()
+	}
 	return err
 }
 
@@ -1212,6 +1232,7 @@ type ChildTracker struct {
 	pendingStop  map[int]bool    // children and threads waiting for their initial ptrace stop
 	early        map[int]bool    // those whose initial stop came before the event announcing them
 	strays       map[int]bool    // children (also in children) found by sweepStrays, not ptrace-attached
+	started      bool            // a Session started the parent, and did not attach to it
 	holdThread   bool            // keep the tracer's OS thread until the parent exits; see cleanup
 	done         chan struct{}
 	wg           sync.WaitGroup
