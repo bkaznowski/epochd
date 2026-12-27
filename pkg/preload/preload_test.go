@@ -319,13 +319,13 @@ func TestCheckInterposable(t *testing.T) {
 	})
 	t.Run("Start refuses a Go binary and leaves nothing behind", func(t *testing.T) {
 		self, _ := os.Executable()
-		before, _ := filepath.Glob(filepath.Join(os.TempDir(), "epochd-preload-*"))
+		tmp := t.TempDir() // other tests use the shared one at the same time
+		t.Setenv("TMPDIR", tmp)
 		if _, err := Start(exec.Command(self), time.Now()); !errors.Is(err, ErrNotInterposable) {
 			t.Errorf("got %v, want ErrNotInterposable", err)
 		}
-		after, _ := filepath.Glob(filepath.Join(os.TempDir(), "epochd-preload-*"))
-		if len(after) > len(before) {
-			t.Errorf("temp dir leaked on refusal: before=%v after=%v", before, after)
+		if left, _ := os.ReadDir(tmp); len(left) > 0 {
+			t.Errorf("temp dir leaked on refusal: %v", left)
 		}
 	})
 }

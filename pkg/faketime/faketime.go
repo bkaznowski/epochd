@@ -879,13 +879,14 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 			return err
 		}
 		ct.Handle.path = cmd.Path
-		// The tracker reaps this process, so nothing will ever call cmd.Wait on it: the
-		// session lets go of the command once the process is gone.
-		go s.forgetCmdWhenGone(ct, cmd.Process.Pid, cmd)
 		return s.publish(gen0, cmd.Process.Pid, func() {
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
 			s.addCmdLocked(cmd)
+			// The tracker reaps this process, so nothing will ever call cmd.Wait on it:
+			// the session lets go of the command once the process is gone. Only now that
+			// it is on the list, because it may be gone already.
+			go s.forgetCmdWhenGone(ct, cmd.Process.Pid, cmd)
 		}, ct.bring)
 	}
 
@@ -2141,9 +2142,15 @@ func (s *Session) forgetCmd(pid int, cmd *exec.Cmd) {
 func (s *Session) forgetCmdWhenGone(ct *ChildTracker, pid int, cmd *exec.Cmd) {
 	select {
 	case <-ct.parentExitCh:
-		s.forgetCmd(pid, cmd)
 	case <-ct.done:
+		// Prune closes the tracker of a process that has exited, so both can be true.
+		select {
+		case <-ct.parentExitCh:
+		default:
+			return
+		}
 	}
+	s.forgetCmd(pid, cmd)
 }
 
 // constName is the Go name of the mode's constant, for error messages a caller

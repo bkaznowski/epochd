@@ -1268,6 +1268,31 @@ func TestReliabilitySessionLetsGoOfFinishedCommands(t *testing.T) {
 	}
 }
 
+// Prune closes the tracker of a process that has exited, so the session can learn of both
+// at once. It must let go of the command then too.
+func TestSessionForgetsACommandWhoseTrackerIsClosed(t *testing.T) {
+	cmd := &exec.Cmd{Process: &os.Process{Pid: 4242}}
+	for i := 0; i < 100; i++ { // select picks at random
+		ct := &ChildTracker{parentExitCh: make(chan struct{}), done: make(chan struct{})}
+		close(ct.parentExitCh)
+		close(ct.done)
+		s := &Session{cmds: map[int]*exec.Cmd{4242: cmd}}
+		s.forgetCmdWhenGone(ct, 4242, cmd)
+		if len(s.cmds) != 0 {
+			t.Fatal("the session still holds a command that has exited")
+		}
+	}
+
+	// Closed while the process runs: it stays, so that it can still be stopped.
+	ct := &ChildTracker{parentExitCh: make(chan struct{}), done: make(chan struct{})}
+	close(ct.done)
+	s := &Session{cmds: map[int]*exec.Cmd{4242: cmd}}
+	s.forgetCmdWhenGone(ct, 4242, cmd)
+	if len(s.cmds) != 1 {
+		t.Fatal("the session let go of a command that is still running")
+	}
+}
+
 // A pid can be reused. The result cached for the earlier process must not be handed to
 // a later one that has the same pid.
 func TestSessionWaitPIDDoesNotReturnAReusedPidsOldResult(t *testing.T) {
