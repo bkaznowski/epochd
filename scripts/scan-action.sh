@@ -30,7 +30,13 @@ if [ -z "$bin" ]; then
   fi
   releases=https://github.com/bkaznowski/epochd/releases
   case "$version" in
-    "" | latest) from=$releases/latest/download ;;
+    "" | latest)
+      # Look up which release is the latest once, and download both files from that one.
+      # Asked again for the second file, the answer changes if a release comes out just then.
+      from=$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' "$releases/latest/download/SHA256SUMS") || from=
+      from=${from%/SHA256SUMS}
+      [[ "$from" == "$releases"/download/v* ]] || error "cannot find the latest release at $releases"
+      ;;
     *) from=$releases/download/$version ;;
   esac
   curl -fsSL --retry 3 -o "$tmp/SHA256SUMS" "$from/SHA256SUMS" || error "cannot download $from/SHA256SUMS"
