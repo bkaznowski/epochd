@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	applog "github.com/bkaznowski/epochd/internal/log"
 	"github.com/bkaznowski/epochd/pkg/api"
-	applog "github.com/bkaznowski/epochd/pkg/log"
 
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"

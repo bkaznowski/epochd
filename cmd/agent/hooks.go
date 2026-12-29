@@ -5,8 +5,8 @@ package main
 import (
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/inject"
-	"github.com/bkaznowski/epochd/pkg/k8sresolve"
+	"github.com/bkaznowski/epochd/internal/inject"
+	"github.com/bkaznowski/epochd/internal/k8sresolve"
 )
 
 // realInjector is the production injector: it finds a container's processes

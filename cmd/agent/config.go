@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/bkaznowski/epochd/pkg/auth"
+	"github.com/bkaznowski/epochd/internal/auth"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"

@@ -1,8 +1,7 @@
 //go:build linux && (amd64 || arm64)
 
 // Package faketime injects fake time into local (non-Kubernetes) processes.
-// It wraps pkg/inject for use in Go tests and CLI tooling without requiring a
-// running Kubernetes cluster or agent daemon.
+// It is for Go tests and command-line tools, and needs no Kubernetes cluster or agent.
 package faketime
 
 import (
@@ -17,12 +16,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bkaznowski/epochd/internal/inject"
+	applog "github.com/bkaznowski/epochd/internal/log"
+	"github.com/bkaznowski/epochd/internal/preload"
+	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/trampoline"
 	"github.com/bkaznowski/epochd/pkg/diag"
-	"github.com/bkaznowski/epochd/pkg/inject"
-	applog "github.com/bkaznowski/epochd/pkg/log"
-	"github.com/bkaznowski/epochd/pkg/preload"
-	"github.com/bkaznowski/epochd/pkg/procmem"
-	"github.com/bkaznowski/epochd/pkg/trampoline"
 	"golang.org/x/sys/unix"
 )
 
@@ -172,7 +171,7 @@ func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 // The trade-off is coverage: it only works for dynamically linked non-Go
 // binaries, because the Go runtime reads the vDSO directly and static binaries
 // load no dynamic loader. Such binaries are refused with an error wrapping
-// preload.ErrNotInterposable rather than silently left on real time. A child
+// ErrNotInterposable rather than silently left on real time. A child
 // started with a scrubbed environment also keeps real time.
 //
 // Call Close on the returned Handle after cmd and its descendants have exited.
@@ -290,7 +289,7 @@ func (h *Handle) Close() error {
 // PreloadAttached reports how many processes have loaded the preload library for
 // this handle's clock. ok is false for a vDSO handle, which has no such library.
 // A count of zero once the command has run means LD_PRELOAD never took effect for
-// it (see preload.Handle.Attached for the usual causes) and it saw real time.
+// it, as for a Go or static binary, and it saw real time.
 func (h *Handle) PreloadAttached() (n int, ok bool) {
 	if h.pre == nil {
 		return 0, false
@@ -382,7 +381,7 @@ const (
 	// elevated permissions; every descendant that keeps its environment inherits
 	// the clock across fork and exec, so WithTracking and WithTrackingFilter have
 	// nothing to do and are ignored. It only works for dynamically linked non-Go
-	// binaries (Session.Start returns an error wrapping preload.ErrNotInterposable
+	// binaries (Session.Start returns an error wrapping ErrNotInterposable
 	// for anything else) and only for processes the session starts, so
 	// Session.Attach returns an error. Call Session.Close after the processes
 	// have exited to release the shared state and temporary files.
@@ -467,7 +466,7 @@ const (
 
 // WithAutoMode picks the mode per process by what the binary is: Session.Start
 // uses ModePreload for a binary that is positively a dynamically linked, non-Go
-// ELF file the loader will honour LD_PRELOAD for (preload.CheckStrict), and
+// ELF file the loader will honour LD_PRELOAD for, and
 // ModeVDSO for everything else. Session.Attach always uses ModeVDSO, since a
 // running process cannot be given a preload library.
 //
@@ -492,14 +491,14 @@ func WithAutoMode() SessionOption {
 
 // WithAutoModeLenient is WithAutoMode with the opposite default for what it cannot
 // be sure of: it uses the preload library "unless it is known not to work", and
-// ptrace only where preload cannot work. For Session.Start, by preload.Classify:
+// ptrace only where preload cannot work. For Session.Start, by what the binary is:
 //
-//	KindDynamic   ModePreload
-//	KindScript    ModePreload     the interpreter and what the script execs load the library
-//	KindStatic    ModePreloadEnv  assumed to be a launcher that execs a dynamic program
-//	KindGo        ModeVDSO        the Go runtime reads the vDSO directly
-//	KindSecureExec ModeVDSO       the loader ignores LD_PRELOAD
-//	KindUnknown   ModeVDSO
+//	dynamic       ModePreload
+//	script        ModePreload     the interpreter and what the script execs load the library
+//	static        ModePreloadEnv  assumed to be a launcher that execs a dynamic program
+//	Go            ModeVDSO        the Go runtime reads the vDSO directly
+//	setuid        ModeVDSO        the loader ignores LD_PRELOAD
+//	unknown       ModeVDSO
 //
 // and Session.Attach is always ModeVDSO.
 //
@@ -2205,6 +2204,11 @@ func shiftTo(target time.Time) shift {
 func (s shift) at(now time.Time) time.Time {
 	return time.Unix(now.Unix()+s.sec, int64(now.Nanosecond())+s.nsec)
 }
+
+// ErrNotInterposable is returned (wrapped) by StartPreload, and by a Session in
+// ModePreload, for a binary that LD_PRELOAD cannot affect: a Go or static binary, a script,
+// or one that is setuid. Such programs need ModeVDSO.
+var ErrNotInterposable = preload.ErrNotInterposable
 
 // ErrPreloadLoaded is returned (wrapped) by the Attach functions for a process that
 // already has the epochd preload library loaded. Its clock is already faked, and the

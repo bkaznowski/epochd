@@ -4,8 +4,8 @@
 #   scripts/coverage.sh <root-profile> <faketime-profile> <out-dir>
 #
 # The root module and pkg/faketime are separate modules, and each one's tests
-# exercise the other's code: the faketime tests drive pkg/inject, pkg/procmem and
-# pkg/preload far harder than their own tests do. Run the faketime tests with
+# exercise the other's code: the faketime tests drive internal/inject, internal/procmem and
+# internal/preload far harder than their own tests do. Run the faketime tests with
 #
 #   go test ./... -coverprofile=... -coverpkg=<the packages listed in FAKETIME_COVERPKG>
 #
@@ -28,20 +28,20 @@ out=${3:?output directory}
 
 # Packages (import paths) the pkg/faketime tests should measure, besides pkg/faketime
 # itself. CI passes this list to -coverpkg.
-FAKETIME_COVERPKG="github.com/bkaznowski/epochd/pkg/faketime,github.com/bkaznowski/epochd/pkg/inject,github.com/bkaznowski/epochd/pkg/procmem,github.com/bkaznowski/epochd/pkg/preload,github.com/bkaznowski/epochd/pkg/trampoline,github.com/bkaznowski/epochd/pkg/vdso"
+FAKETIME_COVERPKG="github.com/bkaznowski/epochd/pkg/faketime,github.com/bkaznowski/epochd/internal/inject,github.com/bkaznowski/epochd/internal/procmem,github.com/bkaznowski/epochd/internal/preload,github.com/bkaznowski/epochd/internal/trampoline,github.com/bkaznowski/epochd/internal/vdso"
 if [ "${PRINT_COVERPKG:-}" = 1 ]; then echo "$FAKETIME_COVERPKG"; exit 0; fi
 
 # Files that are not worth measuring. Each entry is a path substring matched against
 # the file name in the profile; say why next to it.
 EXCLUDE=(
-  '/pkg/agentpb/'              # protoc-generated gRPC stubs
-  '/pkg/trampoline/internal/'  # assembler used only to build the trampoline blob
-  '/pkg/internal/elftest/'     # builds ELF files for other packages' tests; test support, not product
-  '/test/targets/'             # helper binaries the integration tests run
-  '/test/ptrace-probe/'        # standalone diagnostic program for bug reports
-  '/cmd/agent/main.go'         # flag parsing, signal handling and server wiring; run by the e2e job
-  '/cmd/controller/main.go'    # same, for the controller
-  '_generated.go'              # generated tables
+  '/internal/agentpb/'              # protoc-generated gRPC stubs
+  '/internal/trampoline/internal/'  # assembler used only to build the trampoline blob
+  '/internal/elftest/'              # builds ELF files for other packages' tests; test support, not product
+  '/test/targets/'                  # helper binaries the integration tests run
+  '/test/ptrace-probe/'             # standalone diagnostic program for bug reports
+  '/cmd/agent/main.go'              # flag parsing, signal handling and server wiring; run by the e2e job
+  '/cmd/controller/main.go'         # same, for the controller
+  '_generated.go'                   # generated tables
 )
 
 mkdir -p "$out"

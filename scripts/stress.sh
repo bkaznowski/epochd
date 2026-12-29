@@ -20,7 +20,7 @@ skip='^(TestReliabilityTrackedForkExecIsFast|TestReliabilityIdleTrackedProcesses
 
 # Package directories, once for each copy to run.
 packages=(pkg/faketime pkg/faketime pkg/faketime/experimental/sharedclock
-  pkg/inject pkg/procmem pkg/preload cmd/agent cmd/controller)
+  internal/inject internal/procmem internal/preload cmd/agent cmd/controller)
 
 for dir in $(printf '%s\n' "${packages[@]}" | sort -u); do
   (cd "$dir" && go test -race -c -o "$tmp/${dir//\//-}.test" .)

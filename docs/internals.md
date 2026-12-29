@@ -64,11 +64,11 @@ All three stubs live in one allocated page and share one state struct, so a sing
 `clock_gettime`, `gettimeofday`, and `time` in a target process always agree with each other
 to the second.
 
-**Step by step** (see `pkg/inject/inject.go`):
+**Step by step** (see `internal/inject/inject.go`):
 
 1. **vDSO discovery** — parse `/proc/<pid>/maps` for `[vdso]`, read those bytes via
    `/proc/<pid>/mem`, parse with `debug/elf`, resolve the `clock_gettime`, `gettimeofday`,
-   and `time` symbols → three absolute addresses (`pkg/vdso.VDSOInfo`).
+   and `time` symbols → three absolute addresses (`internal/vdso.VDSOInfo`).
 
 2. **Remote mmap** — while the target is ptrace-stopped, temporarily overwrite three
    bytes at the `clock_gettime` entry (used as a scratch location; it isn't touched again
@@ -101,7 +101,7 @@ to the second.
 
 ### arm64
 
-The sequence is the same, with other instructions (`pkg/inject/arch_arm64.go`):
+The sequence is the same, with other instructions (`internal/inject/arch_arm64.go`):
 
 | | x86-64 | arm64 |
 |---|---|---|
@@ -126,7 +126,7 @@ a process that is already running.
 
 ## The trampoline
 
-### Source: `pkg/trampoline/src/trampoline.c`
+### Source: `internal/trampoline/src/trampoline.c`
 
 The payload is freestanding C: no libc, no startup code, no stack protector. It contains
 three independent entry points, one per hooked vDSO function, followed by one shared state
@@ -178,11 +178,11 @@ Key design choices:
 ### Building
 
 ```bash
-pkg/trampoline/src/build.sh        # needs only Docker
+internal/trampoline/src/build.sh        # needs only Docker
 ```
 
 The build compiles `trampoline.c` with `link.ld`, verifies the result is genuinely
-position-independent, and writes these artifacts into `pkg/trampoline/` for each of `amd64`
+position-independent, and writes these artifacts into `internal/trampoline/` for each of `amd64`
 and `arm64`, all of which are
 committed so that consumers need no C toolchain:
 
@@ -193,7 +193,7 @@ committed so that consumers need no C toolchain:
 | `offsets_generated_ARCH.go` | `StateOffset` and the three `*EntryOffset` constants (`TimeEntryOffset` is -1 on arm64, whose vDSO has no `time`), read from the ELF's symbols rather than counted by hand |
 | `trampoline.src.sha256` | Hash of `trampoline.c` and `link.ld` |
 
-Nothing relies on a developer remembering to rebuild. `go test ./pkg/trampoline` checks
+Nothing relies on a developer remembering to rebuild. `go test ./internal/trampoline` checks
 that each `*EntryOffset` and `StateOffset` equals its symbol's address in the ELF, that
 each `.bin` is the flat image of that ELF with `g_state` as its last 32 bytes, and
 that the sources still hash to the recorded value, so editing the C without rebuilding
@@ -210,7 +210,7 @@ var Payload []byte
 
 The binary is embedded at build time. No runtime file I/O; no CGo.
 
-## `pkg/inject` internals
+## `internal/inject` internals
 
 ### `findNearbyGap` — why a plain mmap hint isn't enough
 

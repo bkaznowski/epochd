@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/inject"
-	"github.com/bkaznowski/epochd/pkg/internal/elftest"
-	"github.com/bkaznowski/epochd/pkg/preload"
-	"github.com/bkaznowski/epochd/pkg/procmem"
+	"github.com/bkaznowski/epochd/internal/elftest"
+	"github.com/bkaznowski/epochd/internal/inject"
+	"github.com/bkaznowski/epochd/internal/preload"
+	"github.com/bkaznowski/epochd/internal/procmem"
 )
 
 // epochPrinter returns a dynamic program that prints the Unix time, and the arguments to
@@ -51,7 +51,7 @@ func TestStaticLauncherNeedsPreloadEnv(t *testing.T) {
 	t.Cleanup(func() { s.Close() }) //nolint:errcheck
 
 	// ModePreload looks at the launcher, finds it static, and refuses.
-	if err := s.StartMode(exec.Command(launcher, progArgs...), ModePreload); !errors.Is(err, preload.ErrNotInterposable) {
+	if err := s.StartMode(exec.Command(launcher, progArgs...), ModePreload); !errors.Is(err, ErrNotInterposable) {
 		t.Fatalf("ModePreload on a static launcher: got %v, want ErrNotInterposable", err)
 	}
 

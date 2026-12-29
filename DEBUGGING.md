@@ -371,7 +371,7 @@ docker run -it --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
   -v "$PWD:/src" -w /src golang:1.27 bash
 ```
 
-then `go test ./pkg/...` inside, and the same in `pkg/faketime`, which is its own module.
+then `go test ./internal/... ./pkg/...` inside, and the same in `pkg/faketime`, which is its own module.
 Without `--security-opt seccomp=unconfined` and the capability, the ptrace tests fail with
 `operation not permitted`.
 

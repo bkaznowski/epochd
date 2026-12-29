@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/inject"
+	"github.com/bkaznowski/epochd/internal/inject"
 )
 
 // How often the tracker looks for processes its ptrace events did not report,

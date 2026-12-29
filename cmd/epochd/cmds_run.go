@@ -15,9 +15,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/inject"
-	"github.com/bkaznowski/epochd/pkg/preload"
-	"github.com/bkaznowski/epochd/pkg/procmem"
+	"github.com/bkaznowski/epochd/internal/inject"
+	"github.com/bkaznowski/epochd/internal/preload"
+	"github.com/bkaznowski/epochd/internal/procmem"
 	"golang.org/x/sys/unix"
 )
 

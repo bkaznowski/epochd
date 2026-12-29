@@ -1,4 +1,4 @@
-# Regenerates pkg/agentpb from proto/agent/v1/agent.proto without the Buf
+# Regenerates internal/agentpb from proto/agent/v1/agent.proto without the Buf
 # registry: buf compiles the proto itself and runs the two generator plugins
 # locally, pinned to the versions the committed files were produced with. Run
 # generate.sh rather than using this directly.

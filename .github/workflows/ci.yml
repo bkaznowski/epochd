@@ -105,7 +105,7 @@ jobs:
         with:
           name: test-faketime
 
-      # -coverpkg: these tests drive pkg/inject, pkg/procmem and pkg/preload much harder
+      # -coverpkg: these tests drive internal/inject, internal/procmem and internal/preload much harder
       # than those packages' own tests do, so they are measured here too and the two
       # profiles are merged in the coverage job (scripts/coverage.sh).
       - name: Test (pkg/faketime module)

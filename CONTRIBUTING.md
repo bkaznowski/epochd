@@ -10,8 +10,8 @@
 
 The compiled `trampoline_*.bin` (vDSO mode) and `libepochd_preload_*.so` (preload mode) are
 committed to the repo, so `go build` needs no C toolchain. Docker is only needed to rebuild
-them after editing their C sources (`pkg/trampoline/src/build.sh`,
-`pkg/preload/lib/build.sh`).
+them after editing their C sources (`internal/trampoline/src/build.sh`,
+`internal/preload/lib/build.sh`).
 
 ## Tests
 
@@ -87,23 +87,25 @@ epochd/
 ├── cmd/
 │   ├── agent/            # Node-level gRPC daemon (runs as DaemonSet)
 │   ├── controller/       # Control-plane HTTP+JSON API
-│   └── epochd/      # The CLI: run, scan, docker, inject, doctor and cluster commands
-├── pkg/
-│   ├── vdso/             # vDSO discovery and ELF symbol resolution
-│   ├── procmem/          # ptrace wrapper + process_vm_readv/writev
-│   ├── trampoline/       # The code put into a process, built from C, + state struct helpers
-│   ├── inject/           # Injection orchestration; public API
-│   ├── preload/          # The LD_PRELOAD library and its loader
+│   └── epochd/           # The CLI: run, scan, docker, inject, doctor and cluster commands
+├── pkg/                  # What other projects can import
 │   ├── faketime/         # The Go library for local processes (its own module)
 │   │   └── experimental/ # For parallel tests: one shared session, or a pool of them
 │   ├── diag/             # The checks behind epochd doctor
+│   ├── sdk/              # Go client library for Kubernetes tests
+│   └── api/              # HTTP request/response types, used by the SDK and the controller
+├── internal/             # What they cannot; free to change in any release
+│   ├── inject/           # Injection orchestration
+│   ├── trampoline/       # The code put into a process, built from C, + state struct helpers
+│   ├── vdso/             # vDSO discovery and ELF symbol resolution
+│   ├── procmem/          # ptrace wrapper + process_vm_readv/writev
+│   ├── preload/          # The LD_PRELOAD library and its loader
 │   ├── agentpb/          # Generated gRPC types (agent.proto)
 │   ├── agentclient/      # gRPC connection pool (controller → agents)
 │   ├── auth/             # Tokens and TLS for the agent and controller
 │   ├── k8sresolve/       # Container ID → PID resolution via /proc
 │   ├── log/              # Logging set-up of the daemons
-│   ├── api/              # Shared HTTP request/response types
-│   └── sdk/              # Go client library for e2e tests
+│   └── elftest/          # Builds ELF files for tests
 ├── proto/                # Protobuf source for the agent gRPC API
 ├── deploy/               # Kubernetes manifests
 ├── e2e/                  # End-to-end tests, on a kind cluster
