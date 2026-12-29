@@ -65,7 +65,7 @@ func TestServicesDriftApart(t *testing.T) {
 
 // service is a running copy with a clock of its own.
 type service struct {
-	clock *faketime.Handle
+	clock *faketime.Session
 	url   string
 }
 
@@ -79,14 +79,13 @@ func startService(t *testing.T, at time.Time, args ...string) *service {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clock, err := faketime.StartFrozen(cmd, at)
-	if err != nil {
+	clock := faketime.NewTestSession(t, at) // stops the service when the test ends
+	if err := clock.Freeze(at); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		cmd.Process.Kill()
-		cmd.Wait()
-	})
+	if err := clock.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
 	addr, err := bufio.NewReader(out).ReadString('\n')
 	if err != nil {
 		t.Fatalf("the service did not say where it listens: %v", err)

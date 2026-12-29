@@ -16,7 +16,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#handle">One process</a><a href="#session">Sessions</a><a href="#skew">Clock skew</a><a href="#helpers">Test helpers</a><a href="#parallel">Parallel tests</a><a href="#modes">Modes</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#clock">Moving the clock</a><a href="#session">Sessions</a><a href="#skew">Clock skew</a><a href="#parallel">Parallel tests</a><a href="#modes">Modes</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a><a href="#deprecated">Older functions</a></nav>
 <main>
 <h1>faketime</h1>
 <p class="lead">A Go library that fakes the clock of processes on the machine your tests run on. No cluster and no daemon.</p>
@@ -40,18 +40,11 @@
 <p>Start as many programs as you need: they share the clock, and so do the processes that they start. When the test ends, even if it fails, they are all stopped. It needs no special permissions.</p>
 <aside class="note "><strong>It fakes other processes, not your test</strong><p>Put the code under test in a program you start. The test process itself keeps real time.</p></aside>
 
-<h2 id="handle">Controlling one process</h2>
-<p><code>Start</code> and <code>StartFrozen</code> give you a <code>Handle</code>. <code>Attach</code> and <code>AttachFrozen</code> do the same for a process that is already running.</p>
-<pre><code class="go">h, err := faketime.Start(cmd, target) // or StartFrozen
-if err != nil {
-    t.Fatal(err)
-}
-defer h.Reset()
-
-h.SetTime(target.Add(time.Hour))  // advancing from here
-h.Freeze(target)                  // pinned
-h.Advance(-30 * time.Minute)      // move it, keeping the mode</code></pre>
-<div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>SetTime(t)</code></td><td>Advancing clock starting at <code>t</code></td></tr><tr><td><code>Freeze(t)</code></td><td>Clock pinned at <code>t</code></td></tr><tr><td><code>Advance(d)</code></td><td>Moves the clock by <code>d</code>, which may be negative</td></tr><tr><td><code>Reset()</code></td><td>Back to the real clock</td></tr><tr><td><code>EffectiveTime()</code></td><td>What the process currently reads</td></tr><tr><td><code>IsFrozen()</code>, <code>IsAlive()</code>, <code>PID()</code></td><td>State of the handle</td></tr></tbody></table></div>
+<h2 id="clock">Moving the clock</h2>
+<p>These methods change the clock of every program in the session, while they run:</p>
+<div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>SetTime(t)</code></td><td>Advancing clock starting at <code>t</code></td></tr><tr><td><code>Freeze(t)</code></td><td>Clock pinned at <code>t</code></td></tr><tr><td><code>Advance(d)</code></td><td>Moves the clock by <code>d</code>, which may be negative. A frozen clock stays frozen</td></tr><tr><td><code>Reset()</code></td><td>Back to the real clock</td></tr><tr><td><code>EffectiveTime()</code>, <code>IsFrozen()</code></td><td>What the programs currently read</td></tr></tbody></table></div>
+<p>To have a program start with its clock frozen, call <code>Freeze</code> before <code>Start</code>.</p>
+<p>To change a program that is already running, use <code>s.Attach(pid)</code> instead of <code>s.Start(cmd)</code>. It needs <a href="#permissions">more permissions</a>. When the test ends, the program goes back to the real clock and keeps running.</p>
 
 <h2 id="session">Several processes, one clock</h2>
 <p>A <code>Session</code> keeps a group of processes on the same time. <code>NewTestSession</code>, used above, makes one that belongs to a test, with tracking on, and cleans up after it. Outside a test, or to share a session between tests, use <code>NewSession</code>:</p>
@@ -87,17 +80,16 @@ func TestMain(m *testing.M) {
 <p>Each test finds the clock where the last one left it, so start with <code>session.SetTime</code>. For tests that run at the same time, see <a href="#parallel">Tests in parallel</a>.</p>
 
 <h2 id="skew">Clocks that disagree</h2>
-<p>The clocks of real servers can be some seconds apart. That can break login tokens, locks and the order of events, and is hard to see on one machine, where every program shares a clock. Give each service a <code>Handle</code> of its own, instead of one <code>Session</code>:</p>
-<pre><code class="go">issuer, err := faketime.StartFrozen(issuerCmd, now)
-// ...
-checker, err := faketime.StartFrozen(checkerCmd, now.Add(-30*time.Second))
-// ...
+<p>The clocks of real servers can be some seconds apart. That can break login tokens, locks and the order of events, and is hard to see on one machine, where every program shares a clock. Give each service a session of its own:</p>
+<pre><code class="go">issuer := faketime.NewTestSession(t, now)
+issuer.Freeze(now)
+issuer.Start(issuerCmd)
+
+checker := faketime.NewTestSession(t, now)
+checker.Freeze(now.Add(-30 * time.Second))
+checker.Start(checkerCmd)
 // The checker now says that a new token is &quot;not valid yet&quot;.</code></pre>
 <p>Frozen clocks stay exactly as far apart as you set them. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/clockskew">complete example</a> also tests a checker that allows for a minute of difference.</p>
-
-<h2 id="helpers">Test helpers</h2>
-<p>Most tests only need <code>NewTestSession</code>. The others set up the fake clock, run a function that you give them and clean up.</p>
-<div class="table"><table><thead><tr><th>Helper</th><th>Use it for</th><th>Needs <code>CAP_SYS_PTRACE</code></th></tr></thead><tbody><tr><td><code>NewTestSession</code></td><td>Any number of commands on one clock, and everything they start</td><td>No</td></tr><tr><td><code>WithProcess</code>, <code>WithFrozenProcess</code></td><td>A command the test starts</td><td>No</td></tr><tr><td><code>WithChildTracker</code>, <code>WithFrozenChildTracker</code></td><td>A command and everything it starts</td><td>No</td></tr><tr><td><code>WithSession</code></td><td>Several commands on one clock</td><td>No</td></tr><tr><td><code>WithPID</code>, <code>WithFrozenPID</code></td><td>A process that is already running</td><td>Yes</td></tr></tbody></table></div>
 
 <h2 id="parallel">Tests in parallel</h2>
 <p>Tests that share a session cannot each call <code>SetTime</code> when they like: one test’s jump is a surprise to the others. Two optional packages in <code>faketime/experimental</code> get around that.</p>
@@ -157,7 +149,8 @@ func TestTrialExpires(t *testing.T) {
 <p>PostgreSQL works in either mode. It starts a process for each connection: <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/preload_test.go">in preload mode</a> those are covered already, and <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/vdso_test.go">in vDSO mode</a> the session needs <code>WithTracking()</code>.</p>
 <p>Let a session choose for each program:</p>
 <pre><code class="go">s := faketime.NewSession(target, faketime.WithAutoMode())</code></pre>
-<p><code>WithAutoMode</code> uses preload only for a binary it can tell is dynamically linked and not Go. <code>WithAutoModeLenient</code> prefers preload unless it is known not to work, which suits launchers such as Python <code>.pex</code> files. You can also pick per program with <code>Session.StartMode</code> or <code>WithModeFilter</code>.</p>
+<p><code>WithAutoMode</code> uses preload only for a binary it can tell is dynamically linked and not Go. You can also pick per program with <code>Session.StartMode</code> or <code>WithModeFilter</code>.</p>
+<p>Preload mode refuses a launcher that it cannot affect itself, such as a static Python <code>.pex</code> file. Start that with <code>s.StartMode(cmd, faketime.ModePreloadEnv)</code>, and check that it worked with <code>s.PreloadAttached()</code>, which counts the processes that loaded the library.</p>
 
 <h2 id="permissions">Permissions</h2>
 <p>Processes your test starts need no special permissions. Attaching to one that is already running needs <code>root</code> or <code>CAP_SYS_PTRACE</code>, and a <code>ptrace_scope</code> of 1 or lower:</p>
@@ -167,6 +160,10 @@ func TestTrialExpires(t *testing.T) {
 <h2 id="problems">When it does not work</h2>
 <p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>epochd doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. If a program seems to be on the wrong time, add <code>faketime.WithChildWarnings()</code>: it logs a warning about child processes that do not follow the clock because the session does not track them. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>
 <p>Complete, runnable examples (certificate expiry, a daily job, token expiry, clocks that disagree, a service with PostgreSQL) are in <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples">pkg/faketime/examples</a>.</p>
+
+<h2 id="deprecated">Older functions</h2>
+<p>A <code>Session</code> now does what these did. They still work, but are deprecated and will be removed before <code>v1.0.0</code>:</p>
+<div class="table"><table><thead><tr><th>Instead of</th><th>Use</th></tr></thead><tbody><tr><td><code>WithProcess</code>, <code>WithPID</code>, <code>WithChildTracker</code>, <code>WithSession</code></td><td><code>NewTestSession</code>, then <code>Start</code> or <code>Attach</code></td></tr><tr><td><code>Start</code>, <code>Attach</code> and <code>Handle</code></td><td><code>Session.Start</code> and <code>Session.Attach</code></td></tr><tr><td><code>StartWithTracking</code>, <code>AttachWithTracking</code> and <code>ChildTracker</code></td><td>A session with <code>WithTracking()</code></td></tr><tr><td><code>StartPreload</code></td><td>A session with <code>WithMode(ModePreload)</code></td></tr><tr><td>Any of these with <code>Frozen</code> in its name</td><td>The same, with <code>Session.Freeze</code> first</td></tr><tr><td><code>WithAutoModeLenient</code></td><td><code>WithAutoMode</code> with <code>Session.StartMode</code>, or <code>WithModeFilter</code></td></tr><tr><td><code>WithFakeTimeFilter</code></td><td><code>cmd.Start()</code> for programs that need the real time</td></tr><tr><td><code>Session.Len</code></td><td><code>len(s.PIDs())</code></td></tr></tbody></table></div>
 
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
 </main>

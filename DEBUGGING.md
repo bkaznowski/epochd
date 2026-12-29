@@ -28,7 +28,7 @@ everything below.
 |---|---|---|---|
 | `ModeVDSO` (default) | ptrace patches the process's vDSO `clock_gettime`, `gettimeofday` and `time` to jump to a trampoline that adds an offset | ptrace permission (see 4.1) | absolute `CLOCK_REALTIME` deadlines passed to the kernel (4.6) |
 | `ModePreload` | `LD_PRELOAD` of `libepochd_preload.so`; the clock is shared memory, so one `SetTime` reaches every process on it | a dynamically linked, non-setuid, non-Go binary | Go binaries, static binaries, setuid/setgid or file-capability binaries, scripts that exec those |
-| `ModePreloadEnv` | `ModePreload` without the check of the launched binary: it only puts the library in the command's environment. For a launcher that cannot load it but execs a dynamic program, such as a static Python `.pex` | the program that is eventually exec'd must be dynamic | a launcher that never execs stays on real time; `Handle.PreloadAttached` counts the processes that loaded the library |
+| `ModePreloadEnv` | `ModePreload` without the check of the launched binary: it only puts the library in the command's environment. For a launcher that cannot load it but execs a dynamic program, such as a static Python `.pex` | the program that is eventually exec'd must be dynamic | a launcher that never execs stays on real time; `Session.PreloadAttached` counts the processes that loaded the library |
 
 `WithAutoMode` picks per program: preload where `LD_PRELOAD` can work, otherwise vDSO.
 If you are not sure what a session did, look at the process (next section), not at the
@@ -176,8 +176,8 @@ The same ptrace trace as `--debug` and `WithLogger`, for a program you cannot ch
 goes to standard error, as `slog` text, at debug level. It is ignored when a logger was
 installed. It traces starting a traced child, seizing a process, detaching, and the
 code that stops tracees and lets go of them: `Tracer.DetachAll` and `InterruptDetach`,
-which are what a tracking session's cleanup (`Session.Close`, `Prune` of a dead tracker,
-`ChildTracker.Close`) and `epochd run --track` use when they end. It is the first
+which are what a tracking session's cleanup (`Session.Close`, `Prune` of a dead
+process) and `epochd run --track` use when they end. It is the first
 thing to turn on when a tracked process is left stopped or traced after `Close`, or when
 `Close` takes about two seconds.
 

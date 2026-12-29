@@ -31,6 +31,8 @@ var ErrNotInterposable = errors.New("preload: binary cannot be affected by LD_PR
 var ErrPreloadLoaded = errors.New("faketime: the process already has the epochd preload library loaded, so its clock is faked; attaching would shift it twice")
 
 // Handle holds an active time injection. On non-Linux platforms all operations return errors.
+//
+// Deprecated: use a Session. It will be removed before v1.0.0.
 type Handle struct{}
 
 // Session manages fake time for a group of processes. On non-Linux platforms all operations return errors.
@@ -96,11 +98,16 @@ func WithTrackingFilter(_ TrackingFilter) SessionOption { return func(*Session) 
 // FakeTimeFilter decides whether a process being added to a Session should
 // receive fake time at all. On non-Linux platforms it is accepted but never
 // called.
+//
+// Deprecated: it is only for WithFakeTimeFilter. It will be removed before v1.0.0.
 type FakeTimeFilter func(path string) bool
 
 // WithFakeTimeFilter returns a SessionOption that decides per process whether
 // fake time is injected at all. On non-Linux platforms it is accepted but has
 // no effect.
+//
+// Deprecated: start the programs that should have the real time yourself, with
+// cmd.Start, instead of adding them to the session. It will be removed before v1.0.0.
 func WithFakeTimeFilter(_ FakeTimeFilter) SessionOption { return func(*Session) {} }
 
 func (h *Handle) PID() int                 { return 0 }
@@ -108,16 +115,28 @@ func (h *Handle) IsAlive() bool            { return false }
 func (h *Handle) IsFrozen() bool           { return false }
 func (h *Handle) EffectiveTime() time.Time { return time.Time{} }
 
-func Start(_ *exec.Cmd, _ time.Time) (*Handle, error)       { return nil, errNotSupported }
+// Deprecated: use a Session, and Session.Start. It will be removed before v1.0.0.
+func Start(_ *exec.Cmd, _ time.Time) (*Handle, error) { return nil, errNotSupported }
+
+// Deprecated: use a Session, and call Session.Freeze before Session.Start. It will be removed before v1.0.0.
 func StartFrozen(_ *exec.Cmd, _ time.Time) (*Handle, error) { return nil, errNotSupported }
+
+// Deprecated: use a Session with WithMode(ModePreload), and Session.Start. It will be removed before v1.0.0.
 func StartPreload(_ *exec.Cmd, _ time.Time) (*Handle, error) {
 	return nil, errNotSupported
 }
+
+// Deprecated: use a Session with WithMode(ModePreload), and call Session.Freeze
+// before Session.Start. It will be removed before v1.0.0.
 func StartFrozenPreload(_ *exec.Cmd, _ time.Time) (*Handle, error) {
 	return nil, errNotSupported
 }
-func (h *Handle) Close() error                         { return nil }
-func Attach(_ int, _ time.Time) (*Handle, error)       { return nil, errNotSupported }
+func (h *Handle) Close() error { return nil }
+
+// Deprecated: use a Session, and Session.Attach. It will be removed before v1.0.0.
+func Attach(_ int, _ time.Time) (*Handle, error) { return nil, errNotSupported }
+
+// Deprecated: use a Session, and call Session.Freeze before Session.Attach. It will be removed before v1.0.0.
 func AttachFrozen(_ int, _ time.Time) (*Handle, error) { return nil, errNotSupported }
 func (h *Handle) SetTime(_ time.Time) error            { return errNotSupported }
 func (h *Handle) Freeze(_ time.Time) error             { return errNotSupported }
@@ -134,40 +153,60 @@ func (s *Session) Close() error                           { return nil }
 func (s *Session) Prune() int                             { return 0 }
 func (s *Session) IsFrozen() bool                         { return false }
 func (s *Session) EffectiveTime() time.Time               { return time.Time{} }
-func (s *Session) PIDs() []int                            { return nil }
-func (s *Session) Len() int                               { return 0 }
+
+// PreloadAttached reports how many processes loaded the preload library. There are none on
+// this platform.
+func (s *Session) PreloadAttached() (n int, ok bool) { return 0, false }
+
+func (s *Session) PIDs() []int { return nil }
+
+// Deprecated: use len(s.PIDs()). It will be removed before v1.0.0.
+func (s *Session) Len() int { return 0 }
 
 // WithProcess skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession, and Session.Start. It will be removed before v1.0.0.
 func WithProcess(t *testing.T, _ *exec.Cmd, _ time.Time, _ func(*testing.T, *Handle)) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
 // WithFrozenProcess skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession, and call Session.Freeze before Session.Start. It will be removed before v1.0.0.
 func WithFrozenProcess(t *testing.T, _ *exec.Cmd, _ time.Time, _ func(*testing.T, *Handle)) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
 // WithPID skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession, and Session.Attach. It will be removed before v1.0.0.
 func WithPID(t *testing.T, _ int, _ time.Time, _ func(*testing.T, *Handle)) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
 // WithFrozenPID skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession, and call Session.Freeze before Session.Attach. It will be removed before v1.0.0.
 func WithFrozenPID(t *testing.T, _ int, _ time.Time, _ func(*testing.T, *Handle)) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
 // WithFrozenChildTracker skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession, which tracks child processes, and call
+// Session.Freeze before Session.Start. It will be removed before v1.0.0.
 func WithFrozenChildTracker(t *testing.T, _ *exec.Cmd, _ time.Time, _ func(*testing.T, *ChildTracker)) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
 // WithChildTracker skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession, which tracks child processes, and Session.Start. It will be removed before v1.0.0.
 func WithChildTracker(t *testing.T, _ *exec.Cmd, _ time.Time, _ func(*testing.T, *ChildTracker)) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
@@ -181,23 +220,36 @@ func NewTestSession(tb testing.TB, _ time.Time, _ ...SessionOption) *Session {
 }
 
 // WithSession skips the test on non-Linux platforms.
+//
+// Deprecated: use NewTestSession. It will be removed before v1.0.0.
 func WithSession(t *testing.T, _ time.Time, _ func(*Session) error, _ func(*testing.T, *Session), _ ...SessionOption) {
 	t.Helper()
 	t.Skip("faketime: not supported on this platform (Linux only)")
 }
 
 // ChildTracker stubs — on non-Linux platforms construction always returns an error.
+//
+// Deprecated: use a Session with WithTracking. It will be removed before v1.0.0.
 type ChildTracker struct{ Handle *Handle }
 
+// Deprecated: use a Session with WithTracking, and Session.Start. It will be removed before v1.0.0.
 func StartWithTracking(_ *exec.Cmd, _ time.Time) (*ChildTracker, error) {
 	return nil, errNotSupported
 }
+
+// Deprecated: use a Session with WithTracking, and call Session.Freeze before
+// Session.Start. It will be removed before v1.0.0.
 func StartFrozenWithTracking(_ *exec.Cmd, _ time.Time) (*ChildTracker, error) {
 	return nil, errNotSupported
 }
+
+// Deprecated: use a Session with WithTracking, and Session.Attach. It will be removed before v1.0.0.
 func AttachWithTracking(_ int, _ time.Time) (*ChildTracker, error) {
 	return nil, errNotSupported
 }
+
+// Deprecated: use a Session with WithTracking, and call Session.Freeze before
+// Session.Attach. It will be removed before v1.0.0.
 func AttachFrozenWithTracking(_ int, _ time.Time) (*ChildTracker, error) {
 	return nil, errNotSupported
 }
@@ -217,6 +269,9 @@ func WithAutoMode() SessionOption { return func(*Session) {} }
 
 // WithAutoModeLenient is the lenient variant of WithAutoMode. On platforms
 // without injection it is accepted but has no effect.
+//
+// Deprecated: use WithAutoMode, with Session.StartMode for the programs that need
+// another mode, or WithModeFilter. It will be removed before v1.0.0.
 func WithAutoModeLenient() SessionOption { return func(*Session) {} }
 
 // WithPreloadDir sets where the preload library is extracted. On platforms
