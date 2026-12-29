@@ -26,9 +26,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/agentclient"
+	"github.com/bkaznowski/epochd/internal/agentclient"
+	applog "github.com/bkaznowski/epochd/internal/log"
 	"github.com/bkaznowski/epochd/pkg/diag"
-	applog "github.com/bkaznowski/epochd/pkg/log"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"

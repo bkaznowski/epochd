@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/inject"
+	"github.com/bkaznowski/epochd/internal/inject"
 )
 
 func cmdInject(args []string) error {

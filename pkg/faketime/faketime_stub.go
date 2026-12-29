@@ -22,6 +22,9 @@ import (
 
 var errNotSupported = errors.New("faketime: not supported on this platform (Linux on amd64 and arm64 only)")
 
+// ErrNotInterposable is returned (wrapped) on Linux for a binary that LD_PRELOAD cannot affect.
+var ErrNotInterposable = errors.New("preload: binary cannot be affected by LD_PRELOAD")
+
 // ErrPreloadLoaded is returned by the Attach functions on Linux for a process that
 // already has the epochd preload library loaded. It exists here so that code that
 // tests for it compiles everywhere.

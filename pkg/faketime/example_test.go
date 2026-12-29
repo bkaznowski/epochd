@@ -5,11 +5,11 @@ package faketime_test
 import (
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/faketime"
-	"github.com/bkaznowski/epochd/pkg/preload"
 )
 
 // Inject a fake clock into a child process. The process sees time.Now()
@@ -324,18 +324,18 @@ func ExampleWithSession() {
 }
 
 // A session can fake some processes with LD_PRELOAD and others with ptrace and
-// the vDSO, and one clock still drives them all. This filter uses preload where
-// it works (Postgres, Python, Redpanda, ...) and falls back to the vDSO for Go
-// and statically linked binaries, which LD_PRELOAD cannot affect.
+// the vDSO, and one clock still drives them all. This filter uses preload for
+// PostgreSQL, and the vDSO for the rest, such as Go and statically linked binaries, which
+// LD_PRELOAD cannot affect. WithAutoMode chooses by looking at the binary instead.
 // This example is compiled but not executed by go test.
 func ExampleWithModeFilter() {
 	target := time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC)
 
 	s := faketime.NewSession(target, faketime.WithModeFilter(func(path string) faketime.Mode {
-		if preload.CheckInterposable(path) != nil { // Go or static binary
-			return faketime.ModeVDSO
+		if filepath.Base(path) == "postgres" {
+			return faketime.ModePreload
 		}
-		return faketime.ModePreload
+		return faketime.ModeVDSO
 	}))
 	defer s.Close() // releases the preload processes' state; call after they exit
 

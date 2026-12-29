@@ -4,7 +4,7 @@ package epochd.agent.v1;
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "epochd/pkg/agentpb";
+option go_package = "epochd/internal/agentpb";
 
 // AgentService is the gRPC API exposed by the node agent.
 // The controller calls it; the agent implements it.

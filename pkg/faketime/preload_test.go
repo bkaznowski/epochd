@@ -15,8 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/internal/elftest"
-	"github.com/bkaznowski/epochd/pkg/preload"
+	"github.com/bkaznowski/epochd/internal/elftest"
 )
 
 // The preload backend needs no ptrace, so none of these tests are gated on
@@ -276,8 +275,8 @@ func TestSessionPreloadIgnoresTracking(t *testing.T) {
 func TestSessionPreloadRefusesGoBinary(t *testing.T) {
 	s := NewSession(time.Now(), WithMode(ModePreload))
 	err := s.Start(exec.Command(os.Args[0]))
-	if !errors.Is(err, preload.ErrNotInterposable) {
-		t.Errorf("Start = %v, want an error wrapping preload.ErrNotInterposable", err)
+	if !errors.Is(err, ErrNotInterposable) {
+		t.Errorf("Start = %v, want an error wrapping ErrNotInterposable", err)
 	}
 	if s.Len() != 0 {
 		t.Errorf("Len = %d, a refused process must not be added", s.Len())

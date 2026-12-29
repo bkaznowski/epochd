@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/agentpb"
-	"github.com/bkaznowski/epochd/pkg/inject"
+	"github.com/bkaznowski/epochd/internal/agentpb"
+	"github.com/bkaznowski/epochd/internal/inject"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"

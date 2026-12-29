@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/agentpb"
+	"github.com/bkaznowski/epochd/internal/agentpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 

@@ -27,7 +27,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/procmem"
+	"github.com/bkaznowski/epochd/internal/procmem"
 )
 
 // buildC compiles a small C program with the system compiler and returns its path.

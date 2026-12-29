@@ -29,9 +29,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/agentpb"
+	"github.com/bkaznowski/epochd/internal/agentpb"
+	applog "github.com/bkaznowski/epochd/internal/log"
 	"github.com/bkaznowski/epochd/pkg/diag"
-	applog "github.com/bkaznowski/epochd/pkg/log"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"

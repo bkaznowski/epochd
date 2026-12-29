@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/inject"
+	"github.com/bkaznowski/epochd/internal/inject"
 )
 
 // Exec re-injection swaps a Handle's backend while callers may be reading it.

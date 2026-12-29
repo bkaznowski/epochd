@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/preload"
+	"github.com/bkaznowski/epochd/internal/preload"
 )
 
 // The tests in this file put processes of both modes in one Session: `sh` loops

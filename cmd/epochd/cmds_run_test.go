@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/preload"
+	"github.com/bkaznowski/epochd/internal/preload"
 )
 
 // captureStderr redirects the package-level stderr for the test's duration.

@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/bkaznowski/epochd/pkg/agentclient"
-	"github.com/bkaznowski/epochd/pkg/auth"
+	"github.com/bkaznowski/epochd/internal/agentclient"
+	"github.com/bkaznowski/epochd/internal/auth"
 )
 
 // apiConfig is how the controller's HTTP API is protected. The API can change
