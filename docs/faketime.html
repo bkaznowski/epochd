@@ -108,11 +108,15 @@ checker, err := faketime.StartFrozen(checkerCmd, now.Add(-30*time.Second))
 <p>Start your programs in a <code>Session</code> once, in <code>TestMain</code>, and share its clock:</p>
 <pre><code class="go">import "github.com/bkaznowski/epochd/pkg/faketime/experimental/sharedclock"
 
-clock, err = sharedclock.New(session)</code></pre>
-<p>Each test says which date it wants, and waits for its turn:</p>
+func TestMain(m *testing.M) {
+    clock, err = sharedclock.New(session)
+    // ...
+    os.Exit(sharedclock.Run(m)) // instead of m.Run()
+}</code></pre>
+<p>Each test calls <code>clock.Parallel(t)</code> in place of <code>t.Parallel()</code>, and then moves the clock when it likes:</p>
 <pre><code class="go">func TestTrialOverNewYear(t *testing.T) {
-    t.Parallel()
-    c := clock.JoinAt(t, time.Date(2030, 12, 25, 12, 0, 0, 0, time.UTC))
+    c := clock.Parallel(t)
+    c.SetTime(time.Date(2030, 12, 25, 12, 0, 0, 0, time.UTC))
     startTrial(t, &quot;ann&quot;, 14*day)
 
     c.SetTime(time.Date(2031, 1, 1, 12, 0, 0, 0, time.UTC))
@@ -121,11 +125,13 @@ clock, err = sharedclock.New(session)</code></pre>
     expectExpired(t, &quot;ann&quot;)
 }</code></pre>
 <ul>
-<li><strong>The clock is yours between calls.</strong> Once <code>JoinAt</code>, <code>SetTime</code> or <code>Advance</code> returns, no other test can move it until you ask for another time. Tests that want the same time, to within a minute, have it together.</li>
+<li><strong>All tests start at the same time</strong>, however many there are. Only a few work at once: one for each CPU, or as many as <code>go test -parallel</code> or the environment variable <code>EPOCHD_MAX_WORKERS</code> says. The flag wins if you set both. Tests that wait for the clock do not count. If yours mostly wait for something else, such as a slow service, a higher <code>-parallel</code> is faster.</li>
+<li><strong>The clock is yours between calls.</strong> Once <code>Parallel</code>, <code>SetTime</code> or <code>Advance</code> returns, no other test can move it until you ask for another time. Tests that want the same time, to within a minute, have it together.</li>
 <li><strong>Dates can be in any order.</strong> The clock goes to the earliest date asked for, and on from there. It goes back only when no test is waiting for a later one, so what your test created does not expire early because of another test.</li>
-<li><strong>If the date does not matter</strong>, use <code>clock.Join(t)</code>, which starts at whatever time it is. If all tests do, and none calls <code>SetTime</code>, the clock never goes back.</li>
-<li><strong>Use a high <code>-parallel</code></strong>, such as <code>go test -parallel=50</code>. Only tests that are running can share a date, and waiting costs nothing. In one trial with PostgreSQL, 24 tests over four dates took 7.3 seconds one by one, 6.5 with <code>-parallel=4</code> and 3.0 with <code>-parallel=24</code>. Tests that all use different dates still run one after another.</li>
-<li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and join again after it.</li>
+<li><strong>If the date does not matter</strong>, leave out <code>SetTime</code>. If all tests do, the clock never goes back. That is safer: some programs, such as Kafka, can stop working when it does.</li>
+<li><strong>Keep other parallel tests in another package.</strong> With <code>sharedclock.Run</code>, those that call <code>t.Parallel()</code> themselves have no limit.</li>
+<li><strong>A test that is not parallel cannot move the clock</strong> while others wait to start. It fails after 30 seconds and says so.</li>
+<li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and <code>clock.Join(t)</code> after it.</li>
 </ul>
 <p>The <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/parallel/session_test.go">complete example</a> runs such tests on one service and one PostgreSQL database.</p>
 
@@ -143,7 +149,7 @@ func TestTrialExpires(t *testing.T) {
     s.expectExpired(t)
 }</code></pre>
 <p>Call <code>stacks.Close()</code> from <code>TestMain</code>. The next test finds the clock and data as the last one left them, unless you set <code>Reset</code>. A copy whose test failed is not used again.</p>
-<p>With either package, call <code>Get</code>, <code>Join</code> or <code>JoinAt</code> after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">smaller example</a>, with no database, does it both ways.</p>
+<p>Call <code>Get</code>, and <code>sharedclock</code>’s <code>Join</code> and <code>JoinAt</code>, after <code>t.Parallel()</code>, or a paused test will hold up the others. A <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/parallel">smaller example</a>, with no database, does it both ways.</p>
 
 <h2 id="modes">vDSO and preload modes</h2>
 <p>There are two ways to fake the clock. The default works on any binary; the other needs no <code>ptrace</code>.</p>

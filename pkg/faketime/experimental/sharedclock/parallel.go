@@ -1,0 +1,123 @@
+package sharedclock
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// maxWorkersEnv sets how many tests work at once, where go test's flags are hard to change.
+const maxWorkersEnv = "EPOCHD_MAX_WORKERS"
+
+var (
+	// Holds a value for each test at work, on any clock. Run makes it; without, there is no limit.
+	turns chan struct{}
+	// Why Parallel cannot be used, or empty if it can.
+	noParallel = "call sharedclock.Run(m) in TestMain, instead of m.Run()"
+)
+
+// Run runs the tests of a package, so that they can use Parallel. Call it from TestMain in
+// place of m.Run, before or after New makes a clock:
+//
+//	func TestMain(m *testing.M) {
+//		os.Exit(sharedclock.Run(m))
+//	}
+//
+// It lets go test start every parallel test at once, and has the clocks limit how many work
+// at the same time. That is what -parallel says, or else the environment variable
+// EPOCHD_MAX_WORKERS, or else one for each CPU.
+//
+// Parallel tests in the same package that do not use a clock have no limit then. If there
+// are many, keep them in another package.
+func Run(m *testing.M) int { return run(m) }
+
+func run(m interface{ Run() int }) int {
+	if !flag.Parsed() {
+		flag.Parse()
+	}
+	limit, chosen := runtime.GOMAXPROCS(0), false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "test.parallel" {
+			chosen = true
+			limit, _ = strconv.Atoi(f.Value.String()) // it has been parsed as a number
+		}
+	})
+	if limit < 1 {
+		return m.Run() // which says what is wrong with it
+	}
+	if env := os.Getenv(maxWorkersEnv); env != "" && !chosen {
+		n, err := strconv.Atoi(env)
+		if err != nil || n < 1 {
+			fmt.Fprintf(os.Stderr, "sharedclock: %s is %q, but must be a whole number of at least 1\n", maxWorkersEnv, env)
+			return 2
+		}
+		limit = n
+	}
+	turns = make(chan struct{}, limit)
+	if flag.Lookup("test.fuzz").Value.String() != "" {
+		// -parallel is also how many processes do the fuzzing.
+		noParallel = "it does not work with -fuzz: add -run='^$' to leave out the tests"
+		return m.Run()
+	}
+	noParallel = ""
+	if err := flag.Set("test.parallel", strconv.Itoa(1<<30)); err != nil {
+		panic(err) // it is a flag of the testing package, and takes a number
+	}
+	return m.Run()
+}
+
+// Parallel calls t.Parallel and joins the clock, for a test that can start at any time. It
+// needs Run. The clock does not move until every test that go test starts together with this
+// one is waiting for it, so they all begin at the same time.
+//
+// Do not use it for a test whose subtests use the clock: it would hold up its own subtests.
+// While tests wait in Parallel, one that is not parallel cannot move the clock.
+func (c *Clock) Parallel(t *testing.T) *Test {
+	t.Helper()
+	if noParallel != "" {
+		t.Fatalf("sharedclock: cannot use Parallel: %s", noParallel)
+	}
+	m := c.add(t, true) // before t.Parallel, so that the clock waits for this test
+	t.Parallel()
+	c.mu.Lock()
+	m.paused = false
+	c.mu.Unlock()
+	m.takeTurn()
+	return m
+}
+
+// takeTurn waits until few enough tests are at work. The clock does not move meanwhile, as
+// this test is not waiting for it.
+func (t *Test) takeTurn() {
+	if turns != nil && !t.working {
+		turns <- struct{}{}
+		t.working = true
+	}
+}
+
+func (t *Test) endTurn() {
+	if t.working {
+		<-turns
+		t.working = false
+	}
+}
+
+// pausedBy returns the name of a test that cannot start before t has ended, if there is one.
+// A paused test starts when the function of its parent returns, or for one without a parent,
+// when the tests that are not parallel are done. Had that happened, it would have started
+// long ago, so t is what it waits for.
+func (c *Clock) pausedBy(t *Test) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for other := range c.members {
+		parent := other.tb.Name()[:strings.LastIndex(other.tb.Name(), "/")+1]
+		if other.paused && strings.HasPrefix(t.tb.Name(), parent) {
+			return other.tb.Name()
+		}
+	}
+	return ""
+}

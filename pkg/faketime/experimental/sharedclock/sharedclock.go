@@ -7,26 +7,37 @@
 // clock at the time it asked for, and it stays there, ticking, until the test asks for
 // another. Tests that want the same time have it together.
 //
-//	var clock *sharedclock.Clock // made in TestMain, with sharedclock.New(session)
+//	var clock *sharedclock.Clock
+//
+//	func TestMain(m *testing.M) {
+//		clock, err = sharedclock.New(session)
+//		...
+//		os.Exit(sharedclock.Run(m)) // instead of m.Run()
+//	}
 //
 //	func TestTrialExpires(t *testing.T) {
-//		t.Parallel()
-//		c := clock.JoinAt(t, time.Date(2030, 6, 1, 12, 0, 0, 0, time.UTC)) // after t.Parallel
+//		c := clock.Parallel(t) // instead of t.Parallel()
 //		id := createTrial(t)
 //		c.Advance(14 * 24 * time.Hour)
 //		requireExpired(t, id)
 //	}
 //
-// The clock goes to the earliest time that is asked for, and goes on from there. It goes
+// The tests that Parallel starts together all begin at the same time, however many there are.
+// Only a few of them work at once: one for each CPU, or as many as go test's -parallel or the
+// environment variable EPOCHD_MAX_WORKERS says. A test that waits for the clock does not count.
+//
+// A test that needs a certain date calls SetTime with it first. The clock goes to the
+// earliest time that is asked for, and goes on from there. It goes
 // back only once no test is waiting for a later time. So it never passes a time that a test
 // still wants: what a test has created does not expire early because of another test. If all
-// tests use Join and Advance, and none JoinAt or SetTime, it never goes back at all.
+// tests only use Advance, and none JoinAt or SetTime, it never goes back at all. Some programs,
+// such as Kafka, can stop working if it does.
 //
 // A test holds the clock from when Advance or SetTime returns until it calls one of them
 // again, so it can make its changes in between. The call both lets go of the clock and says
 // when the test wants it next, in one step: if those were two, the clock could move past
 // that time in the gap. For slow work that does not care about the time, call Leave, and
-// join again afterwards.
+// Join again afterwards.
 //
 // The tests share the service's data too, so each should use its own users or accounts. A
 // job in the service that acts on everyone's data does so at every time any test asks for.
@@ -102,14 +113,22 @@ func (c *Clock) Moves() int {
 	return c.moves
 }
 
-// Join adds a test that can start at any time: it goes on at once, at the time the clock
-// has now. Until it ends, the clock moves only while it waits in Advance or SetTime.
+// Join adds a test that can start at any time: it goes on at the time the clock has now.
+// Until it ends, the clock moves only while it waits in Advance or SetTime. Most tests can
+// use Parallel instead. With Join, tests that go test starts later find a later time.
 //
 // Call it after t.Parallel, and not from a test whose subtests use the clock: a test that
 // has joined and is paused, or is waiting for its subtests, holds up all the others.
 func (c *Clock) Join(tb testing.TB) *Test {
 	tb.Helper()
-	t := &Test{c: c, tb: tb}
+	t := c.add(tb, false)
+	t.takeTurn()
+	return t
+}
+
+func (c *Clock) add(tb testing.TB, paused bool) *Test {
+	tb.Helper()
+	t := &Test{c: c, tb: tb, paused: paused}
 	c.mu.Lock()
 	err := c.err
 	if err == nil {
@@ -127,7 +146,7 @@ func (c *Clock) Join(tb testing.TB) *Test {
 // is Join and SetTime in one, without holding up the others in between.
 func (c *Clock) JoinAt(tb testing.TB, at time.Time) *Test {
 	tb.Helper()
-	t := c.Join(tb)
+	t := c.add(tb, false)
 	t.SetTime(at)
 	return t
 }
@@ -205,6 +224,10 @@ type Test struct {
 	dated bool          // want is a date the test gave, not a step from where it was
 	back  bool          // want had passed when the test asked: wait until the others are done
 	wake  chan struct{} // not nil while the test waits
+	// The test is in t.Parallel, waiting for the tests before it.
+	paused bool
+
+	working bool // it has a turn; only the test's own goroutine uses this
 }
 
 // Now returns the time on the shared clock.
@@ -237,6 +260,8 @@ func (t *Test) SetTime(at time.Time) {
 
 func (t *Test) wait(target func(now time.Time) time.Time, dated bool) error {
 	c := t.c
+	t.endTurn()
+	defer t.takeTurn()
 	c.mu.Lock()
 	now := c.nowLocked()
 	t.want, t.dated = target(now), dated
@@ -253,6 +278,9 @@ func (t *Test) wait(target func(now time.Time) time.Time, dated bool) error {
 		case <-wake:
 			waiting = false
 		case <-timer.C:
+			if name := c.pausedBy(t); name != "" {
+				return fmt.Errorf("%s has not started, and will not until this test ends: use Parallel in this test too, or do not move the clock in it", name)
+			}
 			if busy := c.busy(); len(busy) > 0 {
 				t.tb.Logf("sharedclock: waited %s for %s, still running or paused", c.stall, strings.Join(busy, ", "))
 			}
@@ -275,10 +303,12 @@ func (c *Clock) busy() []string {
 	return names
 }
 
-// Leave stops the clock waiting for this test. It is called when the test ends, after the
+// Leave stops the clock waiting for this test, which no longer counts as one of those at
+// work either. It is called when the test ends, after the
 // test's own cleanup. Call it earlier if what is left does not care about the time. To use
 // the clock again, call Join or JoinAt again.
 func (t *Test) Leave() {
+	t.endTurn()
 	t.c.mu.Lock()
 	defer t.c.mu.Unlock()
 	if _, ok := t.c.members[t]; !ok {

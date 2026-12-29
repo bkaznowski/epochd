@@ -28,8 +28,8 @@ func startOne() (err error) {
 }
 
 func TestTrialOverALeapDay(t *testing.T) {
-	t.Parallel()
-	c := clock.JoinAt(t, date(2032, 2, 28)) // after t.Parallel
+	c := clock.Parallel(t) // instead of t.Parallel()
+	c.SetTime(date(2032, 2, 28))
 	name := newName()
 	one.startTrial(t, name, 2*day)
 
@@ -41,8 +41,8 @@ func TestTrialOverALeapDay(t *testing.T) {
 }
 
 func TestTrialOverNewYear(t *testing.T) {
-	t.Parallel()
-	c := clock.JoinAt(t, date(2030, 12, 25))
+	c := clock.Parallel(t)
+	c.SetTime(date(2030, 12, 25))
 	name := newName()
 	one.startTrial(t, name, 14*day)
 
@@ -54,8 +54,7 @@ func TestTrialOverNewYear(t *testing.T) {
 
 // This one does not care what the date is, so it starts at whatever time the clock has.
 func TestTrialOfAWeek(t *testing.T) {
-	t.Parallel()
-	c := clock.Join(t)
+	c := clock.Parallel(t)
 	name := newName()
 	one.startTrial(t, name, 7*day)
 

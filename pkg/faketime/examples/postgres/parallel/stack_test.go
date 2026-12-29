@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/faketime"
+	"github.com/bkaznowski/epochd/pkg/faketime/experimental/sharedclock"
 )
 
 var start = time.Date(2030, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -135,7 +136,7 @@ func TestMain(m *testing.M) {
 			log.Print(err)
 			return 1
 		}
-		code := m.Run()
+		code := sharedclock.Run(m) // instead of m.Run, for clock.Parallel
 		if err := one.stop(); err != nil {
 			log.Print(err)
 		}
