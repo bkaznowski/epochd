@@ -16,13 +16,13 @@ import (
 // App is a running example program.
 type App struct {
 	// Clock controls the time the program sees.
-	Clock *faketime.Handle
+	Clock *faketime.Session
 
 	lines chan string
 }
 
 // Start builds the program in the current directory and starts it with its clock
-// set to at. The program is killed when the test ends.
+// set to at. The program is stopped when the test ends.
 func Start(t *testing.T, at time.Time, args ...string) *App {
 	t.Helper()
 
@@ -37,14 +37,10 @@ func Start(t *testing.T, at time.Time, args ...string) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clock, err := faketime.Start(cmd, at)
-	if err != nil {
-		t.Fatalf("faketime.Start: %v", err)
+	clock := faketime.NewTestSession(t, at)
+	if err := clock.Start(cmd); err != nil {
+		t.Fatalf("starting the program: %v", err)
 	}
-	t.Cleanup(func() {
-		cmd.Process.Kill() //nolint:errcheck
-		cmd.Wait()         //nolint:errcheck
-	})
 
 	a := &App{Clock: clock, lines: make(chan string, 1000)}
 	go func() {

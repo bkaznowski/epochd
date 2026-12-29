@@ -32,6 +32,8 @@ import (
 // Sessions created with WithMode(ModePreload) use an LD_PRELOAD library instead
 // (pre is set); the process and every descendant that keeps its environment
 // share that one clock. All the methods below behave the same either way.
+//
+// Deprecated: use a Session. It will be removed before v1.0.0.
 type Handle struct {
 	h   *inject.Handle  // vDSO backend; nil for preload handles
 	pre *preload.Handle // preload backend; nil for vDSO handles
@@ -125,6 +127,8 @@ func (h *Handle) EffectiveTime() time.Time {
 // calling Start: Start calls it, on the same OS thread that drives the ptrace
 // requests injection needs — required for correctness, since PTRACE_TRACEME
 // ties the tracee's tracer to the exact thread that performed the fork.
+//
+// Deprecated: use a Session, and Session.Start. It will be removed before v1.0.0.
 func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -146,6 +150,8 @@ func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 // process sees the same timestamp on every call to clock_gettime until
 // SetTime or Freeze is called. The caller must not call cmd.Start() before
 // calling StartFrozen; see Start's doc comment for why.
+//
+// Deprecated: use a Session, and call Session.Freeze before Session.Start. It will be removed before v1.0.0.
 func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
@@ -175,11 +181,16 @@ func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 // started with a scrubbed environment also keeps real time.
 //
 // Call Close on the returned Handle after cmd and its descendants have exited.
+//
+// Deprecated: use a Session with WithMode(ModePreload), and Session.Start. It will be removed before v1.0.0.
 func StartPreload(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 	return startPreload(cmd, target, false)
 }
 
 // StartFrozenPreload is like StartPreload with the clock stopped at target.
+//
+// Deprecated: use a Session with WithMode(ModePreload), and call Session.Freeze
+// before Session.Start. It will be removed before v1.0.0.
 func StartFrozenPreload(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 	return startPreload(cmd, target, true)
 }
@@ -249,6 +260,8 @@ func (s *Session) startSessionPreload(cmd *exec.Cmd, target time.Time, frozen, u
 
 // Attach injects fake time into an already-running process.
 // Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope ≤ 1.
+//
+// Deprecated: use a Session, and Session.Attach. It will be removed before v1.0.0.
 func Attach(pid int, target time.Time) (*Handle, error) {
 	if err := checkNotPreloaded(pid); err != nil {
 		return nil, err
@@ -262,6 +275,8 @@ func Attach(pid int, target time.Time) (*Handle, error) {
 
 // AttachFrozen injects a frozen clock into an already-running process.
 // Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope <= 1.
+//
+// Deprecated: use a Session, and call Session.Freeze before Session.Attach. It will be removed before v1.0.0.
 func AttachFrozen(pid int, target time.Time) (*Handle, error) {
 	if err := checkNotPreloaded(pid); err != nil {
 		return nil, err
@@ -397,7 +412,7 @@ const (
 	//
 	// Nothing is promised about the launcher itself. If it is a plain static
 	// program that never execs, it stays on real time and nothing says so except
-	// Handle.PreloadAttached, which counts the processes that loaded the library:
+	// Session.PreloadAttached, which counts the processes that loaded the library:
 	// check it (or the time the process reports) once such a process has started.
 	// Like ModePreload it cannot Attach.
 	ModePreloadEnv
@@ -507,9 +522,12 @@ func WithAutoMode() SessionOption {
 // on real time under this policy, silently; ptrace (with WithTracking) would
 // have caught the first and third. In exchange there is no ptrace, no
 // WaitPID-instead-of-cmd.Wait requirement and no tracer thread per process, which
-// is what matters for a large number of processes. Handle.PreloadAttached tells
+// is what matters for a large number of processes. Session.PreloadAttached tells
 // whether anything loaded the library, and is worth checking in a test's setup.
 // Use Session.StartMode(cmd, ModeVDSO) for a process known to need ptrace.
+//
+// Deprecated: use WithAutoMode, with Session.StartMode for the programs that need
+// another mode, or WithModeFilter. It will be removed before v1.0.0.
 func WithAutoModeLenient() SessionOption {
 	return func(s *Session) { s.auto = autoLenient }
 }
@@ -629,8 +647,7 @@ var nopLogger = applog.Discard()
 // WithTracking follows every thread of the program (see WithMainThreadTracking for the
 // alternative) and enables automatic fake-time injection into any processes spawned
 // via fork, vfork, or exec while the session is active. When this option is
-// used, Session.Start internally calls StartWithTracking and Session.Close must
-// be called when the session is no longer needed to stop the watch goroutine
+// used, Session.Close must be called when the session is no longer needed to stop the watch goroutine
 // and detach ptrace.
 //
 // This is a single session-wide on/off switch: every process added via
@@ -696,6 +713,8 @@ func readBinaryPath(pid int) string {
 // the already-running process untouched (no Handle added). Either way the
 // process is not under fake-time control and Session.SetTime/Freeze/Reset
 // never touch it.
+//
+// Deprecated: it is only for WithFakeTimeFilter. It will be removed before v1.0.0.
 type FakeTimeFilter func(path string) bool
 
 // WithFakeTimeFilter restricts which processes added to the session receive
@@ -704,6 +723,9 @@ type FakeTimeFilter func(path string) bool
 // added via Start/Attach gets fake time, matching prior behaviour. Checked
 // before TrackingFilter/WithTracking, which only matter for processes this
 // filter accepts.
+//
+// Deprecated: start the programs that should have the real time yourself, with
+// cmd.Start, instead of adding them to the session. It will be removed before v1.0.0.
 func WithFakeTimeFilter(filter FakeTimeFilter) SessionOption {
 	return func(s *Session) { s.fakeTimeFilter = filter }
 }
@@ -761,8 +783,7 @@ type cmdWaiter struct {
 
 // NewSession creates an empty session with the given initial target time.
 // Pass WithTracking() to enable automatic injection into forked/exec'd
-// children for every process, WithTrackingFilter to decide per process, or
-// WithFakeTimeFilter to decide per process whether it gets fake time at all.
+// children for every process, or WithTrackingFilter to decide per process.
 // Pass WithMode(ModePreload) to fake the clock with LD_PRELOAD instead of
 // ptrace; see Mode for what that changes.
 func NewSession(target time.Time, opts ...SessionOption) *Session {
@@ -1159,10 +1180,27 @@ func (s *Session) EffectiveTime() time.Time {
 }
 
 // Len returns the number of handles currently in the session.
+//
+// Deprecated: use len(s.PIDs()). It will be removed before v1.0.0.
 func (s *Session) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.handles)
+}
+
+// PreloadAttached reports how many processes have loaded the preload library since the
+// session started its first program in a preload mode, including child processes and ones
+// that have exited. ok is false if there is no such program, or after Close.
+//
+// If the count has not gone up once a program has run, LD_PRELOAD had no effect on it and
+// it saw real time. That can happen with ModePreloadEnv, which does not check the program.
+func (s *Session) PreloadAttached() (n int, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pre == nil {
+		return 0, false
+	}
+	return s.pre.Attached(), true
 }
 
 // Close stops all child tracker goroutines, resets tracked children to the
@@ -1216,6 +1254,8 @@ func (s *Session) Close() error {
 //
 // Obtain a ChildTracker via StartWithTracking, StartFrozenWithTracking,
 // AttachWithTracking, or AttachFrozenWithTracking.
+//
+// Deprecated: use a Session with WithTracking. It will be removed before v1.0.0.
 type ChildTracker struct {
 	// Handle is the parent process's fake-time handle.
 	Handle *Handle
@@ -1410,6 +1450,8 @@ func (c *ChildTracker) Close() error {
 // ChildTracker's Wait method to learn when pid exits — see ChildTracker.Wait's
 // doc comment for why any other wait-family call for pid should be avoided.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
+//
+// Deprecated: use a Session with WithTracking, and Session.Attach. It will be removed before v1.0.0.
 func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 	return attachTracked("AttachWithTracking", pid, target, false, false)
 }
@@ -1419,6 +1461,9 @@ func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 // the returned ChildTracker's Wait method to learn when pid exits — see
 // ChildTracker.Wait's doc comment for why.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
+//
+// Deprecated: use a Session with WithTracking, and call Session.Freeze before
+// Session.Attach. It will be removed before v1.0.0.
 func AttachFrozenWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 	return attachTracked("AttachFrozenWithTracking", pid, target, true, false)
 }
@@ -1430,6 +1475,8 @@ func AttachFrozenWithTracking(pid int, target time.Time) (*ChildTracker, error) 
 // for why. Likewise, do not call cmd.Wait() to learn when the process exits
 // — use the returned ChildTracker's Wait method instead; see its doc comment
 // for why.
+//
+// Deprecated: use a Session with WithTracking, and Session.Start. It will be removed before v1.0.0.
 func StartWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
 	return startTracked("StartWithTracking", cmd, target, false, false)
 }
@@ -1440,6 +1487,9 @@ func StartWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
 // before calling StartFrozenWithTracking; see Start's doc comment for why.
 // Likewise, do not call cmd.Wait() to learn when the process exits — use the
 // returned ChildTracker's Wait method instead; see its doc comment for why.
+//
+// Deprecated: use a Session with WithTracking, and call Session.Freeze before
+// Session.Start. It will be removed before v1.0.0.
 func StartFrozenWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
 	return startTracked("StartFrozenWithTracking", cmd, target, true, false)
 }

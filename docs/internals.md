@@ -263,7 +263,7 @@ as closures over a channel and executed on that pinned thread.
 |---|---|---|
 | Mechanism | The child calls `PTRACE_TRACEME` and stops at its `exec` | `PTRACE_SEIZE` and `PTRACE_INTERRUPT` on every thread |
 | Requires | Starting the process | `CAP_SYS_PTRACE` + `ptrace_scope ≤ 1` |
-| Used by | `epochd run` and `scan`, `faketime.Start` | `epochd inject` and `docker`, `faketime.Attach`, the agent |
+| Used by | `epochd run` and `scan`, `Session.Start` | `epochd inject` and `docker`, `Session.Attach`, the agent |
 
 `PTRACE_SEIZE` is used and not `PTRACE_ATTACH` because it sends the target no `SIGSTOP`.
 

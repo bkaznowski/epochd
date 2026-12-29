@@ -58,35 +58,26 @@ go get github.com/bkaznowski/epochd/pkg/faketime
 ```
 
 ```go
-// Start a child process with its clock frozen at target.
-handle, err := faketime.StartFrozen(cmd, target)
-
-// Attach to an already-running process.
-handle, err = faketime.AttachFrozen(pid, target)
-
-// Freeze/unfreeze via the handle.
-handle.Freeze(newTarget)
-handle.SetTime(advancingTarget) // switches back to advancing mode
-
-// Session-level freeze.
-session := faketime.NewSession(target)
-session.Freeze(target)
-session.Start(cmd) // new processes joined after Freeze() are also frozen
-
-// Session with fork/exec tracking — children and exec'd processes are
-// automatically injected. Close() shuts the watcher down.
 session := faketime.NewSession(target, faketime.WithTracking())
-defer session.Reset()
 defer session.Close()
-session.Start(cmd) // parent + all descendants see fake time
+
+// Freeze first, and the programs start with their clock frozen.
+session.Freeze(target)
+
+// The program, and every process it starts, see the fake time.
+session.Start(cmd)
+defer session.Stop(cmd, syscall.SIGTERM)
+
+// Add a process that is already running. It keeps running after Close, so call
+// session.Reset first to put it back on the real clock.
+session.Attach(pid)
+
+session.Advance(24 * time.Hour) // still frozen, a day later
+session.SetTime(target)         // advancing from target
 ```
 
-`Advance` moves a handle or a whole session forwards or back:
-
-```go
-err = handle.Advance(24 * time.Hour)
-err = session.Advance(-time.Hour)
-```
+In a test, use `faketime.NewTestSession(t, target)`: it has tracking on and cleans up when the
+test ends.
 
 `faketime.Diagnose` returns the same report as `epochd doctor`.
 
@@ -94,18 +85,14 @@ err = session.Advance(-time.Hour)
 
 The mode can also be chosen per process within one `faketime.Session`, with `WithMode`,
 `WithModeFilter` and `Session.StartMode`. `WithAutoMode()` makes the common choice for you:
-preload for a binary that is positively a dynamically linked, non-Go ELF
-(`preload.CheckStrict`), ptrace for everything else (scripts, Go, static, setuid) and for
+preload for a binary that is positively a dynamically linked, non-Go ELF, ptrace for everything else (scripts, Go, static, setuid) and for
 `Attach`.
 
-`WithAutoModeLenient()` is the opposite default: preload unless it is known not to work. A
-dynamic binary or a script gets preload, a static non-Go binary gets `ModePreloadEnv`, and a Go
-or setuid binary (and `Attach`) gets ptrace. `ModePreloadEnv` only puts the library in the
-environment without checking the launcher, which is what a statically linked Python `.pex`
-needs: the launcher ignores the library, the interpreter it execs loads it. The cost of the
-lenient policy is that a script which execs a Go binary, or a static program that never execs,
-stays on real time without a word; `Handle.PreloadAttached()` says whether anything loaded
-the library.
+`ModePreloadEnv` puts the library in the environment without checking the launcher, which is
+what a statically linked Python `.pex` needs: the launcher ignores the library, and the
+interpreter it execs loads it. Ask for it with `Session.StartMode`. A static program that never
+execs stays on real time without a word; `Session.PreloadAttached()` says whether anything
+loaded the library.
 
 A session's preload processes share one clock and one library copy (a single temporary
 directory, not one per process). `WithPreloadDir(dir)` puts it somewhere other than `$TMPDIR`:

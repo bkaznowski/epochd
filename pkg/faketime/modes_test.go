@@ -69,7 +69,7 @@ func TestStaticLauncherNeedsPreloadEnv(t *testing.T) {
 		t.Errorf("the program behind the launcher saw %d, want ~%d", got, target.Unix())
 	}
 	// The launcher did not load the library; the date it exec'd did.
-	if n, ok := s.handles[0].PreloadAttached(); !ok || n != 1 {
+	if n, ok := s.PreloadAttached(); !ok || n != 1 {
 		t.Errorf("PreloadAttached() = (%d, %v), want (1, true): one process loaded the library", n, ok)
 	}
 }
@@ -80,6 +80,9 @@ func TestPreloadEnvOnPlainStaticProgramIsVisibleAsUnattached(t *testing.T) {
 	plain := elftest.Static(t, "")
 	s := NewSession(time.Now().Add(time.Hour))
 	t.Cleanup(func() { s.Close() }) //nolint:errcheck
+	if _, ok := s.PreloadAttached(); ok {
+		t.Error("PreloadAttached() is ok before the session used preload mode")
+	}
 
 	cmd := exec.Command(plain)
 	if err := s.StartMode(cmd, ModePreloadEnv); err != nil {
@@ -88,7 +91,7 @@ func TestPreloadEnvOnPlainStaticProgramIsVisibleAsUnattached(t *testing.T) {
 	if _, err := s.WaitPID(cmd.Process.Pid); err != nil {
 		t.Fatal(err)
 	}
-	if n, ok := s.handles[0].PreloadAttached(); !ok || n != 0 {
+	if n, ok := s.PreloadAttached(); !ok || n != 0 {
 		t.Errorf("PreloadAttached() = (%d, %v), want (0, true)", n, ok)
 	}
 }
