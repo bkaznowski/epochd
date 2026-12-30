@@ -53,8 +53,8 @@ type Tracer struct {
 	// that process has exited (see CloseWhenGone).
 	hold int
 
-	// tgid is the thread-group leader that threads and held belong to. They are
-	// only meaningful while pid == tgid: SetTracee can point pid at another
+	// tgid is the thread-group leader that threads belong to. They are only
+	// meaningful while pid == tgid: SetTracee can point pid at another
 	// process (a child that just exec'd), whose threads are not these.
 	tgid    int
 	threads []int        // the other seized threads of tgid, when Seize stopped a whole group
@@ -773,7 +773,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 // pending while the thread is stopped for the interruption. Nothing in the program expects
 // it: delivered after a detach, it would kill the process.
 func (t *Tracer) dropStepTrap(tid int) {
-	for i := 0; i < maxTrapSignals && trapPending(t.tgid, tid); i++ {
+	for i := 0; i < maxTrapSignals && trapPending(tid); i++ {
 		// A pending signal is taken before the thread returns to user code, so this
 		// runs none of the program's instructions.
 		if unix.PtraceCont(tid, 0) != nil {
@@ -790,8 +790,8 @@ func (t *Tracer) dropStepTrap(tid int) {
 }
 
 // trapPending reports whether a SIGTRAP waits to be delivered to one thread.
-func trapPending(pid, tid int) bool {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/status", pid, tid))
+func trapPending(tid int) bool {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/status")
 	if err != nil {
 		return false
 	}
@@ -815,7 +815,9 @@ func (t *Tracer) RequeueSignals() error {
 
 func (t *Tracer) requeueLocked() {
 	for _, h := range t.held {
-		unix.Tgkill(t.tgid, h.tid, h.sig) //nolint:errcheck
+		// Not t.tgid: the thread is in another process when SetTracee chose that one,
+		// and the kernel then refuses the signal.
+		unix.Tgkill(ThreadGroup(h.tid), h.tid, h.sig) //nolint:errcheck
 	}
 	t.held = nil
 }
