@@ -30,11 +30,12 @@ import (
 var ErrUninstalled = errors.New("inject: the hooks were uninstalled from this process")
 
 // ErrHooksLost is returned when a Handle finds that the trampoline is no longer
-// at the address it recorded. The usual cause is that the process called exec,
-// which replaced its address space: the old state address now means nothing, and
-// writing to it would corrupt whatever the new program mapped there. The process
-// needs injecting afresh.
-var ErrHooksLost = errors.New("inject: the hooks are no longer in this process (it has exec'd)")
+// at the address it recorded, or that the vDSO no longer jumps to it. The usual
+// cause is that the process called exec, which replaced its address space: the old
+// state address now means nothing, and writing to it would corrupt whatever the new
+// program mapped there. The other is an Uninstall through another Handle. The
+// process needs injecting afresh.
+var ErrHooksLost = errors.New("inject: the hooks are no longer in this process (it has exec'd, or they were removed)")
 
 // ErrNotInjected is returned by Adopt for a process that does not carry the hooks.
 var ErrNotInjected = errors.New("inject: the process does not carry the hooks")
@@ -49,6 +50,7 @@ type Handle struct {
 	PID       int
 	StateAddr uintptr       // address of the trampoline's mutable state struct in the target
 	patched   []patchedHook // the vDSO entry points we redirected, with their original bytes
+	noOrig    error         // why the original bytes are not known, if so: Uninstall fails with it
 
 	mu          sync.Mutex
 	gen         uint32 // monotonically incremented on every SetOffset/SetTime/Freeze call
@@ -67,7 +69,7 @@ type patchedHook struct {
 // point for advancing-mode injection; it converts the absolute timestamp to an
 // internal offset as close to the actual write as possible.
 func InjectAtTime(pid int, target time.Time) (*Handle, error) {
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return injectCore(pid, sec, nsec, trampoline.MaskEnabled)
 }
 
@@ -88,7 +90,7 @@ func InjectFrozen(pid int, target time.Time) (*Handle, error) {
 // procmem.Tracer's doc comment for why that's required for correctness, not
 // just style. No elevated permissions required.
 func InjectAtTimeFollowChild(cmd *exec.Cmd, target time.Time) (*Handle, error) {
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return injectFollowChild(cmd, sec, nsec, trampoline.MaskEnabled)
 }
 
@@ -105,7 +107,7 @@ func InjectFrozenFollowChild(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 // and resumes the parent before returning. The caller owns the Tracer and must
 // drive the event loop, calling tr.InterruptDetach() when done.
 func InjectAtTimeFollowChildKeepTracer(cmd *exec.Cmd, target time.Time) (*Handle, *procmem.Tracer, error) {
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskEnabled, followProcesses)
 }
 
@@ -134,7 +136,7 @@ func StartFollowingAll(cmd *exec.Cmd, target time.Time, freeze bool) (*Handle, *
 	if freeze {
 		return injectFollowChildKeepTracer(cmd, target.Unix(), int64(target.Nanosecond()), trampoline.MaskFrozen, followThreads)
 	}
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return injectFollowChildKeepTracer(cmd, sec, nsec, trampoline.MaskEnabled, followThreads)
 }
 
@@ -144,7 +146,7 @@ func AttachFollowingAll(pid int, target time.Time, freeze bool) (*Handle, *procm
 	if freeze {
 		return injectCoreKeepTracer(pid, target.Unix(), int64(target.Nanosecond()), trampoline.MaskFrozen, true)
 	}
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskEnabled, true)
 }
 
@@ -154,7 +156,7 @@ func AttachFollowingAll(pid int, target time.Time, freeze bool) (*Handle, *procm
 // the event loop, calling tr.InterruptDetach() when done.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
 func InjectAtTimeKeepTracer(pid int, target time.Time) (*Handle, *procmem.Tracer, error) {
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	h, tr, _, err := injectCoreKeepTracer(pid, sec, nsec, trampoline.MaskEnabled, false)
 	return h, tr, err
 }
@@ -257,7 +259,7 @@ func injectFollowChildKeepTracer(cmd *exec.Cmd, sec, nsec int64, mask uint64, op
 // locate, trampoline mmap, PokeText, state write). The Tracer's primary tracee
 // is temporarily switched to pid and restored to parentPID on return.
 func ReInjectAtTimeAfterExec(tr *procmem.Tracer, parentPID, pid int, target time.Time) (*Handle, error) {
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return reInjectAfterExec(tr, parentPID, pid, sec, nsec, trampoline.MaskEnabled)
 }
 
@@ -288,6 +290,7 @@ func ChildHandle(parent *Handle, childPID int) *Handle {
 		PID:       childPID,
 		StateAddr: parent.StateAddr,
 		patched:   parent.patched,
+		noOrig:    parent.noOrig,
 	}
 }
 
@@ -303,7 +306,7 @@ func (h *Handle) Generation() uint32 {
 // time.Now() in the target process returns target + elapsed_real_time.
 // The offset conversion happens immediately before the write to minimise drift.
 func (h *Handle) SetTime(target time.Time) error {
-	sec, nsec := diffSecNsec(target, time.Now())
+	sec, nsec := offsetTo(target)
 	return h.writeState(sec, nsec, trampoline.MaskEnabled)
 }
 
@@ -327,8 +330,8 @@ func (h *Handle) Freeze(target time.Time) error {
 // the process. A later injection uses the same page again.
 //
 // Every thread of the target is stopped while this runs. If the process has already
-// exited there is nothing to remove and Uninstall succeeds. The Handle is
-// unusable afterwards: SetTime and Freeze return ErrUninstalled.
+// exited, or replaced itself with exec, there is nothing to remove and Uninstall
+// succeeds. The Handle is unusable afterwards: SetTime and Freeze return ErrUninstalled.
 //
 // Only this process is affected. Children that forked while the hooks were
 // installed keep their own copy of them until they exit or are uninstalled
@@ -339,18 +342,36 @@ func (h *Handle) Uninstall() error {
 	if h.uninstalled {
 		return nil
 	}
+	if h.noOrig != nil {
+		return fmt.Errorf("inject: uninstall pid %d: %w", h.PID, h.noOrig)
+	}
+	switch err := h.removeHooks(); {
+	case err == nil, errors.Is(err, unix.ESRCH), errors.Is(err, ErrHooksLost):
+		// Hooked no more, exited, or running another program since an exec.
+		h.uninstalled = true
+		return nil
+	default:
+		return fmt.Errorf("inject: uninstall pid %d: %w", h.PID, err)
+	}
+}
+
+// removeHooks puts the original vDSO bytes back. It returns an error that wraps ESRCH if
+// the process is gone, and ErrHooksLost if it no longer has the trampoline page.
+func (h *Handle) removeHooks() error {
 	tr := procmem.NewTracer()
 	tr.LeaveExit = true // the target can be a child that this program waits for
 	defer tr.Close()
 	if err := tr.Seize(h.PID); err != nil {
-		if errors.Is(err, unix.ESRCH) {
-			h.uninstalled = true
-			return nil
-		}
-		return fmt.Errorf("inject: uninstall pid %d: %w", h.PID, err)
+		return err
 	}
 	defer tr.Detach() //nolint:errcheck // runs before tr.Close: LIFO
 
+	// The process can have exec'd, and the addresses then mean nothing. It cannot from here
+	// on, with all its threads stopped. Only the page counts: if something else has hooked
+	// the process again since, the bytes from before that are still the right ones.
+	if err := h.verifyPage(); err != nil {
+		return err
+	}
 	ranges := make([]procmem.AddrRange, len(h.patched))
 	for i, ph := range h.patched {
 		ranges[i] = procmem.AddrRange{Start: ph.addr, End: ph.addr + patchSpan}
@@ -358,17 +379,16 @@ func (h *Handle) Uninstall() error {
 	// No thread may be inside the bytes we are about to restore when they change
 	// under it.
 	if err := tr.StepOutOf(ranges...); err != nil {
-		return fmt.Errorf("inject: uninstall pid %d: %w", h.PID, err)
+		return err
 	}
 	for _, ph := range h.patched {
 		if err := tr.PokeText(ph.addr, ph.orig[:]); err != nil {
-			return fmt.Errorf("inject: uninstall pid %d: restore vDSO bytes at 0x%x: %w", h.PID, ph.addr, err)
+			return fmt.Errorf("restore vDSO bytes at 0x%x: %w", ph.addr, err)
 		}
 	}
 	// Only a thread that was in the page already can still run it, once. The process is
 	// back on its own clock, so failing to tell that thread too is not an error.
 	writeSeqlocked(h.PID, h.StateAddr, trampoline.EncodeState(0, 0, 0, 0)) //nolint:errcheck
-	h.uninstalled = true
 	return nil
 }
 
@@ -491,9 +511,10 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 		}
 	}
 
-	patched := make([]patchedHook, 0, len(hooks))
+	h := &Handle{PID: pid, StateAddr: page + uintptr(trampoline.StateOffset)}
+	var before []patchedHook
 	rollback := func() {
-		for _, ph := range patched {
+		for _, ph := range before {
 			tr.PokeText(ph.addr, ph.orig[:]) //nolint:errcheck
 		}
 	}
@@ -515,14 +536,25 @@ func injectWithTracer(tr *procmem.Tracer, pid int, info *vdso.VDSOInfo, sec, nse
 			rollback()
 			return nil, fmt.Errorf("inject: %s: PokeText jump: %w", hook.name, err)
 		}
-		patched = append(patched, ph)
-	}
+		before = append(before, ph)
 
-	return &Handle{
-		PID:       pid,
-		StateAddr: page + uintptr(trampoline.StateOffset),
-		patched:   patched,
-	}, nil
+		if isHook(info, hook.addr, ph.orig) {
+			// The hook of another version of epochd, or of one that was killed halfway. To
+			// put that back later would leave the process on the clock it had then.
+			if ph.orig, err = pristineEntry(info, hook.addr); err != nil {
+				h.noOrig = err
+			}
+		}
+		h.patched = append(h.patched, ph)
+	}
+	return h, nil
+}
+
+// isHook reports whether b, found at the vDSO entry point addr, jumps out of the vDSO. The
+// kernel's own code never does, but it can start with a jump to another part of the vDSO.
+func isHook(info *vdso.VDSOInfo, addr uintptr, b [hookLen]byte) bool {
+	target, ok := decodeJump(addr, b)
+	return ok && (target < info.Start || target >= info.End)
 }
 
 // hookedTo returns the page that the hook in pid jumps to, or ok=false if there is no jump.
@@ -596,7 +628,8 @@ func leftoverTrampoline(pid int, near uintptr) (page uintptr, ok bool) {
 // entryAddr in the target as the kernel ships them. The vDSO image is the same
 // in every process on a boot, so this process's own, never-patched copy is the
 // reference; that is what lets Uninstall restore the right bytes even for a
-// process that was injected by someone else, or injected more than once.
+// process that was injected by someone else, or injected more than once. It is an
+// error if this process is hooked itself.
 func pristineEntry(info *vdso.VDSOInfo, entryAddr uintptr) ([hookLen]byte, error) {
 	var b [hookLen]byte
 	own, err := vdso.Locate(os.Getpid())
@@ -610,30 +643,31 @@ func pristineEntry(info *vdso.VDSOInfo, entryAddr uintptr) ([hookLen]byte, error
 	if _, err := procmem.ReadMem(os.Getpid(), own.Start+(entryAddr-info.Start), b[:]); err != nil {
 		return b, fmt.Errorf("inject: reading this process's vDSO: %w", err)
 	}
+	if isHook(own, own.Start+(entryAddr-info.Start), b) {
+		return b, errors.New("inject: this program is on a fake clock itself, so it cannot tell what the vDSO held originally")
+	}
 	return b, nil
 }
 
 // adoptTrampoline builds a Handle for a trampoline that is already installed at
-// page in pid. The Handle knows the original vDSO bytes, so it can uninstall.
-func adoptTrampoline(pid int, info *vdso.VDSOInfo, page uintptr) (*Handle, error) {
+// page in pid. The Handle knows the original vDSO bytes, so it can uninstall. If they
+// cannot be found, only Uninstall fails.
+func adoptTrampoline(pid int, info *vdso.VDSOInfo, page uintptr) *Handle {
 	h := &Handle{PID: pid, StateAddr: page + uintptr(trampoline.StateOffset)}
 	for _, hook := range hooksFor(info) {
 		orig, err := pristineEntry(info, hook.addr)
 		if err != nil {
-			return nil, err
+			h.noOrig = err
 		}
 		h.patched = append(h.patched, patchedHook{addr: hook.addr, orig: orig})
 	}
-	return h, nil
+	return h
 }
 
 // reuseTrampoline adopts a trampoline that is already installed in pid and
 // rewrites its state in place, without mapping or patching anything.
 func reuseTrampoline(pid int, info *vdso.VDSOInfo, page uintptr, sec, nsec int64, mask uint64) (*Handle, error) {
-	h, err := adoptTrampoline(pid, info, page)
-	if err != nil {
-		return nil, err
-	}
+	h := adoptTrampoline(pid, info, page)
 	if err := writeSeqlocked(pid, h.StateAddr, trampoline.EncodeState(sec, nsec, mask, 0)); err != nil {
 		return nil, fmt.Errorf("inject: rewriting the existing trampoline's state: %w", err)
 	}
@@ -654,7 +688,7 @@ func Adopt(pid int) (*Handle, error) {
 	if !ok {
 		return nil, ErrNotInjected
 	}
-	return adoptTrampoline(pid, info, page)
+	return adoptTrampoline(pid, info, page), nil
 }
 
 // Verify reports whether the process still carries the hooks, without changing
@@ -740,23 +774,62 @@ func writeSeqlocked(pid int, stateAddr uintptr, state []byte) error {
 	return put(seqAddr, word[:])
 }
 
-// verifyTrampoline checks that this build's trampoline code is still at the
-// address the Handle recorded, so a write never lands in an address space that
-// was replaced by exec. A process that is gone is reported as such (ESRCH), not
-// as lost hooks.
+// verifyTrampoline checks that the process still runs through this Handle's trampoline:
+// that the page is there, and that the vDSO jumps to it. Uninstall leaves the page behind,
+// so the page alone does not show that another Handle has taken the hooks out.
 func (h *Handle) verifyTrampoline() error {
+	if err := h.verifyPage(); err != nil {
+		return err
+	}
+	if len(h.patched) == 0 {
+		return nil
+	}
+	first := h.patched[0].addr
+	var b [hookLen]byte
+	if _, err := procmem.ReadMem(h.PID, first, b[:]); err != nil {
+		return lostUnlessGone(err)
+	}
+	page := h.StateAddr - uintptr(trampoline.StateOffset)
+	if target, ok := decodeJump(first, b); !ok || target < page || target >= page+pageSize {
+		return ErrHooksLost
+	}
+	return nil
+}
+
+// verifyPage checks that this build's trampoline code is still at the address the
+// Handle recorded, so a write never lands in an address space that was replaced by
+// exec. A process that is gone is reported as such (ESRCH), not as lost hooks.
+func (h *Handle) verifyPage() error {
 	page := h.StateAddr - uintptr(trampoline.StateOffset)
 	code := make([]byte, trampoline.StateOffset)
 	if _, err := procmem.ReadMem(h.PID, page, code); err != nil {
-		if errors.Is(err, unix.ESRCH) {
-			return err
-		}
-		return fmt.Errorf("%w: %v", ErrHooksLost, err)
+		return lostUnlessGone(err)
 	}
 	if !bytes.Equal(code, trampoline.Payload[:trampoline.StateOffset]) {
 		return ErrHooksLost
 	}
 	return nil
+}
+
+// lostUnlessGone returns ErrHooksLost for a failure to read the hooks, except when the
+// process does not exist any more.
+func lostUnlessGone(err error) error {
+	if errors.Is(err, unix.ESRCH) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrHooksLost, err)
+}
+
+// offsetTo returns what has to be added to the real time to get target.
+//
+// It asks the kernel, and not time.Now: this program can be on a fake clock itself, and
+// the hooks in the target add the offset to what the kernel tells them.
+func offsetTo(target time.Time) (sec, nsec int64) {
+	var now unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_REALTIME, &now); err != nil { // a system call: it does not use the vDSO
+		return diffSecNsec(target, time.Now())
+	}
+	return diffSecNsec(target, time.Unix(now.Unix()))
 }
 
 // diffSecNsec returns the (sec, nsec) such that base + (sec·s + nsec·ns) = target.
