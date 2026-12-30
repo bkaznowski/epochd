@@ -33,12 +33,7 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 	}
 	pid := cmd.Process.Pid
 	s.mu.Lock()
-	var ct *ChildTracker
-	for _, t := range s.trackers {
-		if t.parentPID == pid {
-			ct = t
-		}
-	}
+	ct := s.trackerOfLocked(pid)
 	_, waited := s.cmdWaiters[pid]
 	ours := ct != nil || waited || s.cmds[pid] == cmd
 	s.mu.Unlock()
