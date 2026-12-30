@@ -415,3 +415,72 @@ func TestHooksPausedWriterIsNotMixed(t *testing.T) {
 		}
 	}
 }
+
+// A hook that runs out of patience takes what it has, so its patience must be for one
+// update. This writer stops halfway through each of several updates, never for as long as
+// a hook waits, and starts the next one so soon that a hook does not see the clock whole
+// in between. A hook that added up its waits would give up halfway through a later update.
+func TestHooksWaitForEachUpdate(t *testing.T) {
+	h := newHooks(t)
+	h.setState(1, 1, MaskFrozen)
+	field := func(off int) unsafe.Pointer { return unsafe.Pointer(&h.mem[off]) }
+	sec, nsec := (*int64)(field(FieldOffsetSec)), (*int64)(field(FieldOffsetNsec))
+	seq, check := (*uint32)(field(FieldGeneration)), (*uint32)(field(FieldCheck))
+
+	// How long a hook waits for a writer that never finishes.
+	atomic.AddUint32(seq, 1)
+	atomic.AddUint32(check, 1)
+	limit := h.patience()
+	atomic.StoreUint32(check, stateCheck(1, 1, MaskFrozen))
+	atomic.AddUint32(seq, 1)
+
+	mixed, tries, slowest := 0, 0, time.Duration(0)
+	for range 250 {
+		const updates = 5
+		var longest time.Duration
+		halfway, done := make(chan struct{}), make(chan struct{})
+		first := *sec
+		go func() {
+			defer close(done)
+			runtime.LockOSThread()
+			atomic.AddUint32(seq, 1)
+			from := time.Now()
+			atomic.StoreInt64(sec, first+1)
+			close(halfway)
+			for v := first + 1; ; v++ {
+				sum := stateCheck(v, v, MaskFrozen)
+				for time.Since(from) < limit*2/5 { // so that the limit falls halfway through the third update
+				}
+				now := time.Now()
+				longest = max(longest, now.Sub(from))
+				from = now
+				atomic.StoreInt64(nsec, v)
+				atomic.StoreUint32(check, sum)
+				if v == first+updates {
+					break
+				}
+				atomic.AddUint32(seq, 2) // done, and the next one has begun
+				atomic.StoreInt64(sec, v+1)
+			}
+			atomic.AddUint32(seq, 1)
+		}()
+		<-halfway
+		h.clockGettime(clockRealtime, bufOffset)
+		s, n := h.pair(bufOffset)
+		<-done
+		if longest > limit/2 {
+			continue // the writer was itself interrupted
+		}
+		tries++
+		if s != n {
+			mixed++
+			slowest = max(slowest, longest)
+		}
+	}
+	if tries == 0 {
+		t.Skip("the machine is too busy: every writer was interrupted")
+	}
+	if mixed > 0 {
+		t.Errorf("in %d of %d tries the hook returned the seconds of one update and the nanoseconds of another. No update took more than %s, and a hook waits %s for one", mixed, tries, slowest, limit)
+	}
+}
