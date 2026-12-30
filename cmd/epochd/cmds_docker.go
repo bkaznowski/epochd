@@ -259,10 +259,12 @@ func (f *containerFake) sync() (faked int, err error) {
 			continue
 		}
 		var h *inject.Handle
-		if f.freeze {
-			h, err = inject.InjectFrozen(pid, f.clock())
-		} else {
-			h, err = inject.InjectAtTime(pid, f.clock())
+		if err = checkNotPreloaded(pid); err == nil {
+			if f.freeze {
+				h, err = inject.InjectFrozen(pid, f.clock())
+			} else {
+				h, err = inject.InjectAtTime(pid, f.clock())
+			}
 		}
 		if err != nil {
 			delete(f.procs, pid)
@@ -291,6 +293,7 @@ func (f *containerFake) sync() (faked int, err error) {
 // reset takes the fake clock out of every process of the container, whoever put it
 // there, and returns how many had one.
 func (f *containerFake) reset() (n int, err error) {
+	var preloaded []error
 	// Twice, for a process forked from a faked one during the first pass.
 	for range 2 {
 		pids, err := lookupPIDs(f.c.ID)
@@ -298,6 +301,7 @@ func (f *containerFake) reset() (n int, err error) {
 			return n, nil // the container has stopped
 		}
 		var errs []error
+		preloaded = nil
 		for _, pid := range pids {
 			h, err := inject.Adopt(pid)
 			if err == nil {
@@ -306,16 +310,20 @@ func (f *containerFake) reset() (n int, err error) {
 			switch {
 			case err == nil:
 				n++
-			case errors.Is(err, inject.ErrNotInjected), exited(pid, err):
+			case errors.Is(err, inject.ErrNotInjected):
+				if err := checkNotPreloaded(pid); err != nil {
+					preloaded = append(preloaded, fmt.Errorf("pid %d: %w", pid, err))
+				}
+			case exited(pid, err):
 			default:
 				errs = append(errs, fmt.Errorf("pid %d: %w", pid, err))
 			}
 		}
 		if len(errs) > 0 {
-			return n, errors.Join(errs...)
+			return n, errors.Join(append(errs, preloaded...)...)
 		}
 	}
-	return n, nil
+	return n, errors.Join(preloaded...)
 }
 
 // watchContainers keeps new processes on the fake clock until ctx is done, or every

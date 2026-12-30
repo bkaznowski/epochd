@@ -34,6 +34,9 @@ func cmdInject(args []string) error {
 		return fmt.Errorf("inject: --time: %v", err)
 	}
 
+	if err := checkNotPreloaded(*pid); err != nil {
+		return fmt.Errorf("inject: pid %d: %w", *pid, err)
+	}
 	var h *inject.Handle
 	if *freeze {
 		h, err = inject.InjectFrozen(*pid, target)
@@ -66,6 +69,9 @@ func cmdReset(args []string) error {
 	}
 	if *debug {
 		enableTrace()
+	}
+	if err := checkNotPreloaded(*pid); err != nil {
+		return fmt.Errorf("reset: pid %d: %w", *pid, err)
 	}
 	h, err := inject.InjectAtTime(*pid, time.Now())
 	if err != nil {

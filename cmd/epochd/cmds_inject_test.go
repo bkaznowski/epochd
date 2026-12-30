@@ -4,10 +4,17 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/bkaznowski/epochd/internal/inject"
+	"github.com/bkaznowski/epochd/internal/preload"
 )
 
 func captureStdout(t *testing.T) *bytes.Buffer {
@@ -76,5 +83,100 @@ func TestInjectAndResetAProcess(t *testing.T) {
 	}
 	if err := cmdInject([]string{"--pid", "999999", "--time", "2031-02-03T04:05:06Z"}); err == nil {
 		t.Error("injecting into a process that does not exist succeeded")
+	}
+}
+
+// startPreloaded starts a program that runs with the preload library, at year 2030.
+func startPreloaded(t *testing.T) (pid int) {
+	t.Helper()
+	requireTool(t, "sleep")
+	cmd := exec.Command("sleep", "300")
+	clock, err := preload.Start(cmd, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill() //nolint:errcheck
+		cmd.Wait()         //nolint:errcheck
+		clock.Close()      //nolint:errcheck
+	})
+	for deadline := time.Now().Add(30 * time.Second); !preload.Loaded(cmd.Process.Pid); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the library was never loaded")
+		}
+	}
+	return cmd.Process.Pid
+}
+
+// The library's clock is out of reach of ptrace, which would shift the time a second time
+// and report success.
+func TestInjectAndResetRefuseThePreloadLibrary(t *testing.T) {
+	pid := startPreloaded(t)
+	out := captureStdout(t)
+	for name, run := range map[string]func() error{
+		"inject": func() error { return cmdInject([]string{"--pid", strconv.Itoa(pid), "--time=2040-01-01T00:00:00Z"}) },
+		"inject frozen": func() error {
+			return cmdInject([]string{"--pid", strconv.Itoa(pid), "--time=2040-01-01T00:00:00Z", "--freeze"})
+		},
+		"reset": func() error { return cmdReset([]string{"--pid", strconv.Itoa(pid)}) },
+	} {
+		if err := run(); err == nil || !strings.Contains(err.Error(), "preload library") {
+			t.Errorf("%s: %v, want an error about the preload library", name, err)
+		}
+	}
+	if out.Len() > 0 {
+		t.Errorf("printed %q", out)
+	}
+	if _, err := inject.Adopt(pid); !errors.Is(err, inject.ErrNotInjected) {
+		t.Errorf("the process was changed all the same: %v", err)
+	}
+}
+
+func TestDockerReportsAProcessWithThePreloadLibrary(t *testing.T) {
+	needRoot(t)
+	preloaded, plain := startPreloaded(t), startSleeper(t)
+	containerOf(t, preloaded, plain)
+	captureStdout(t)
+	for _, args := range [][]string{
+		{"docker", "set", "web", "--time=2040-06-01T00:00:00Z"},
+		{"docker", "reset", "web"},
+	} {
+		err := run(args)
+		if err == nil || !strings.Contains(err.Error(), "preload library") || !strings.Contains(err.Error(), strconv.Itoa(preloaded)) {
+			t.Errorf("%v: %v, want an error about the preload library of pid %d", args, err, preloaded)
+		}
+		if _, err := inject.Adopt(preloaded); !errors.Is(err, inject.ErrNotInjected) {
+			t.Errorf("%v: the process was changed all the same: %v", args, err)
+		}
+		// It does not keep epochd from the others.
+		if _, err := inject.Adopt(plain); (err == nil) != (args[1] == "set") {
+			t.Errorf("%v: the other process: %v", args, err)
+		}
+	}
+}
+
+// Run from a shell that is itself under run --mode=preload, the command must not get that
+// clock on top of its own.
+func TestRunDropsAnInheritedPreloadLibrary(t *testing.T) {
+	requireTool(t, "sh")
+	outer, err := preload.New(time.Now().AddDate(3, 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { outer.Close() }) //nolint:errcheck
+	for _, kv := range outer.Env([]string{}) {
+		name, value, _ := strings.Cut(kv, "=")
+		t.Setenv(name, value)
+	}
+	captureStderr(t)
+	for _, flags := range [][]string{nil, {"--track"}, {"--freeze"}} {
+		out := filepath.Join(t.TempDir(), "year")
+		args := append([]string{"run", "--time=2040-06-01T00:00:00Z"}, flags...)
+		if err := run(append(args, "--", "sh", "-c", `echo "got $LD_PRELOAD $EPOCHD_STATE_FILE" > "$0"`, out)); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(out); err != nil || !strings.HasPrefix(string(b), "got ") || strings.Contains(string(b), "epochd") {
+			t.Errorf("%v: the command got the library: %q, %v", flags, b, err)
+		}
 	}
 }

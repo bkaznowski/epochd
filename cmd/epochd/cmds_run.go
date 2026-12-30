@@ -44,6 +44,15 @@ func withDoctorHint(err error) error {
 	return err
 }
 
+// checkNotPreloaded returns an error if pid runs with the preload library. The clock that
+// ptrace sets would come on top of the library's.
+func checkNotPreloaded(pid int) error {
+	if !preload.Loaded(pid) {
+		return nil
+	}
+	return errors.New("its clock is faked by epochd's preload library, as run --mode=preload does, and cannot be changed from outside")
+}
+
 const (
 	statusCannotRun = 126
 	statusNotFound  = 127
@@ -229,6 +238,7 @@ func cmdRun(args []string) error {
 		cmd.Stdout, cmd.Stderr = note.output, note.output
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	preload.ScrubEnv(cmd)
 
 	signals := catchSignals()
 	defer signals.stop()
