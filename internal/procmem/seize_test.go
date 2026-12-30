@@ -258,6 +258,17 @@ func TestLeaveExitWhileDriving(t *testing.T) {
 	requireSignalled(t, cmd, unix.SIGKILL)
 }
 
+// staysInState reports whether a thread is in a state each time that it is looked at for d.
+// Any thread can be in "D" for a moment, for a page fault for example.
+func staysInState(tid int, state string, d time.Duration) bool {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if !strings.HasPrefix(statusField(tid, "State"), state) {
+			return false
+		}
+	}
+	return true
+}
+
 // A thread that cannot be stopped must not keep the caller waiting, and the others
 // stopped, for as long as that lasts.
 func TestSeizeGivesUpOnAThreadThatCannotStop(t *testing.T) {
@@ -269,7 +280,7 @@ func TestSeizeGivesUpOnAThreadThatCannotStop(t *testing.T) {
 			t.Fatal("no thread waits for its vfork child: the scenario did not arise")
 		}
 		for _, tid := range allThreads(t, pid) {
-			if waitThreadStateIn(tid, "D", 20*time.Millisecond) {
+			if staysInState(tid, "D", 200*time.Millisecond) {
 				stuck = tid
 			}
 		}
