@@ -276,4 +276,5 @@ as possible: 0 torn reads in 310 million reads over 93,000 updates; before the s
 
 If the writer is paused or killed halfway, a hook does not wait for it forever. After 4,096
 tries it takes the fields as they are, provided that they match their checksum. So it gets
-the old clock or the new one, and not some of each.
+the old clock or the new one, and not some of each. It counts its tries again for each
+update, so a run of slow updates does not use them up.

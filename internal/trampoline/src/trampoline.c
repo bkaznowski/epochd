@@ -179,12 +179,18 @@ static inline __attribute__((always_inline)) uint32_t state_check(struct snap s)
  * waiting for it, and takes the fields as they are: the old clock or the new one. The
  * writer may go on at that very moment, so the copy must then match its checksum, or it
  * could be some of each. The second limit is only reached if a writer stopped halfway
- * through the few bytes of the fields themselves. */
+ * through the few bytes of the fields themselves. Both limits are for one update: when
+ * seq changes, the writer is alive, and the reader starts to count again. */
 static inline __attribute__((always_inline)) struct snap read_state(void)
 {
     struct snap s = {0, 0, 0};
+    uint32_t last = 0;
     for (int i = 0; i < 8 * SEQ_SPINS; i++) {
         uint32_t before = __atomic_load_n(&g_state.seq, __ATOMIC_ACQUIRE);
+        if (before != last) {
+            last = before;
+            i = 0;
+        }
         s.sec  = g_state.offset_sec;
         s.nsec = g_state.offset_nsec;
         s.mask = g_state.enabled_mask;
