@@ -261,7 +261,8 @@ func (s *server) undoStrays(ctx context.Context, containerID string, procs []hoo
 
 // drain resets all active handles to the real clock, and the processes that forked from
 // theirs since the last sync pass. Called on shutdown so injected processes are not left
-// running with a stale fake clock after the agent exits. Errors are logged but do not abort the remaining resets.
+// running with a stale fake clock after the agent exits. Errors are logged but do not
+// abort the remaining resets.
 func (s *server) drain(ctx context.Context) {
 	s.mu.RLock()
 	snapshot := make([]*handleEntry, 0, len(s.handles))

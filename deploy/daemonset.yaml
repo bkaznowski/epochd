@@ -40,8 +40,9 @@ spec:
           # IfNotPresent a node that already has an image never pulls an update.
           image: ghcr.io/bkaznowski/epochd-agent:latest
           imagePullPolicy: IfNotPresent
-          # The agent can change the clock of any process on the node, so it refuses to start without credentials. The token comes from
-          # the epochd-auth Secret (see deploy/README.md); add --tls-cert-file and
+          # The agent can change the clock of any process on the node, so it refuses to
+          # start without credentials. The token comes from the epochd-auth Secret (see
+          # deploy/README.md); add --tls-cert-file and
           # --tls-key-file (and --tls-client-ca-file for mutual TLS) so the token is
           # not sent in the clear.
           args:
