@@ -1,3 +1,5 @@
+//go:build linux
+
 package procmem
 
 import "golang.org/x/sys/unix"
