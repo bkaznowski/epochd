@@ -67,6 +67,16 @@ func execFailed(err error, errno syscall.Errno) bool {
 	return errors.As(err, &start) && start.Op == "fork/exec" && errors.Is(start.Err, errno)
 }
 
+// closedPipe takes the SIGPIPEs that outliveReader catches. Nobody reads it.
+var closedPipe = make(chan os.Signal, 1)
+
+// outliveReader keeps epochd running once nobody reads what it prints, as in
+// `epochd run --track ... 2>&1 | head`. Go would end it by SIGPIPE at its next message,
+// and nobody would resume the command's new processes, or put a container's clock back.
+//
+// The signal is caught, not ignored: the command would inherit that.
+func outliveReader() { signal.Notify(closedPipe, syscall.SIGPIPE) }
+
 // signalRelay passes the signals sent to epochd on to the command run starts. Without
 // it the signal would stop epochd and leave the command running: `docker stop` sends
 // SIGTERM to PID 1, and epochd is PID 1 when it is a container's entry point.
@@ -79,6 +89,7 @@ type signalRelay struct {
 // catchSignals starts holding signals. Call it before starting the command, so that
 // one arriving in between is not lost.
 func catchSignals() *signalRelay {
+	outliveReader()
 	r := &signalRelay{ch: make(chan os.Signal, 16), done: make(chan struct{}), interrupted: make(chan struct{})}
 	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2} {
 		// The command inherits what is ignored, by nohup for one, but not once it is

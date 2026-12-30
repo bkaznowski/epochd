@@ -281,6 +281,70 @@ func TestRunExitStatusIfTheCommandCannotStart(t *testing.T) {
 	}
 }
 
+// unreadPipe returns the end to write to of a pipe that nobody reads any more, as head
+// leaves it.
+func unreadPipe(t *testing.T) *os.File {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()                       //nolint:errcheck
+	t.Cleanup(func() { w.Close() }) //nolint:errcheck
+	return w
+}
+
+// In `epochd run ... 2>&1 | head`, epochd's own messages must not end it when head has
+// gone: the command would be left with nobody to resume it, or on real time.
+func TestRunOutlivesTheReaderOfItsMessages(t *testing.T) {
+	requireTool(t, "sh")
+	requireTool(t, "date")
+	bin := buildEpochd(t)
+	// The status shows that SIGPIPE ends the programs run starts, as it does without
+	// epochd: 141 is 128 and the signal.
+	const script = `for i in 1 2 3 4 5; do date -u +%Y >> log; done
+sh -c 'kill -PIPE $$'; echo $? >> log
+exit 7`
+	for mode, flags := range runModes {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			// Without --track, only the command itself is faked, and not date.
+			year := "2030"
+			if mode == "default" {
+				year = time.Now().UTC().Format("2006")
+			}
+			args := append([]string{"run", "--time=2030-06-01T00:00:00Z"}, flags...)
+			cmd := exec.Command(bin, append(args, "--", "sh", "-c", script)...)
+			cmd.Dir = dir
+			cmd.Stderr = unreadPipe(t)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			start(t, cmd)
+			if ws := waitExit(t, cmd); ws.ExitStatus() != 7 {
+				t.Errorf("epochd ended with status %#x, want exit status 7", ws)
+			}
+			if got, want := awaitLines(t, dir, 6), strings.Repeat(year+" ", 5)+"141"; got != want {
+				t.Errorf("the command noted %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// Whoever closed the pipe has seen enough, so a command that only prints ends without a
+// word, as other programs do.
+func TestPrintingCommandsEndQuietlyOnAClosedPipe(t *testing.T) {
+	bin := buildEpochd(t)
+	_, url := startFake(t)
+	for _, args := range [][]string{{"help"}, {"version"}, {"list", "--url=" + url}} {
+		var errOut bytes.Buffer
+		cmd := exec.Command(bin, args...)
+		cmd.Stdout, cmd.Stderr = unreadPipe(t), &errOut
+		cmd.Run() //nolint:errcheck // the status is in ProcessState
+		if ws := cmd.ProcessState.Sys().(syscall.WaitStatus); !ws.Signaled() || ws.Signal() != syscall.SIGPIPE || errOut.Len() > 0 {
+			t.Errorf("%v: status %#x, want it to end by SIGPIPE; printed %q", args, ws, errOut.String())
+		}
+	}
+}
+
 func TestHelpFlagIsNoError(t *testing.T) {
 	bin := buildEpochd(t)
 	for _, args := range [][]string{{"run", "-h"}, {"docker", "set", "--help"}, {"get", "-h"}, {"doctor", "-h"}} {
