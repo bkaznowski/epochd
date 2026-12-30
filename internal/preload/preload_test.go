@@ -5,12 +5,14 @@ package preload
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -333,13 +335,29 @@ func TestCheckInterposable(t *testing.T) {
 // Guards the compatibility floor: Redpanda bundles glibc 2.35, so the embedded
 // library must not require anything newer. Catches rebuilding it on a newer distro.
 func TestEmbeddedLibrary(t *testing.T) {
-	f, err := elf.NewFile(bytes.NewReader(library))
+	native, err := os.ReadFile("libepochd_preload_" + runtime.GOARCH + ".so")
+	if err != nil || !bytes.Equal(native, library) {
+		t.Errorf("the embedded library is not the committed file for %s (%v)", runtime.GOARCH, err)
+	}
+	for name, machine := range map[string]elf.Machine{
+		"libepochd_preload_amd64.so": elf.EM_X86_64,
+		"libepochd_preload_arm64.so": elf.EM_AARCH64,
+	} {
+		t.Run(name, func(t *testing.T) { checkLibrary(t, name, machine) })
+	}
+}
+
+func checkLibrary(t *testing.T, name string, machine elf.Machine) {
+	f, err := elf.Open(name)
 	if err != nil {
 		t.Fatalf("embedded library is not a valid ELF file: %v", err)
 	}
 	defer f.Close()
 	if f.Type != elf.ET_DYN {
 		t.Errorf("type = %v, want a shared object", f.Type)
+	}
+	if f.Machine != machine {
+		t.Errorf("machine = %v, want %v", f.Machine, machine)
 	}
 
 	syms, err := f.DynamicSymbols()
@@ -352,7 +370,15 @@ func TestEmbeddedLibrary(t *testing.T) {
 			exported[s.Name] = true
 		}
 	}
-	for _, name := range []string{"clock_gettime", "gettimeofday", "time"} {
+	for _, name := range []string{
+		"clock_gettime", "gettimeofday", "time", "timespec_get",
+		"clock_nanosleep", "timerfd_settime", "timer_create", "timer_settime",
+		"sem_timedwait", "sem_clockwait", "pthread_cond_timedwait", "pthread_cond_clockwait",
+		"pthread_mutex_timedlock", "pthread_mutex_clocklock",
+		"pthread_rwlock_timedrdlock", "pthread_rwlock_timedwrlock", "pthread_rwlock_clockrdlock", "pthread_rwlock_clockwrlock",
+		"pthread_timedjoin_np", "pthread_clockjoin_np",
+		"cnd_timedwait", "mtx_timedlock", "mq_timedreceive", "mq_timedsend",
+	} {
 		if !exported[name] {
 			t.Errorf("library does not export %s", name)
 		}
@@ -844,4 +870,98 @@ func TestGettimeofdayAcceptsNull(t *testing.T) {
 			t.Errorf("frozen=%v: gettimeofday(NULL) = %q, err %v; want 0", frozen, out.String(), err)
 		}
 	}
+}
+
+// buildC compiles C code for a test.
+func buildC(t *testing.T, out string, args ...string) string {
+	t.Helper()
+	cc, err := exec.LookPath("gcc")
+	if err != nil {
+		t.Skip("gcc not available")
+	}
+	out = filepath.Join(t.TempDir(), out)
+	if msg, err := exec.Command(cc, append([]string{"-o", out}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("gcc: %v\n%s", err, msg)
+	}
+	return out
+}
+
+// runDeadlineTest runs lib/deadline_test.c on h's clock.
+func runDeadlineTest(t *testing.T, h *Handle, prog string, env ...string) {
+	t.Helper()
+	// Without translation the program waits for a day or more.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, prog)
+	cmd.Env = append(os.Environ(), env...)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := h.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+}
+
+func TestDeadlines(t *testing.T) {
+	prog := buildC(t, "deadline_test", "lib/deadline_test.c", "-lpthread", "-lrt")
+	const day = 24 * time.Hour
+	now := time.Now()
+	for _, c := range []struct {
+		name   string
+		clock  time.Time
+		frozen bool
+	}{
+		{"a day ahead", now.Add(day), false},
+		{"a day behind", now.Add(-day), false},
+		{"40 years ahead", now.AddDate(40, 0, 0), false},
+		{"frozen in 2001", time.Unix(1_000_000_000, 0), true},
+		{"frozen in 2096", time.Unix(4_000_000_000, 999_999_999), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			create := New
+			if c.frozen {
+				create = NewFrozen
+			}
+			h, err := create(c.clock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			runDeadlineTest(t, h, prog)
+		})
+	}
+}
+
+// Up to glibc 2.35 at least, an ordinary dlsym(RTLD_NEXT) on x86-64 finds the oldest version
+// of a function and not the one that programs are linked with. Newer ones find the right one,
+// so a library loaded after ours makes dlsym behave as it did.
+func TestDeadlinesWhereDlsymFindsTheOldestVersion(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("only x86-64 has old versions that differ")
+	}
+	src := filepath.Join(t.TempDir(), "olddlsym.c")
+	if err := os.WriteFile(src, []byte(`#define _GNU_SOURCE
+#include <dlfcn.h>
+#ifdef __GLIBC__
+void *dlsym(void *restrict handle, const char *restrict name)
+{
+	void *(*real)(void *, const char *) = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+	void *oldest = handle == RTLD_NEXT ? dlvsym(RTLD_NEXT, name, "GLIBC_2.2.5") : 0;
+	return oldest ? oldest : real(handle, name);
+}
+#endif
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog := buildC(t, "deadline_test", "lib/deadline_test.c", "-lpthread", "-lrt")
+	old := buildC(t, "olddlsym.so", "-shared", "-fPIC", src, "-ldl")
+	h, err := New(time.Now().Add(24 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	runDeadlineTest(t, h, prog, "LD_PRELOAD="+old)
 }

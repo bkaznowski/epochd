@@ -13,8 +13,8 @@
 //
 // Trade-offs against the vDSO path:
 //
-//   - The library interposes libc's clock_gettime, gettimeofday and time, so it
-//     cannot affect statically linked binaries or Go binaries (the Go runtime
+//   - The library interposes libc's clock_gettime, gettimeofday, time and
+//     timespec_get, so it cannot affect statically linked binaries or Go binaries (the Go runtime
 //     reads the vDSO directly), and it is bypassed by raw syscalls. Start
 //     refuses such binaries with ErrNotInterposable rather than silently
 //     leaving them on real time.
