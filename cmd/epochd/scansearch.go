@@ -349,6 +349,13 @@ type scanFailure struct {
 	tests []scanFailed // if known
 }
 
+// without returns f without the packages in dirs, and their tests.
+func (f scanFailure) without(dirs []string) scanFailure {
+	f.dirs = slices.DeleteFunc(slices.Clone(f.dirs), func(d string) bool { return slices.Contains(dirs, d) })
+	f.tests = slices.DeleteFunc(slices.Clone(f.tests), func(t scanFailed) bool { return slices.Contains(dirs, t.dir) })
+	return f
+}
+
 // scanPass is a time the command works at: all of it, or only the packages in dirs.
 type scanPass struct {
 	at   time.Time
@@ -434,35 +441,30 @@ func (s *scanner) findStart(ctx context.Context, works, fails time.Time, dirs []
 // start by s.limit. One whose start is not found counts, as it may be soon.
 func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes []scanPass) (near int, err error) {
 	slices.SortStableFunc(failures, func(a, b scanFailure) int { return a.date.Time.Compare(b.date.Time) })
+	failures = slices.Clone(failures) // it grows below, which must not change the caller's
 	fmt.Fprintf(s.out, "\nLooking for the day it starts to fail:\n")
 	var found []scanStart
 	// Grows as packages turn out to start failing later than others.
 	for i := 0; i < len(failures); i++ {
 		f := failures[i]
 		fmt.Fprintf(s.out, "  %-15s ", f.date.Name) // first, as the rest takes a while
-		var works time.Time
-		for _, p := range passes {
-			if covers(p.dirs, f.dirs) && p.at.Before(f.date.Time) && p.at.After(works) {
-				works = p.at
-			}
+		f, since := unexplained(f, found, passes)
+		if len(since) > 0 && len(f.dirs) == 0 {
+			fmt.Fprintf(s.out, "still fails since %s\n", strings.Join(since, " and "))
+			continue
 		}
+		works := lastPass(passes, f)
 		if works.IsZero() {
 			fmt.Fprintf(s.out, "it is in the past, so there is no earlier day to compare with\n")
 			near++
-			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, note: "with no earlier day to compare with"})
-			continue
-		}
-		if k := slices.IndexFunc(found, func(e scanStart) bool {
-			return !e.worksAgain && !e.fails.Before(works) && !e.fails.After(f.date.Time) && covers(e.dirs, f.dirs)
-		}); k >= 0 {
-			fmt.Fprintf(s.out, "still fails since %s\n", found[k].fails.Format("2 January 2006"))
+			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, tests: f.tests, note: "with no earlier day to compare with"})
 			continue
 		}
 		start, err := s.findStart(ctx, works, f.date.Time, f.dirs)
 		if errors.Is(err, errUnsteady) {
 			fmt.Fprintf(s.out, "not found: %v\n", err)
 			near++
-			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, note: "or earlier: the result changes from run to run"})
+			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, tests: f.tests, note: "or earlier: the result changes from run to run"})
 			continue
 		}
 		if err != nil {
@@ -489,12 +491,48 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 		for _, d := range start.dirs {
 			fmt.Fprintf(s.out, "  %-15s   in %s\n", "", relative(d))
 		}
-		later := slices.DeleteFunc(slices.Clone(f.dirs), func(d string) bool { return slices.Contains(start.dirs, d) })
-		if len(later) > 0 {
-			failures = slices.Insert(failures, i+1, scanFailure{f.date, later, nil})
+		if later := f.without(start.dirs); len(later.dirs) > 0 {
+			failures = slices.Insert(failures, i+1, later)
 		}
 	}
 	return near, nil
+}
+
+// lastPass returns the last time before f at which its packages work, or zero.
+func lastPass(passes []scanPass, f scanFailure) (works time.Time) {
+	for _, p := range passes {
+		if covers(p.dirs, f.dirs) && p.at.Before(f.date.Time) && p.at.After(works) {
+			works = p.at
+		}
+	}
+	return works
+}
+
+// unexplained returns f without the packages that have failed since one of the starts in
+// found, and the days of those starts. If that leaves no packages, there is nothing to look
+// for.
+func unexplained(f scanFailure, found []scanStart, passes []scanPass) (rest scanFailure, since []string) {
+	// One at a time, as they may have started to fail on different days. If they are not
+	// known, this goes round once, for all that the command runs.
+	each := [][]string{nil}
+	if len(f.dirs) > 0 {
+		each = slices.Collect(slices.Chunk(f.dirs, 1))
+	}
+	rest = f
+	for _, dirs := range each {
+		works := lastPass(passes, scanFailure{date: f.date, dirs: dirs})
+		k := slices.IndexFunc(found, func(e scanStart) bool {
+			return !e.worksAgain && !e.fails.Before(works) && !e.fails.After(f.date.Time) && covers(e.dirs, dirs)
+		})
+		if k < 0 {
+			continue
+		}
+		rest = rest.without(dirs)
+		if day := found[k].fails.Format("2 January 2006"); !slices.Contains(since, day) {
+			since = append(since, day)
+		}
+	}
+	return rest, since
 }
 
 // late reports whether t is too far away to fail the scan.

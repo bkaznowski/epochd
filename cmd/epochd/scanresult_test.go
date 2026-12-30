@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -168,5 +170,66 @@ func TestFailedInFindsTheMessage(t *testing.T) {
 		if want := []scanFailed{{"/a", "TestOne", c.want}}; !slices.Equal(got, want) {
 			t.Errorf("%s: got %q, want %q", name, got, want)
 		}
+	}
+}
+
+// bombsIn runs a scan with --json and returns each time bomb as "directory test day".
+func bombsIn(t *testing.T, args ...string) []string {
+	t.Helper()
+	oldErr := stderr
+	var log bytes.Buffer
+	stderr = &log
+	defer func() { stderr = oldErr }()
+	report, _, err := runScan(t, append([]string{"--json"}, args...)...)
+	var r scanJSON
+	if err == nil {
+		err = json.Unmarshal([]byte(report), &r)
+	}
+	if err != nil {
+		t.Fatalf("%v\n%s", err, report)
+	}
+	t.Logf("%s", log.String())
+	var got []string
+	for _, b := range r.TimeBombs {
+		got = append(got, filepath.Base(b.Package)+" "+b.Test+" "+b.Fails.Format(time.DateOnly))
+	}
+	return got
+}
+
+// A package that is known to fail from some day is not looked at again when a later date
+// has another one to look for.
+func TestScanReportsEachTimeBombOnce(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	from := func(day int) string {
+		return fmt.Sprintf(`if !time.Now().Before(time.Date(2030, 1, %d, 0, 0, 0, 0, time.UTC)) { t.Fatal("boom") }`, day)
+	}
+	dir := goModule(t, map[string]string{
+		"a": from(2) + "\n}\n\nfunc TestLate(t *testing.T) {\n" + from(14),
+		"b": from(6),
+		"c": from(10),
+	})
+	got := bombsIn(t, "--at=2030-01-01", "--at=2030-01-04", "--at=2030-01-12", "--at=2030-01-15", "--", "go", "-C", dir, "test", "./...")
+	want := []string{"a Test 2030-01-02", "b Test 2030-01-06", "c Test 2030-01-10", "a TestLate 2030-01-15"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestScanNamesTheTestsIfTheDayIsNotFound(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	t.Setenv("RUNS", filepath.Join(t.TempDir(), "runs"))
+	dir := goModule(t, map[string]string{
+		"past": `if now.Year() < 2021 { t.Fatal("past") }`,
+		// Fails at the date and once more, to confirm it, and then no longer.
+		"unsteady": `if now.Year() < 2030 { return }
+	f, _ := os.OpenFile(os.Getenv("RUNS"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("x")
+	f.Close()
+	if b, _ := os.ReadFile(os.Getenv("RUNS")); len(b) <= 2 { t.Fatal("unsteady") }`,
+	})
+	got := bombsIn(t, "--at=2020-01-01", "--at=2029-12-30", "--at=2030-01-02", "--", "go", "-C", dir, "test", "./...")
+	want := []string{"past Test 2020-01-01", "unsteady Test 2030-01-02"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
