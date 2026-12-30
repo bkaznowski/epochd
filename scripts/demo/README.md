@@ -22,10 +22,13 @@ You need Linux, Python 3, Node with [Playwright](https://playwright.dev) and its
 
 ```bash
 python3 scripts/demo/record.py scan        # run the commands again
-node scripts/demo/render.js scan           # write docs/demo/scan.mp4 and scan.png
+node scripts/demo/render.js scan           # write docs/demo/scan.* and scan-phone.*
 
 node scripts/demo/render.js faketime --gif # the README needs the GIF too
 ```
+
+Each clip has a second version with larger text, for phones. If `render.js` prints a new width
+or height, update it in the page.
 
 To change only how a clip looks, edit `player.html` and run `render.js`. It needs no new
 recording.

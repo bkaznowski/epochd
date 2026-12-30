@@ -43,7 +43,8 @@ epochd scan --within=2y -- go test ./...        # no error for later failures
 epochd scan --json -- go test ./... &gt; scan.json
 epochd scan --junitxml=scan.xml -- go test ./...</code></pre>
 <figure>
-<video controls muted playsinline preload="none" width="1560" height="1212" poster="demo/scan.png" src="demo/scan.mp4" aria-label="epochd scan runs a test at six dates and finds that it fails from 14 March 2028"></video>
+<video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="1212" poster="demo/scan.png" src="demo/scan.mp4" aria-label="epochd scan runs a test at six dates and finds that it fails from 14 March 2028"></video>
+<video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1320" poster="demo/scan-phone.png" src="demo/scan-phone.mp4" aria-label="epochd scan runs a test at six dates and finds that it fails from 14 March 2028"></video>
 <figcaption>The tests pass today. <code>scan</code> finds the one that will fail from 14 March 2028.</figcaption>
 </figure>
 <p>It covers the 31st, New Year, 29 February, both clock changes in your time zone, a year from now, and 2038. It exits with status 1 if any date fails, so it can run as a nightly job. With <code>--within=2y</code>, it still reports failures that start later than that, but they are no error. It takes years, months or days: <code>2y</code>, <code>18m</code>, <code>90d</code>.</p>
@@ -107,7 +108,8 @@ jobs:
 <pre><code class="sh">sudo epochd inject --pid=1234 --time=2030-01-01T00:00:00Z
 sudo epochd reset --pid=1234</code></pre>
 <figure>
-<video controls muted playsinline preload="none" width="1560" height="1020" poster="demo/inject.png" src="demo/inject.mp4" aria-label="A program prints the time every second. epochd inject moves it to 1 January 2030, and epochd reset puts it back"></video>
+<video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="1020" poster="demo/inject.png" src="demo/inject.mp4" aria-label="A program prints the time every second. epochd inject moves it to 1 January 2030, and epochd reset puts it back"></video>
+<video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1188" poster="demo/inject-phone.png" src="demo/inject-phone.mp4" aria-label="A program prints the time every second. epochd inject moves it to 1 January 2030, and epochd reset puts it back"></video>
 <figcaption>The program is not restarted. It goes to 2030, and back.</figcaption>
 </figure>
 

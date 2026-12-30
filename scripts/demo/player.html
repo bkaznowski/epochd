@@ -11,15 +11,21 @@ h1{height:64px;padding:18px 24px;font-size:24px;line-height:28px;font-weight:600
 .rows{position:relative;overflow:hidden}
 pre{position:absolute;font:18px/24px "JetBrains Mono",monospace;white-space:pre;tab-size:4;font-variant-ligatures:none}
 .p{color:#a99cff}.c{color:#fff;font-weight:600}.ok{color:#63d99a}.bad{color:#ff7b8a}.dim{color:#8b86a5}.hi{color:#ffd479}
+/* The version for phones: narrow, with long lines wrapped. */
+.phone body{width:540px}
+.phone h1{padding:18px 16px 0;font-size:22px}
+.phone .pane{margin:0 8px 10px;padding:8px 12px 12px}
+.phone pre{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;width:100%}
 </style>
 <h1></h1><div id="panes"></div>
 <script>
 // Two panes show a running program and the commands run beside it; one shows commands in turn.
+// The numbers are the rows of each pane: on a wide screen, then on a phone.
 const clips = {
-  inject: {title: 'Change the clock of a program while it runs', panes: [['a running program', 13], ['another terminal', 5]]},
-  kubernetes: {title: 'Change the clock of pods while they run', panes: [['a service with two pods', 10], ['another terminal', 12]]},
-  scan: {title: 'Find tests that will break at a future date', panes: [['a project whose tests pass today', 26]]},
-  faketime: {title: 'Move time in a Go test', panes: [['a test of a real, running service', 19]]},
+  inject: {title: 'Change the clock of a program while it runs', panes: [['a running program', 13, 13], ['another terminal', 5, 9]]},
+  kubernetes: {title: 'Change the clock of pods while they run', panes: [['a service with two pods', 10, 12], ['another terminal', 12, 15]]},
+  scan: {title: 'Find tests that will break at a future date', panes: [['a project whose tests pass today', 26, 28]]},
+  faketime: {title: 'Move time in a Go test', panes: [['a test of a real, running service', 19, 26]]},
 };
 const CPS = 38;      // typing speed
 const PAUSE = 0.55;  // longer waits for output are shortened, except beside a running program
@@ -27,20 +33,24 @@ const HOLD = 6;      // how long to show the result
 
 const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 function colour(line) {
+  // Do not break a line in the middle of a date.
+  line = line.replace(/\b(\w{3} )?\d\d? (January|December) \d{4}(  \d\d:)?/g, date => date.replace(/ /g, '\u00a0'));
   const h = esc(line);
-  if (/2030  \d\d:|Fails from|fails at/.test(line)) return `<span class=hi>${h}</span>`;
+  if (/2030\s\s\d\d:|Fails from|fails at/.test(line)) return `<span class=hi>${h}</span>`;
   if (/^(ok |--- PASS|PASS)/.test(line)) return h.replace(/^(ok|--- PASS|PASS)/, '<span class=ok>$1</span>');
   if (/FAIL|Failed/.test(line)) return `<span class=bad>${h}</span>`;
   if (/^=== RUN/.test(line)) return `<span class=dim>${h}</span>`;
-  return h.replace(/\b(active|expired|16? January 2030)\b/g, '<span class=hi>$1</span>')
+  return h.replace(/\b(active|expired|16?\sJanuary\s2030)\b/g, '<span class=hi>$1</span>')
     .replace(/(\/\/.*)$/, '<span class=dim>$1</span>');
 }
 const colourAll = s => s.replace(/\n+$/, '').split('\n').map(colour).join('\n');
 const printed = (events, t) => colourAll(events.filter(e => e[0] <= t).map(e => e[1]).join(''));
 const typed = (cmd, n) => `<span class=p>$</span> <span class=c>${esc(cmd.slice(0, Math.max(n, 0)))}</span>${n < cmd.length ? '▋' : ''}`;
 
-let clip, steps, plan;
-function load(name, recording) {
+let clip, steps, plan, phone;
+function load(name, recording, forPhone) {
+  phone = forPhone;
+  document.documentElement.classList.toggle('phone', phone);
   clip = clips[name];
   steps = recording;
   document.querySelector('h1').textContent = clip.title;
@@ -71,7 +81,9 @@ function draw(t) {
     text = [plan.filter((s, i) => i === 0 || t >= plan[i].typing - 1).map(s =>
       typed(s.cmd, Math.floor((t - s.typing) * CPS)) + (t >= s.run ? '\n' + printed(s.events, t - s.run) : '')).join('\n\n')];
   }
-  document.getElementById('panes').innerHTML = clip.panes.map(([name, rows], i) =>
-    `<div class=pane><i>${name}</i><div class=rows style="height:${rows * 24}px"><pre style="${text[i].split('\n').length > rows ? 'bottom' : 'top'}:0">${text[i]}</pre></div></div>`).join('');
+  document.getElementById('panes').innerHTML = clip.panes.map(([name, wide, narrow], i) =>
+    `<div class=pane><i>${name}</i><div class=rows style="height:${(phone ? narrow : wide) * 24}px"><pre>${text[i]}</pre></div></div>`).join('');
+  // Scroll to the end, like a terminal.
+  for (const pre of document.querySelectorAll('pre')) pre.style[pre.offsetHeight > pre.parentNode.offsetHeight ? 'bottom' : 'top'] = 0;
 }
 </script>

@@ -20,7 +20,10 @@ A faked clock can either:
 It runs on **Linux, x86-64 and arm64**, and works on your own machine or on pods in a
 Kubernetes cluster.
 
-![A Go test starts a service and a 14-day trial, moves the clock 15 days, and the trial has expired](docs/demo/faketime.gif)
+<picture>
+  <source media="(max-width: 640px)" srcset="docs/demo/faketime-phone.gif">
+  <img alt="A Go test starts a service and a 14-day trial, moves the clock 15 days, and the trial has expired" src="docs/demo/faketime.gif">
+</picture>
 
 There are also short videos of [pods in Kubernetes](https://bkaznowski.github.io/epochd/epochd.html),
 [finding time bombs](https://bkaznowski.github.io/epochd/cli.html#scan) and

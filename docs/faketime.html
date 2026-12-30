@@ -39,7 +39,8 @@
 }</code></pre>
 <p>Start as many programs as you need: they share the clock, and so do the processes that they start. When the test ends, even if it fails, they are all stopped. It needs no special permissions.</p>
 <figure>
-<video controls muted playsinline preload="none" width="1560" height="960" poster="demo/faketime.png" src="demo/faketime.mp4" aria-label="A Go test starts a service, starts a 14-day trial, moves the clock 15 days and finds the trial expired"></video>
+<video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="960" poster="demo/faketime.png" src="demo/faketime.mp4" aria-label="A Go test starts a service, starts a 14-day trial, moves the clock 15 days and finds the trial expired"></video>
+<video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1248" poster="demo/faketime-phone.png" src="demo/faketime-phone.mp4" aria-label="A Go test starts a service, starts a 14-day trial, moves the clock 15 days and finds the trial expired"></video>
 <figcaption>The test starts a 14-day trial and moves the clock 15 days. <a href="https://github.com/bkaznowski/epochd/tree/main/pkg/faketime/examples/trial">See the code</a>.</figcaption>
 </figure>
 <aside class="note "><strong>It fakes other processes, not your test</strong><p>Put the code under test in a program you start. The test process itself keeps real time.</p></aside>

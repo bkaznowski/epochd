@@ -24,7 +24,8 @@
   <div>Your test<small>SDK, HTTP or CLI</small></div><i>→</i><div>Controller<small>one Deployment</small></div><i>→</i><div>Agent<small>one per node</small></div><i>→</i><div>Your pods<small>fake clock</small></div>
 </div>
 <figure>
-<video controls muted playsinline preload="none" width="1560" height="1164" poster="demo/kubernetes.png" src="demo/kubernetes.mp4" aria-label="Two pods print the time. epochd create moves both to 1 January 2030, kubectl shows no restarts, and epochd delete puts them back"></video>
+<video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="1164" poster="demo/kubernetes.png" src="demo/kubernetes.mp4" aria-label="Two pods print the time. epochd create moves both to 1 January 2030, kubectl shows no restarts, and epochd delete puts them back"></video>
+<video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1368" poster="demo/kubernetes-phone.png" src="demo/kubernetes-phone.mp4" aria-label="Two pods print the time. epochd create moves both to 1 January 2030, kubectl shows no restarts, and epochd delete puts them back"></video>
 <figcaption>Two pods move to 2030 and back, without a restart.</figcaption>
 </figure>
 <aside class="note warn"><strong>For test clusters only</strong><p>The agent can attach to any process on its node, which is close to root on that node. Do not install it where you would not give its users root.</p></aside>
