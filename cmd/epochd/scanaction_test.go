@@ -1,0 +1,39 @@
+//go:build linux
+
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// A pipe after the command must not hide the exit status of the scan.
+func TestScanActionFailsWithAPipeInTheCommand(t *testing.T) {
+	requireTool(t, "bash")
+	dir := t.TempDir()
+	// Stands in for an epochd that finds a time bomb, or does not.
+	epochd := filepath.Join(dir, "epochd")
+	script := "#!/bin/sh\n[ \"$1\" = scan ] || exit 0\n" +
+		"case \"$*\" in *bomb*) echo 'Failed at 1 of 1 dates.'; exit 1;; esac\necho 'No time bombs found at 1 dates.'\n"
+	if err := os.WriteFile(epochd, []byte(script), 0o700); err != nil { //nolint:gosec // it is run
+		t.Fatal(err)
+	}
+	for command, want := range map[string]struct {
+		ok   bool
+		line string
+	}{
+		"bomb":       {false, "::error title=Time bomb::"},
+		"bomb | cat": {false, "::error title=Time bomb::"},
+		"fine | cat": {true, "No time bombs found"},
+	} {
+		cmd := exec.Command("bash", "../../scripts/scan-action.sh")
+		cmd.Env = append(os.Environ(), "SCAN_EPOCHD="+epochd, "SCAN_COMMAND="+command, "RUNNER_TEMP="+dir, "GITHUB_STEP_SUMMARY=", "GITHUB_OUTPUT=")
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != want.ok || !strings.Contains(string(out), want.line) {
+			t.Errorf("%s: %v\n%s", command, err, out)
+		}
+	}
+}

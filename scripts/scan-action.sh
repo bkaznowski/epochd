@@ -63,9 +63,10 @@ unset "${!SCAN_@}" # the command does not need them
 mkdir "$tmp/github"
 export EPOCHD_SCAN_GITHUB=$tmp/github # see scanresult.go; older versions ignore it
 
-# The shell splits the command into words, so quotes in it work.
+# The shell splits the command into words, so quotes in it work. With pipefail, a pipe after
+# the command does not hide that the scan failed.
 status=0
-bash -c 'bin=$1; shift; exec "$bin" scan "$@" -- '"$command" scan "$bin" "${flags[@]}" 2>&1 | tee "$tmp/report" || status=$?
+bash -o pipefail -c 'bin=$1; shift; exec "$bin" scan "$@" -- '"$command" scan "$bin" "${flags[@]}" 2>&1 | tee "$tmp/report" || status=$?
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
