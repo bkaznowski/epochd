@@ -32,6 +32,18 @@ func (c clock) effectiveTime() time.Time {
 	return c.offset.at(time.Now())
 }
 
+// shifted is the clock that reads d later than c.
+func (c clock) shifted(d time.Duration) clock {
+	if c.frozen {
+		c.frozenAt = c.frozenAt.Add(d)
+		return c
+	}
+	nsec := c.offset.nsec + int64(d%time.Second)
+	c.offset.sec += int64(d/time.Second) + nsec/int64(time.Second)
+	c.offset.nsec = nsec % int64(time.Second)
+	return c
+}
+
 // shift is how far a clock is from the real one, as whole seconds and nanoseconds.
 // It is deliberately not a time.Duration: that holds at most about 292 years in
 // either direction and saturates silently, so a target in the year 2500 (or the

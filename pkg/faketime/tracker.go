@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,8 +45,15 @@ type ChildTracker struct {
 	started      bool            // a Session started the parent, and did not attach to it
 	holdThread   bool            // keep the tracer's OS thread until the parent exits; see cleanup
 	done         chan struct{}
+	closing      sync.Once // closes done
 	wg           sync.WaitGroup
 	loopErr      error
+
+	mainThreadOnly bool // only the main thread of each process is attached to
+
+	// Guarded by the session's mu.
+	pidReused bool // the parent has exited, and the session has started another program with its pid
+	pruned    bool // Prune has counted the parent
 }
 
 // IsFrozen reports whether the tracker is currently in frozen mode.
@@ -95,128 +103,89 @@ func (c *ChildTracker) Children() []*Handle {
 // which can make cmd.Wait() return an incorrect result for what was never
 // actually process termination.
 func (c *ChildTracker) Wait() (unix.WaitStatus, error) {
-	select {
-	case <-c.parentExitCh:
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.parentExitWS, nil
-	case <-c.done:
+	if !c.waitParent() {
 		return unix.WaitStatus(0), fmt.Errorf("faketime: ChildTracker.Wait: tracker closed before pid %d was observed to exit", c.parentPID)
 	}
-}
-
-// How often, and how long apart, a change is tried again on a process in the middle of an
-// exec. Hooking it again normally takes a few milliseconds.
-const (
-	execRetries   = 10
-	execRetryWait = 20 * time.Millisecond
-)
-
-// applyEach calls fn on all the handles at once and returns what each call did.
-//
-// A process that a tracker follows can be caught between its exec and the tracker's watch
-// loop hooking it again. The hooks are verified before every write, so the write is
-// refused rather than landing in the new program's memory. Where rehooked says that a loop
-// will put the hooks back, the write is tried again for a while. For a process that nobody
-// tracks, hooks lost to an exec are gone for good.
-func applyEach(handles []*Handle, fn func(*Handle) error, rehooked func(i int) bool) []error {
-	errs := make([]error, len(handles))
-	var wg sync.WaitGroup
-	for i, h := range handles {
-		wg.Go(func() {
-			errs[i] = fn(h)
-			for try := 0; try < execRetries && rehooked(i) && errors.Is(errs[i], inject.ErrHooksLost); try++ {
-				time.Sleep(execRetryWait)
-				errs[i] = fn(h)
-			}
-		})
-	}
-	wg.Wait()
-	return errs
-}
-
-// catchUp puts a process on clock k that is still in the middle of an exec, so that a
-// change could not be written to it. Whichever comes second does the work: this, if the
-// process is hooked by now, or else handleExec, which looks at the clock again before it
-// lets the process run.
-func (h *Handle) catchUp(k clock) error {
-	h.mu.Lock()
-	h.clock = k
-	h.mu.Unlock()
-	return h.bring(k.effectiveTime(), k.frozen)
-}
-
-// applyAll calls fn on the parent handle and all currently tracked children
-// concurrently. Children that have exited (ESRCH) are silently removed from
-// the tracked set. ESRCH on the parent is also cleared — calling Reset or
-// SetTime on an already-dead parent is not an error.
-func (c *ChildTracker) applyAll(fn func(*Handle) error) error {
 	c.mu.Lock()
-	handles := make([]*Handle, 0, 1+len(c.children))
-	handles = append(handles, c.Handle)
-	childPIDs := make([]int, 0, len(c.children))
-	stray := []bool{false} // parallel to handles
-	for pid, h := range c.children {
-		handles = append(handles, h)
-		childPIDs = append(childPIDs, pid)
-		stray = append(stray, c.strays[pid])
+	defer c.mu.Unlock()
+	return c.parentExitWS, nil
+}
+
+// waitParent waits for the parent to exit, or for the tracker to be closed, and reports
+// whether the parent has exited.
+func (c *ChildTracker) waitParent() bool {
+	select {
+	case <-c.parentExitCh:
+		return true
+	case <-c.done:
 	}
-	c.mu.Unlock()
+	// Both can be true, and select then chooses at random.
+	select {
+	case <-c.parentExitCh:
+		return true
+	default:
+		return false
+	}
+}
 
-	// A stray is not re-hooked by an event, so it is dropped below and picked up by
-	// the next sweep.
-	errs := applyEach(handles, fn, func(i int) bool { return !stray[i] })
-
-	// Clear ESRCH on the parent and prune dead children.
+// parentDead reports whether the parent has exited, observed or not.
+func (c *ChildTracker) parentDead() bool {
 	c.mu.Lock()
-	if errors.Is(errs[0], unix.ESRCH) {
-		errs[0] = nil
-	}
-	for i, pid := range childPIDs {
-		switch {
-		case errors.Is(errs[i+1], unix.ESRCH):
-			delete(c.children, pid)
-			delete(c.strays, pid)
-			errs[i+1] = nil
-		case errors.Is(errs[i+1], inject.ErrHooksLost) && c.strays[pid]:
-			// A stray that exec'd. It was never ptrace-attached, so nothing
-			// re-hooked it; forget it and let the next sweep inject it afresh.
-			delete(c.children, pid)
-			delete(c.strays, pid)
-			errs[i+1] = nil
-		}
-	}
+	gone := c.parentGone
 	c.mu.Unlock()
+	return gone || !c.Handle.IsAlive()
+}
 
-	return errors.Join(errs...)
+// hasLiveChildren reports whether the tracker follows a child that is still running.
+func (c *ChildTracker) hasLiveChildren() bool {
+	select {
+	case <-c.done:
+		return false // closed: it follows nothing
+	default:
+	}
+	return slices.ContainsFunc(c.Children(), (*Handle).IsAlive)
+}
+
+// handleOfLocked returns the handle of a process the tracker follows, or nil. The caller
+// holds c.mu. Once the parent has exited, its pid can be that of a child.
+func (c *ChildTracker) handleOfLocked(pid int) *Handle {
+	if pid == c.parentPID && !c.parentGone {
+		return c.Handle
+	}
+	return c.children[pid]
+}
+
+func (c *ChildTracker) handleOf(pid int) *Handle {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.handleOfLocked(pid)
 }
 
 // SetTime updates the parent and all tracked children to advancing mode at target.
 func (c *ChildTracker) SetTime(target time.Time) error {
-	return c.applyAll(func(h *Handle) error { return h.SetTime(target) })
+	_, err := c.applyToTree(clockAt(target, false))
+	return err
 }
 
 // Freeze pins the parent and all tracked children at target.
 func (c *ChildTracker) Freeze(target time.Time) error {
-	return c.applyAll(func(h *Handle) error { return h.Freeze(target) })
+	_, err := c.applyToTree(clockAt(target, true))
+	return err
 }
 
 // Advance shifts the parent's current fake time by d and applies the resulting
 // target to all tracked children. Preserves the current mode of the parent.
 func (c *ChildTracker) Advance(d time.Duration) error {
 	c.Handle.mu.Lock()
-	frozen := c.Handle.frozen
-	target := c.Handle.effectiveTime().Add(d)
+	k := c.Handle.shifted(d)
 	c.Handle.mu.Unlock()
-	if frozen {
-		return c.Freeze(target)
-	}
-	return c.SetTime(target)
+	_, err := c.applyToTree(k)
+	return err
 }
 
 // Reset restores the parent and all tracked children to real time.
 func (c *ChildTracker) Reset() error {
-	return c.applyAll(func(h *Handle) error { return h.Reset() })
+	return c.SetTime(time.Now())
 }
 
 // Err returns the first error encountered by the background watch loop, if any.
@@ -228,9 +197,9 @@ func (c *ChildTracker) Err() error {
 
 // Close stops the fork watcher, resets all tracked children to the real clock,
 // and detaches ptrace from the parent and all children. The parent process
-// continues running after Close returns.
+// continues running after Close returns. Closing a tracker again does nothing more.
 func (c *ChildTracker) Close() error {
-	close(c.done)
+	c.closing.Do(func() { close(c.done) })
 	c.wg.Wait()
 	c.mu.Lock()
 	err := c.loopErr
@@ -247,7 +216,7 @@ func (c *ChildTracker) Close() error {
 //
 // Deprecated: use a Session with WithTracking, and Session.Attach. It will be removed before v1.0.0.
 func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
-	return attachTracked("AttachWithTracking", pid, target, false, false)
+	return attachTracked("AttachWithTracking", pid, clockAt(target, false), false)
 }
 
 // AttachFrozenWithTracking attaches to an already-running process with the
@@ -259,7 +228,7 @@ func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 // Deprecated: use a Session with WithTracking, and call Session.Freeze before
 // Session.Attach. It will be removed before v1.0.0.
 func AttachFrozenWithTracking(pid int, target time.Time) (*ChildTracker, error) {
-	return attachTracked("AttachFrozenWithTracking", pid, target, true, false)
+	return attachTracked("AttachFrozenWithTracking", pid, clockAt(target, true), false)
 }
 
 // StartWithTracking starts cmd with advancing fake time and returns a
@@ -272,7 +241,7 @@ func AttachFrozenWithTracking(pid int, target time.Time) (*ChildTracker, error) 
 //
 // Deprecated: use a Session with WithTracking, and Session.Start. It will be removed before v1.0.0.
 func StartWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
-	return startTracked("StartWithTracking", cmd, target, false, false)
+	return startTracked("StartWithTracking", cmd, clockAt(target, false), false)
 }
 
 // StartFrozenWithTracking starts cmd with the clock frozen at target and
@@ -285,11 +254,11 @@ func StartWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
 // Deprecated: use a Session with WithTracking, and call Session.Freeze before
 // Session.Start. It will be removed before v1.0.0.
 func StartFrozenWithTracking(cmd *exec.Cmd, target time.Time) (*ChildTracker, error) {
-	return startTracked("StartFrozenWithTracking", cmd, target, true, false)
+	return startTracked("StartFrozenWithTracking", cmd, clockAt(target, true), false)
 }
 
 // attachTracked is AttachWithTracking and its variants; name is the one to blame in errors.
-func attachTracked(name string, pid int, target time.Time, frozen, mainThreadOnly bool) (*ChildTracker, error) {
+func attachTracked(name string, pid int, k clock, mainThreadOnly bool) (*ChildTracker, error) {
 	if err := checkNotPreloaded(pid); err != nil {
 		return nil, err
 	}
@@ -297,10 +266,10 @@ func attachTracked(name string, pid int, target time.Time, frozen, mainThreadOnl
 	var tr *procmem.Tracer
 	var threads []int
 	var err error
-	switch {
+	switch target := k.effectiveTime(); {
 	case !mainThreadOnly:
-		ih, tr, threads, err = inject.AttachFollowingAll(pid, target, frozen)
-	case frozen:
+		ih, tr, threads, err = inject.AttachFollowingAll(pid, target, k.frozen)
+	case k.frozen:
 		ih, tr, err = inject.InjectFrozenKeepTracer(pid, target)
 	default:
 		ih, tr, err = inject.InjectAtTimeKeepTracer(pid, target)
@@ -308,11 +277,11 @@ func attachTracked(name string, pid int, target time.Time, frozen, mainThreadOnl
 	if err != nil {
 		return nil, fmt.Errorf("faketime: %s pid %d: %w", name, pid, explainPtrace(err))
 	}
-	return newChildTracker(newHandle(ih, target, frozen), tr, pid, threads, false), nil
+	return newChildTracker(newHandle(ih, k), tr, pid, threads, false, mainThreadOnly), nil
 }
 
 // startTracked is StartWithTracking and its variants; name is the one to blame in errors.
-func startTracked(name string, cmd *exec.Cmd, target time.Time, frozen, mainThreadOnly bool) (*ChildTracker, error) {
+func startTracked(name string, cmd *exec.Cmd, k clock, mainThreadOnly bool) (*ChildTracker, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -321,10 +290,10 @@ func startTracked(name string, cmd *exec.Cmd, target time.Time, frozen, mainThre
 	var ih *inject.Handle
 	var tr *procmem.Tracer
 	var err error
-	switch {
+	switch target := k.effectiveTime(); {
 	case !mainThreadOnly:
-		ih, tr, err = inject.StartFollowingAll(cmd, target, frozen)
-	case frozen:
+		ih, tr, err = inject.StartFollowingAll(cmd, target, k.frozen)
+	case k.frozen:
 		ih, tr, err = inject.InjectFrozenFollowChildKeepTracer(cmd, target)
 	default:
 		ih, tr, err = inject.InjectAtTimeFollowChildKeepTracer(cmd, target)
@@ -336,20 +305,13 @@ func startTracked(name string, cmd *exec.Cmd, target time.Time, frozen, mainThre
 		}
 		return nil, fmt.Errorf("faketime: %s: %w", name, explainPtrace(err))
 	}
-	return newChildTracker(newHandle(ih, target, frozen), tr, cmd.Process.Pid, nil, cmd.SysProcAttr.Pdeathsig != 0), nil
-}
-
-func newHandle(ih *inject.Handle, target time.Time, frozen bool) *Handle {
-	if frozen {
-		return newFrozenHandle(ih, target)
-	}
-	return newAdvancingHandle(ih, target)
+	return newChildTracker(newHandle(ih, k), tr, cmd.Process.Pid, nil, cmd.SysProcAttr.Pdeathsig != 0, mainThreadOnly), nil
 }
 
 // newChildTracker starts a tracker for parentPID. forkedOnTracer says the parent was
 // forked on the tracer's own thread and asked for a death signal (Pdeathsig): the
 // thread must then outlive the tracker, see cleanup.
-func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int, forkedOnTracer bool) *ChildTracker {
+func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int, forkedOnTracer, mainThreadOnly bool) *ChildTracker {
 	ct := &ChildTracker{
 		Handle:       h,
 		tracer:       tr,
@@ -362,6 +324,8 @@ func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int
 		early:        make(map[int]bool),
 		strays:       make(map[int]bool),
 		done:         make(chan struct{}),
+
+		mainThreadOnly: mainThreadOnly,
 	}
 	for _, tid := range threads {
 		ct.threads[tid] = parentPID
@@ -469,7 +433,7 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 		}
 		delete(c.threads, tid)
 		delete(c.pendingStop, tid)
-		if tid == c.parentPID {
+		if tid == c.parentPID && !c.parentGone {
 			// Parent exited — no more fork events to expect.
 			//
 			// Not an error: the process finishing is how a tracked process normally
@@ -499,7 +463,7 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 		}
 	}
 
-	if sig != syscall.SIGTRAP {
+	if sig != syscall.SIGTRAP || event == 0 {
 		c.tracer.ContPID(tid, int(sig)) //nolint:errcheck // a real signal: pass it on
 		return
 	}
@@ -531,8 +495,7 @@ func (c *ChildTracker) firstStop(tid int) bool {
 	pending := c.pendingStop[tid]
 	delete(c.pendingStop, tid)
 	_, thread := c.threads[tid]
-	_, child := c.children[tid]
-	known := tid == c.parentPID || thread || (child && !c.strays[tid])
+	known := thread || (c.handleOfLocked(tid) != nil && !c.strays[tid])
 	c.mu.Unlock()
 	if pending || known {
 		return pending
@@ -576,26 +539,46 @@ func (c *ChildTracker) add(tid, parent int) {
 	// fork copies the forking process's current address space, and once anything in the
 	// chain has exec'd the trampoline is at a new address, which handleExec recorded on
 	// that process's own Handle.
-	parentH := c.Handle
-	if parent != c.parentPID {
-		c.mu.Lock()
-		if h, ok := c.children[parent]; ok {
-			parentH = h
-		}
-		c.mu.Unlock()
+	//
+	// The clock is read, and the child entered in the books, in one step: see apply.go.
+	c.mu.Lock()
+	parentH := c.handleOfLocked(parent)
+	if parentH == nil {
+		parentH = c.Handle
 	}
 	parentH.mu.Lock()
-	childIH := inject.ChildHandle(parentH.h, tid)
-	target := parentH.effectiveTime()
-	if parentH.frozen {
-		target = parentH.frozenAt
-	}
-	childH := newHandle(childIH, target, parentH.frozen)
+	childH := newHandle(inject.ChildHandle(parentH.h, tid), parentH.clock)
+	childH.rehookErr = parentH.rehookErr
 	parentH.mu.Unlock()
-
-	c.mu.Lock()
 	c.children[tid] = childH
 	delete(c.strays, tid) // attached from birth after all
+	c.mu.Unlock()
+
+	// It was born with the clock its parent had then, which may have changed since. It
+	// does not run before this returns: it has not been resumed from its first stop.
+	err := childH.sync()
+	if errors.Is(err, inject.ErrHooksLost) {
+		// Not where its parent's are. If the process that forked it was killed since, the
+		// kernel names another as the parent.
+		var ih *inject.Handle
+		if ih, err = inject.Adopt(tid); err == nil {
+			childH.mu.Lock()
+			childH.h = ih
+			err = childH.writeLocked(childH.clock)
+			childH.mu.Unlock()
+		}
+	}
+	if err != nil && !errors.Is(err, inject.ErrNotInjected) && childH.IsAlive() {
+		c.fail(fmt.Errorf("faketime: set the clock of new process %d: %w", tid, err))
+	}
+}
+
+// fail records the first error of the watch loop.
+func (c *ChildTracker) fail(err error) {
+	c.mu.Lock()
+	if c.loopErr == nil {
+		c.loopErr = err
+	}
 	c.mu.Unlock()
 }
 
@@ -607,17 +590,11 @@ var testDuringRehook atomic.Pointer[func(pid int, hooked bool)]
 // stopped at a PTRACE_EVENT_EXEC ptrace-stop. Handles both self-exec
 // (pid == c.parentPID, e.g. PEX bootstrap) and fork+exec (pid is a child).
 func (c *ChildTracker) handleExec(pid int) {
-	h := c.Handle
-	if pid != c.parentPID {
-		c.mu.Lock()
-		child, ok := c.children[pid]
-		c.mu.Unlock()
-		if !ok {
-			// Unknown PID — not tracked; just resume.
-			c.tracer.ContPID(pid, 0) //nolint:errcheck
-			return
-		}
-		h = child
+	h := c.handleOf(pid)
+	if h == nil {
+		// Unknown PID — not tracked; just resume.
+		c.tracer.ContPID(pid, 0) //nolint:errcheck
+		return
 	}
 	if f := testDuringRehook.Load(); f != nil {
 		(*f)(pid, false)
@@ -640,14 +617,9 @@ func (c *ChildTracker) handleExec(pid int) {
 		// Swap the inject.Handle so future SetTime/Freeze calls write to the new
 		// trampoline page in the exec'd address space.
 		h.mu.Lock()
-		h.h = newIH
-		if h.clock != k {
-			// The clock changed since it was read above (see catchUp).
-			if h.frozen {
-				err = newIH.Freeze(h.frozenAt)
-			} else {
-				err = newIH.SetTime(h.effectiveTime())
-			}
+		h.h, h.rehookErr = newIH, nil
+		if h.clock != k { // it changed since it was read above
+			err = h.writeLocked(h.clock)
 		}
 		h.mu.Unlock()
 	}
@@ -663,11 +635,10 @@ func (c *ChildTracker) handleExec(pid int) {
 		}
 		// Were it alive it would still be stopped, and answer.
 		if _, gone := c.tracer.GetEventMsgPID(pid); gone == nil {
-			c.mu.Lock()
-			if c.loopErr == nil {
-				c.loopErr = fmt.Errorf("faketime: re-inject after exec pid %d: %w", pid, err)
-			}
-			c.mu.Unlock()
+			h.mu.Lock()
+			h.rehookErr = err
+			h.mu.Unlock()
+			c.fail(fmt.Errorf("faketime: re-inject after exec pid %d: %w", pid, err))
 		}
 	}
 	c.tracer.ContPID(pid, 0) //nolint:errcheck

@@ -76,6 +76,7 @@ if err := s.Start(worker); err != nil {
 s.Advance(time.Hour) // both move together</code></pre>
 <p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. A tracked program cannot be paused with <code>SIGSTOP</code> or have a debugger attached. Without tracking, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
 <p>To stop a program, call <code>s.Stop(cmd, syscall.SIGTERM)</code>. It waits until the program has exited, and kills it if that takes more than 10 seconds. Do not use <code>cmd.Wait()</code> for a tracked program, as the signal can get lost.</p>
+<p>To wait for a program to end, call <code>s.WaitPID(cmd.Process.Pid)</code>. If its output goes to a buffer, call <code>cmd.Wait()</code> after that, and ignore its error, before you read the buffer.</p>
 <p>To run your programs once for all the tests in a package, start them in <code>TestMain</code>:</p>
 <pre><code class="go">var session *faketime.Session
 

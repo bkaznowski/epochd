@@ -20,12 +20,11 @@ import (
 // tracked fork+exec about 18 ms, against 0.1 ms untracked.
 //
 // Now the loop sleeps until SIGCHLD arrives (or the next stray sweep is due, or it is
-// asked to stop), then polls exactly as before. It still polls each pid by itself
-// rather than waiting on -1, for the reason given in watchLoop: a wildcard wait would
-// take events belonging to another tracker's tracee. The signal is only a doorbell.
+// asked to stop), then collects everything that is waiting, with one wait for all that it
+// follows (see watchLoop). The signal is only a doorbell.
 //
 // A standard signal that arrives while one is already pending is merged with it, so a
-// doorbell can stand for several events; the loop drains every pid after each one,
+// doorbell can stand for several events; the loop drains them all after each one,
 // which makes that harmless. The tick below bounds the damage if a doorbell is ever
 // lost.
 

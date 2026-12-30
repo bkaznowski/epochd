@@ -13,7 +13,7 @@ import (
 // Exec re-injection swaps a Handle's backend while callers may be reading it.
 // Run under -race: SetTime, Freeze and PID must take the same lock as the swap.
 func TestHandleBackendSwapIsRaceFree(t *testing.T) {
-	h := newAdvancingHandle(&inject.Handle{PID: 1}, time.Now())
+	h := newHandle(&inject.Handle{PID: 1}, clockAt(time.Now(), false))
 
 	var wg sync.WaitGroup
 	stop := make(chan struct{})
