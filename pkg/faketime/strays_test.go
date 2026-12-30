@@ -33,6 +33,7 @@ func TestFaketimeForkerHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	exitWithParent()
 	time.Sleep(300 * time.Millisecond) // past the tracker's attach
 
 	start := make(chan struct{})
@@ -49,6 +50,7 @@ func TestFaketimeForkerHelper(t *testing.T) {
 			}
 			cmd.Env = append(os.Environ(), helperEnv+"=1", forkerEnv+"=0")
 			cmd.Stdout = os.Stdout
+			cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL} // the shell does not notice that this has gone
 			if err := cmd.Start(); err != nil {
 				fmt.Println("forker: start:", err)
 				return
@@ -93,6 +95,7 @@ func testTrackerFollowsForks(t *testing.T, mainThreadOnly bool) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeForkerHelper", "-test.v")
 	cmd.Env = append(os.Environ(), forkerEnv+"=1")
 	cmd.Stdout = pw
+	killGroup(t, cmd)
 	ct, err := startTracked("StartWithTracking", cmd, clockAt(time.Now().Add(firstOffset), false), mainThreadOnly)
 	pw.Close()
 	if err != nil {
@@ -182,7 +185,7 @@ func TestSweepFreezesAChildThatOnlyForked(t *testing.T) {
 #include <unistd.h>
 static void *forker(void *arg) {
     if (fork() == 0) {
-        for (;;) {
+        for (pid_t parent = getppid(); getppid() == parent;) {
             struct timespec now; struct tm tm; char s[64];
             clock_gettime(CLOCK_REALTIME, &now);
             strftime(s, sizeof s, "%Y-%m-%dT%H:%M:%S", gmtime_r(&now.tv_sec, &tm));
@@ -190,14 +193,16 @@ static void *forker(void *arg) {
             fflush(stdout);
             usleep(50000);
         }
+        _exit(1);
     }
     return arg;
 }
 int main(void) {
     pthread_t t;
+    pid_t parent = getppid();
     usleep(300000); /* past the tracker's attach */
     pthread_create(&t, 0, forker, 0);
-    for (;;) pause();
+    while (getppid() == parent) usleep(100000);
 }
 `, "-pthread")
 	testSweepFreezes(t, 1, exec.Command(bin))
@@ -228,6 +233,7 @@ func testSweepFreezes(t *testing.T, want int, cmd *exec.Cmd) {
 	first := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	second := time.Date(2031, 6, 1, 12, 0, 0, 0, time.UTC)
 	cmd.Stdout = pw
+	killGroup(t, cmd)
 	ct, err := startTracked("StartFrozenWithTracking", cmd, clockAt(first, true), true)
 	pw.Close()
 	if err != nil {

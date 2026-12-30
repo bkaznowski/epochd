@@ -218,6 +218,7 @@ func TestClockChangeWhileAStrayIsAdopted(t *testing.T) {
 
 	cmd := exec.Command(exe, "-test.run=TestFaketimeForkerHelper", "-test.v")
 	cmd.Env = append(os.Environ(), forkerEnv+"=1", forkerShellEnv+"=1")
+	killGroup(t, cmd)
 	if err := s.Start(cmd); err != nil {
 		t.Fatal(err)
 	}
@@ -268,6 +269,7 @@ func TestMainThreadTrackingFollowsExecFromAnotherThread(t *testing.T) {
 				cmd = exec.Command("sh", "-c", `"$0" -test.run=TestFaketimeExecThreadHelper & wait`, exe)
 			}
 			cmd.Env = append(os.Environ(), execThreadEnv+"=1")
+			killGroup(t, cmd)
 			if err := s.Start(cmd); err != nil {
 				t.Fatal(err)
 			}

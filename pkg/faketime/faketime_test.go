@@ -25,10 +25,35 @@ func TestFaketimeHelper(t *testing.T) {
 	if os.Getenv(helperEnv) != "1" {
 		t.Skip()
 	}
+	exitWithParent()
 	for {
 		fmt.Println(time.Now().Format(time.RFC3339Nano))
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// exitWithParent ends this helper process soon after the process that started it has gone.
+// Otherwise it would run for ever if a test panics or is killed.
+func exitWithParent() {
+	parent := os.Getppid()
+	go func() {
+		for os.Getppid() == parent {
+			time.Sleep(100 * time.Millisecond)
+		}
+		os.Exit(1)
+	}()
+}
+
+// killGroup puts cmd, which is yet to be started, and everything that it goes on to start
+// in a process group of their own, and kills all of them when the test ends.
+func killGroup(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck
+		}
+	})
 }
 
 // TestStartSingleProcess verifies the full Start → inject → Reset cycle using
