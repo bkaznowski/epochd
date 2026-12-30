@@ -50,7 +50,9 @@ func (s *Session) cleanUpTest(tb testing.TB) {
 	var started []*ChildTracker
 	tracked := map[int]bool{}
 	for _, ct := range s.trackers {
-		tracked[ct.parentPID] = true
+		if !ct.pidReused {
+			tracked[ct.parentPID] = true
+		}
 		if ct.started {
 			started = append(started, ct)
 		}

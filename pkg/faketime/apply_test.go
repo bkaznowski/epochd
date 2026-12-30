@@ -202,6 +202,10 @@ func TestClockChangeWhileAStrayIsAdopted(t *testing.T) {
 	found := make(chan int, 1)
 	var once sync.Once
 	change := func(pid int) {
+		// Go also starts a child that exits at once, to try out what the kernel can do.
+		if processName(pid) != "sh" {
+			return
+		}
 		once.Do(func() {
 			if err := s.SetTime(in2040); err != nil {
 				t.Errorf("SetTime: %v", err)
@@ -213,7 +217,7 @@ func TestClockChangeWhileAStrayIsAdopted(t *testing.T) {
 	defer testBeforeStrayKnown.Store(nil)
 
 	cmd := exec.Command(exe, "-test.run=TestFaketimeForkerHelper", "-test.v")
-	cmd.Env = append(os.Environ(), forkerEnv+"=1")
+	cmd.Env = append(os.Environ(), forkerEnv+"=1", forkerShellEnv+"=1")
 	if err := s.Start(cmd); err != nil {
 		t.Fatal(err)
 	}
@@ -320,14 +324,14 @@ func TestSlowProcessDoesNotDelayTheSession(t *testing.T) {
 	}
 
 	// Nor does a change that is relative to the clock lose anything, however often.
-	before := s.clock.offset
+	before := s.offset
 	for range 50 {
 		if err := errors.Join(s.Advance(1500*time.Millisecond), s.Advance(-1500*time.Millisecond)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if now := time.Now(); !s.clock.offset.at(now).Equal(before.at(now)) {
-		t.Errorf("advancing there and back moved the clock from %+v to %+v", before, s.clock.offset)
+	if now := time.Now(); !s.offset.at(now).Equal(before.at(now)) {
+		t.Errorf("advancing there and back moved the clock from %+v to %+v", before, s.offset)
 	}
 
 	cmd := exec.Command("sleep", "60")

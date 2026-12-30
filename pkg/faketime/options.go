@@ -206,7 +206,9 @@ func pickModeWhy(path, file string, attach bool, explicit *Mode, def Mode, filte
 // WithPreloadDir makes the session extract its preload library and state under
 // dir instead of the system temporary directory (os.TempDir, so $TMPDIR). The
 // session still makes one directory of its own inside it, shared by every preload
-// process it starts, and creates dir if it does not exist.
+// process it starts, and creates dir if it does not exist. A relative dir is relative
+// to this process's working directory. A path with white space or a colon in it is an
+// error, because LD_PRELOAD cannot name it.
 //
 // Use it when the default is unsuitable: $TMPDIR is a private mount that not every
 // process shares, it is mounted noexec (the loader maps the library executable),

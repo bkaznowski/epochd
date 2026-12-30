@@ -102,7 +102,9 @@ A session's preload processes share one clock and one library copy (a single tem
 directory, not one per process). `WithPreloadDir(dir)` puts it somewhere other than `$TMPDIR`:
 useful when `$TMPDIR` is a private mount or `noexec`, or when an endpoint-protection agent
 kills processes that load a library from `/tmp` (seen with a database started under
-preload; the same library under `/var/tmp` or `/dev/shm` was left alone).
+preload; the same library under `/var/tmp` or `/dev/shm` was left alone). A relative `dir` is
+relative to your program's working directory. A path with white space or a colon in it is an
+error, because `LD_PRELOAD` cannot name it.
 
 `SysProcAttr.Pdeathsig` on a process started with the vDSO mode is honoured; the thread that
 forked the child is kept for its lifetime, because the signal fires when that thread exits.
@@ -131,8 +133,10 @@ A program that computes "now + 5s" from the fake clock and hands that absolute
 for a +1 day offset, not at all for a negative one). In preload mode the library
 translates those deadlines back to real time for `pthread_cond_timedwait` (and
 `_clockwait`), `sem_timedwait`, `pthread_mutex_timedlock`, the rwlock timed locks,
-`pthread_timedjoin_np`, `clock_nanosleep(TIMER_ABSTIME)`, `timerfd_settime` and
-`timer_settime`. In a frozen clock the deadline is never reached, so the wait lasts as long
+`pthread_timedjoin_np`, `pthread_clockjoin_np`, the C11 `cnd_timedwait` and `mtx_timedlock`,
+`mq_timedreceive`, `mq_timedsend`, `clock_nanosleep(TIMER_ABSTIME)`, `timerfd_settime` and
+`timer_settime`. A deadline long past still means "at once", and the largest `time_t` still
+means "never". In a frozen clock the deadline is never reached, so the wait lasts as long
 in real time as it was asked to in fake time. Translation happens when the call is made, so
 an offset changed while a process is already blocked does not affect that wait, and a
 `timerfd` that was `dup()`ed is not recognised. **`--mode=vdso` does not translate these:** it

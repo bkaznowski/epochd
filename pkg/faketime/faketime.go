@@ -12,9 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -448,7 +446,7 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		return nil
 	}
 
-	mode, why := pickModeWhy(cmd.Path, programFile(cmd), false, explicit, s.mode, s.modeFilter, s.auto)
+	mode, why := pickModeWhy(cmd.Path, preload.CommandPath(cmd), false, explicit, s.mode, s.modeFilter, s.auto)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Start: %w", err)
 	}
@@ -532,15 +530,6 @@ func (s *Session) publish(gen0 uint64, pid int, add func(), apply func(clock) (g
 		return fmt.Errorf("faketime: process %d was started, but its clock could not be brought up to date with a change made while it started: %w", pid, err)
 	}
 	return nil
-}
-
-// programFile returns a path at which cmd's program can be read. A relative cmd.Path is
-// relative to cmd.Dir, and not to this process's directory.
-func programFile(cmd *exec.Cmd) string {
-	if cmd.Dir == "" || filepath.IsAbs(cmd.Path) || !strings.Contains(cmd.Path, "/") {
-		return cmd.Path
-	}
-	return cmd.Dir + "/" + cmd.Path // not filepath.Join, which goes wrong with ".." after a symlink
 }
 
 // Attach attaches to an already-running process and adds it to the session.
