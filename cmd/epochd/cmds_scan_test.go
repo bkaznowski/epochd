@@ -5,11 +5,15 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -418,5 +422,197 @@ func TestDigestKeepsEveryFailure(t *testing.T) {
 	out := digest(many)
 	if got := strings.Join(out, "\n"); len(out) > 100 || !strings.Contains(got, "TestMany199") {
 		t.Errorf("%d lines, or the last test is missing:\n%s", len(out), got)
+	}
+}
+
+// taggedModule writes a module that only has a time bomb with -tags=special.
+func taggedModule(t *testing.T) string {
+	t.Helper()
+	dir := goModule(t, map[string]string{"bomb": ``})
+	test := "//go:build special\n\npackage bomb\n\nimport (\"testing\"; \"time\")\n\n" +
+		"func TestTagged(t *testing.T) { if time.Now().Year() >= 2030 { t.Fatal(\"boom\") } }\n"
+	if err := os.WriteFile(filepath.Join(dir, "bomb", "tagged_test.go"), []byte(test), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A script or make runs go itself, so go's test cache must have nothing for it: that knows
+// nothing of the date.
+func TestScanOfAScriptDoesNotUseTheTestCache(t *testing.T) {
+	bomb := goModule(t, map[string]string{"bomb": `if now.Year() >= 2030 { t.Fatal("boom") }`})
+	tagged := taggedModule(t)
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	if err := os.WriteFile(goenv, []byte("GOFLAGS=-tags=special\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ name, dir, goenv, script string }{
+		{"GOFLAGS in the script", bomb, "off", "GOFLAGS=-trimpath go test ./..."},
+		{"go env -w", tagged, goenv, "go test ./..."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("GOFLAGS", "")
+			t.Setenv("GOENV", c.goenv)
+			report, exit, err := runScan(t, "--quick", "--at=2029-05-01", "--at=2031-05-01", "--", "sh", "-c", "cd '"+c.dir+"' && "+c.script)
+			if err != nil || exit != 1 || !strings.Contains(report, "ok     2029-05-01") || !strings.Contains(report, "FAIL   2031-05-01") {
+				t.Errorf("exit %d, %v\n%s", exit, err, report)
+			}
+		})
+	}
+}
+
+// A script that sets its own GOCACHE is out of reach, so a pass would mean nothing.
+func TestScanRefusesCachedTestResults(t *testing.T) {
+	dir := goModule(t, map[string]string{"bomb": `if now.Year() >= 2030 { t.Fatal("boom") }`})
+	script := fmt.Sprintf("cd '%s' && GOCACHE='%s' go test ./...", dir, t.TempDir())
+	report, _, err := runScan(t, "--quick", "--at=2031-05-01", "--", "sh", "-c", script)
+	if err == nil || !strings.Contains(err.Error(), "-count=1") {
+		t.Errorf("%v\n%s", err, report)
+	}
+}
+
+func TestScanKeepsGoFlagsSetWithGoEnv(t *testing.T) {
+	requireTool(t, "go")
+	goenv := filepath.Join(t.TempDir(), "goenv")
+	set := func(flags string) {
+		if err := os.WriteFile(goenv, []byte("GOFLAGS="+flags+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOENV", goenv)
+	dir := taggedModule(t)
+	set("-exec=sudo")
+	if _, _, err := runScan(t, "--quick", "--at=2031-05-01", "--", "go", "-C", dir, "test", "./..."); err == nil || !strings.Contains(err.Error(), "-exec") {
+		t.Errorf("with -exec: err = %v", err)
+	}
+	set("-tags=special")
+	report, exit, err := runScan(t, "--quick", "--at=2031-05-01", "--", "go", "-C", dir, "test", "./...")
+	if err != nil || exit != 1 || !strings.Contains(report, "TestTagged") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+// waitForPID waits for a program to write its process id to a file. The process is
+// killed when the test ends.
+func waitForPID(t *testing.T, file string) int {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		b, _ := os.ReadFile(file)
+		if s, ok := strings.CutSuffix(string(b), "\n"); ok {
+			pid, err := strconv.Atoi(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) }) //nolint:errcheck // normally gone
+			return pid
+		}
+	}
+	t.Fatalf("nothing wrote %s", file)
+	return 0
+}
+
+func TestScanGoesOnIfTheCommandLeavesAProcessBehind(t *testing.T) {
+	old := scanWaitDelay
+	scanWaitDelay = 100 * time.Millisecond
+	defer func() { scanWaitDelay = old }()
+	pids := filepath.Join(t.TempDir(), "pids")
+	report, exit, err := runScan(t, "--quick", "--at=2031-05-01", "--", "sh", "-c", "sleep 600 & echo $! >>'"+pids+"'")
+	b, _ := os.ReadFile(pids)
+	for _, p := range strings.Fields(string(b)) {
+		if pid, err := strconv.Atoi(p); err == nil {
+			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
+		}
+	}
+	if err != nil || exit != 0 || !strings.Contains(report, "ok     2031-05-01") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+// Only the scan is sent the signal, as timeout and service managers do.
+func TestScanStopsWhatTheCommandStarted(t *testing.T) {
+	requireTool(t, "go")
+	bin := filepath.Join(t.TempDir(), "epochd")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	const wait = `f := os.Getenv("PID_FILE")
+	os.WriteFile(f+".new", []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
+	os.Rename(f+".new", f)
+	time.Sleep(10 * time.Minute)`
+	dir := goModule(t, map[string]string{"slow": ``})
+	test := "package slow\n\nimport (\"os\"; \"strconv\"; \"testing\"; \"time\")\n\nfunc TestSlow(t *testing.T) {\n" + wait + "\n}\n"
+	if err := os.WriteFile(filepath.Join(dir, "slow", "slow_test.go"), []byte(test), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, command := range map[string][]string{
+		"go test":  {"go", "-C", dir, "test", "./..."},
+		"a script": {"sh", "-c", "sleep 600 & echo $! >\"$PID_FILE\"; wait; true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "pid")
+			var out bytes.Buffer
+			scan := exec.Command(bin, append([]string{"scan", "--"}, command...)...)
+			scan.Env = append(os.Environ(), "PID_FILE="+file)
+			scan.Stdout, scan.Stderr = &out, &out
+			if err := scan.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pid := waitForPID(t, file)
+			scan.Process.Signal(syscall.SIGTERM) //nolint:errcheck // seen below
+			if err := scan.Wait(); err == nil || !strings.Contains(out.String(), "interrupted") {
+				t.Errorf("err = %v\n%s", err, out.String())
+			}
+			running := func() bool {
+				_, state := parentAndState(pid)
+				return state != 0 && state != 'Z'
+			}
+			for deadline := time.Now().Add(time.Minute); running(); time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("process %d is still running", pid)
+				}
+			}
+		})
+	}
+}
+
+// epochd run passes a signal on to its command. One that is asked twice may not clean up,
+// so a scan must not ask it as well. Here this test stands in for epochd run, and passes
+// nothing on.
+func TestScanLeavesTheCommandOfARunToIt(t *testing.T) {
+	requireTool(t, "sleep")
+	if file := os.Getenv("STAND_IN_FOR_RUN"); file != "" {
+		signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
+		child := exec.Command("sleep", "600")
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(strconv.Itoa(child.Process.Pid)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		io.Copy(io.Discard, os.Stdin) //nolint:errcheck // until the scan has asked
+		child.Process.Kill()          //nolint:errcheck
+		t.Logf("the command ended with %v", child.Wait())
+		return
+	}
+	file := filepath.Join(t.TempDir(), "pid")
+	run := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	run.Env = append(os.Environ(), "STAND_IN_FOR_RUN="+file)
+	var out bytes.Buffer
+	run.Stdout, run.Stderr = &out, &out
+	stdin, err := run.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitForPID(t, file)
+	if err := stopTree(run.Process, os.Args[0]); err != nil {
+		t.Error(err)
+	}
+	stdin.Close() //nolint:errcheck
+	if err := run.Wait(); err != nil || !strings.Contains(out.String(), "ended with signal: killed") {
+		t.Errorf("%v\n%s", err, out.String())
 	}
 }

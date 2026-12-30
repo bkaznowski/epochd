@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -23,6 +24,10 @@ import (
 
 // scanTailLines is how long an output may be to be shown as it is without --verbose.
 const scanTailLines = 30
+
+// scanWaitDelay is how long a run may take to end after it is told to stop, or, once the
+// command has ended, for what it left behind to close its output; tests shorten it.
+var scanWaitDelay = 10 * time.Second
 
 // scanSelf is the epochd binary a scan starts for each run; tests replace it.
 var scanSelf = os.Executable
@@ -149,10 +154,11 @@ type scanner struct {
 	limit   time.Time // failures that start later do not fail the scan; zero for no limit
 	out     io.Writer // for the report
 
-	goTool bool   // the command is the go tool, so only what it runs is faked
-	dir    string // holds the two below
-	cache  string // a throwaway GOCACHE for whatever runs on the fake clock
-	state  string // where go's test binaries are noted; see scanNote
+	goTool  bool   // the command is the go tool, so only what it runs is faked
+	goFlags string // the user's GOFLAGS, if goTool
+	dir     string // holds the two below
+	cache   string // a throwaway GOCACHE for whatever runs on the fake clock
+	state   string // where go's test binaries are noted; see scanNote
 
 	// Set if go test fails today, to scan the rest. See leaveOut.
 	passing []string            // the package directories to scan
@@ -184,7 +190,11 @@ func (s *scanner) prepare() error {
 		if filepath.Base(s.command[0]) == "go" && !slices.Contains(s.command, "test") && !slices.Contains(s.command, "run") {
 			return errors.New("of the go commands, only go test and go run can be scanned")
 		}
-		for _, a := range append(strings.Fields(os.Getenv("GOFLAGS")), s.command...) {
+		var err error
+		if s.goFlags, err = goFlags(s.command[0]); err != nil {
+			return err
+		}
+		for _, a := range append(strings.Fields(s.goFlags), s.command...) {
 			if a = strings.Trim(a, `"'`); strings.HasPrefix(a, "-exec") || strings.HasPrefix(a, "--exec") {
 				return errors.New("scan uses go's -exec flag itself, so it cannot be combined with another one")
 			}
@@ -212,6 +222,23 @@ func (s *scanner) prepare() error {
 		}
 	}
 	return nil
+}
+
+// goFlags returns the GOFLAGS that command, go or gotestsum, uses. It asks go, as they may
+// be set with go env -w, and those are ignored once a scan sets the variable.
+func goFlags(command string) (string, error) {
+	if filepath.Base(command) != "go" {
+		command = "go"
+	}
+	out, err := exec.Command(command, "env", "GOFLAGS").Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(exit.Stderr))
+		}
+		return "", fmt.Errorf("cannot read GOFLAGS: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // checkGradle refuses a gradle command that would pass at any date: by default, gradle
@@ -246,20 +273,27 @@ func (s *scanner) commandAt(ctx context.Context, t time.Time) *exec.Cmd {
 	// Say that the cache was cleaned at t. Otherwise the first go to run there cleans it,
 	// and deletes what others running at the same time have just written.
 	os.WriteFile(filepath.Join(s.cache, "trim.txt"), strconv.AppendInt(nil, t.Unix(), 10), 0o600) //nolint:errcheck // at worst it is cleaned
+	// Say that every test result there has expired, as go clean -testcache does. Otherwise a
+	// go test in a script passes at each date because it passed at the one before. This way
+	// works whatever flags the script sets.
+	os.WriteFile(filepath.Join(s.cache, "testexpire.txt"), fmt.Appendln(nil, math.MaxInt64), 0o600) //nolint:errcheck // cachedTest notices
 	var cmd *exec.Cmd
 	if s.goTool {
 		cmd = exec.CommandContext(ctx, s.command[0], s.command[1:]...)
-		flags := strings.TrimSpace(os.Getenv("GOFLAGS") + fmt.Sprintf(` -count=1 '-exec=env "GOCACHE=%s" "%s" run --quiet --track --time=%s --'`, s.cache, s.self, stamp))
+		flags := strings.TrimSpace(s.goFlags + fmt.Sprintf(` -count=1 '-exec=env "GOCACHE=%s" "%s" run --quiet --track --time=%s --'`, s.cache, s.self, stamp))
 		cmd.Env = append(os.Environ(), "GOFLAGS="+flags, scanStateEnv+"="+s.state)
 	} else {
 		args := append([]string{"run", "--quiet", "--track", "--time=" + stamp, "--"}, s.command...)
 		cmd = exec.CommandContext(ctx, s.self, args...)
 		cmd.Env = append(os.Environ(), "GOCACHE="+s.cache)
 	}
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = 10 * time.Second
+	cmd.Cancel = func() error { return stopTree(cmd.Process, s.self) }
+	cmd.WaitDelay = scanWaitDelay
 	return cmd
 }
+
+// cachedTest matches the line of a package that go test did not run, as it passed before.
+var cachedTest = regexp.MustCompile(`(?m)^ok  \t\S+\t\(cached\)`)
 
 // try runs cmd and reports whether it succeeded, and what it printed. err is set
 // only if it could not be run at all, or the scan was interrupted.
@@ -274,9 +308,16 @@ func (s *scanner) try(ctx context.Context, cmd *exec.Cmd) (ok bool, output strin
 	if ctx.Err() != nil {
 		return false, "", errors.New("interrupted")
 	}
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		runErr = nil // it succeeded, but left something running that holds its output
+	}
 	var exit *exec.ExitError
 	if runErr != nil && !errors.As(runErr, &exit) {
 		return false, "", runErr
+	}
+	if cachedTest.Match(buf.Bytes()) {
+		return false, "", errors.New("go test reused an earlier pass, so a scan would find nothing. " +
+			"This happens if the command sets its own GOCACHE. Add -count=1 to its go test")
 	}
 	return runErr == nil, buf.String(), nil
 }
