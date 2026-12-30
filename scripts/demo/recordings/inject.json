@@ -1,0 +1,77 @@
+[
+ {
+  "cmd": "python3 clock.py",
+  "events": [
+   [
+    0.014,
+    "Wed 30 December 2026  11:07:17\n"
+   ],
+   [
+    1.015,
+    "Wed 30 December 2026  11:07:18\n"
+   ],
+   [
+    2.015,
+    "Wed 30 December 2026  11:07:19\n"
+   ],
+   [
+    3.015,
+    "Wed 30 December 2026  11:07:20\n"
+   ],
+   [
+    4.017,
+    "Wed 30 December 2026  11:07:21\n"
+   ],
+   [
+    5.02,
+    "Tue 01 January 2030  00:00:00\n"
+   ],
+   [
+    6.017,
+    "Tue 01 January 2030  00:00:01\n"
+   ],
+   [
+    7.017,
+    "Tue 01 January 2030  00:00:02\n"
+   ],
+   [
+    8.018,
+    "Tue 01 January 2030  00:00:03\n"
+   ],
+   [
+    9.018,
+    "Tue 01 January 2030  00:00:04\n"
+   ],
+   [
+    10.018,
+    "Tue 01 January 2030  00:00:05\n"
+   ],
+   [
+    11.018,
+    "Wed 30 December 2026  11:07:28\n"
+   ],
+   [
+    12.018,
+    "Wed 30 December 2026  11:07:29\n"
+   ],
+   [
+    13.019,
+    "Wed 30 December 2026  11:07:30\n"
+   ]
+  ],
+  "side": [
+   {
+    "cmd": "epochd inject --pid=696 --time=2030-01-01T00:00:00Z",
+    "at": 4.605,
+    "done": 4.614,
+    "out": "pid 696: clock set to 2030-01-01T00:00:00Z (advancing, state=0x7fe40cd853a0)\n"
+   },
+   {
+    "cmd": "epochd reset --pid=696",
+    "at": 10.603,
+    "done": 10.611,
+    "out": "pid 696: clock reset to real time (state=0x7fe40cd853a0)\n"
+   }
+  ]
+ }
+]

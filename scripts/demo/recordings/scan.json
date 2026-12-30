@@ -1,0 +1,44 @@
+[
+ {
+  "cmd": "epochd scan -- go test ./near",
+  "events": [
+   [
+    0.02,
+    "       today           "
+   ],
+   [
+    0.306,
+    "works\n"
+   ],
+   [
+    0.526,
+    "ok     month-end       2026-12-31 12:00  the 31st of a month (0.2s)\n"
+   ],
+   [
+    0.715,
+    "ok     new-year-eve    2026-12-31 23:59  5 seconds before the new year (0.2s)\n"
+   ],
+   [
+    0.887,
+    "ok     new-year        2027-01-01 12:00  1 January (0.2s)\n"
+   ],
+   [
+    1.097,
+    "ok     leap-day        2028-02-29 12:00  29 February (0.2s)\n"
+   ],
+   [
+    1.266,
+    "ok     in-1-year       2027-12-31 11:07  certificates and other test data expire (0.2s)\n"
+   ],
+   [
+    1.826,
+    "FAIL   year-2038       2038-01-20 12:00  past the limit of 32-bit time (0.6s)\n       | --- FAIL: TestNear (0.00s)\n       |     near_test.go:10: the sample certificate expired on 14 March 2028\n       | FAIL\n       | FAIL\texample.com/time-bombs/near\t0.019s\n       | FAIL\n\nLooking for the day it starts to fail:\n  year-2038       "
+   ],
+   [
+    4.538,
+    "works at 2028-03-13 12:00, fails at 2028-03-14 12:00\n                    in ./near\n\nFailed at 1 of 6 dates.\n\nTime bombs, by the day they start to fail:\n\n  Fails from 14 March 2028, in 14 months\n    ./near\n      TestNear\n        near_test.go:10: the sample certificate expired on 14 March 2028\n"
+   ]
+  ],
+  "side": []
+ }
+]

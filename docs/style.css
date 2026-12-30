@@ -53,6 +53,10 @@ tr:last-child td{border-bottom:0}
 .note p{margin:.25rem 0 0}
 .note.warn{border-left-color:var(--warn);background:var(--warn-bg)}
 
+figure{margin:1.25rem 0}
+video{display:block;width:100%;height:auto;border-radius:12px;background:#15131f}
+figcaption{margin-top:.5rem;font-size:.9rem;color:var(--muted)}
+
 .hero{display:grid;grid-template-columns:1.1fr 1fr;gap:3rem;align-items:center;max-width:1120px;margin:0 auto;padding:4rem 1.5rem 2rem}
 .hero>*{min-width:0}
 .hero h1{font-size:clamp(2rem,4.2vw,3.1rem)}
