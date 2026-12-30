@@ -54,7 +54,9 @@ tr:last-child td{border-bottom:0}
 .note.warn{border-left-color:var(--warn);background:var(--warn-bg)}
 
 figure{margin:1.25rem 0}
-video{display:block;width:100%;height:auto;border-radius:12px;background:#15131f}
+video{width:100%;height:auto;border-radius:12px;background:#15131f}
+video.wide{display:block}video.narrow{display:none}
+@media (max-width:640px){video.wide{display:none}video.narrow{display:block}}
 figcaption{margin-top:.5rem;font-size:.9rem;color:var(--muted)}
 
 .hero{display:grid;grid-template-columns:1.1fr 1fr;gap:3rem;align-items:center;max-width:1120px;margin:0 auto;padding:4rem 1.5rem 2rem}
