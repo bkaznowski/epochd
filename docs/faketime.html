@@ -59,6 +59,7 @@
 <div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>SetTime(t)</code></td><td>Advancing clock starting at <code>t</code></td></tr><tr><td><code>Freeze(t)</code></td><td>Clock pinned at <code>t</code></td></tr><tr><td><code>Advance(d)</code></td><td>Moves the clock by <code>d</code>, which may be negative. A frozen clock stays frozen</td></tr><tr><td><code>Reset()</code></td><td>Back to the real clock</td></tr><tr><td><code>EffectiveTime()</code>, <code>IsFrozen()</code></td><td>What the programs currently read</td></tr></tbody></table></div>
 <p>To have a program start with its clock frozen, call <code>Freeze</code> before <code>Start</code>.</p>
 <p>To change a program that is already running, use <code>s.Attach(pid)</code> instead of <code>s.Start(cmd)</code>. It needs <a href="#permissions">more permissions</a>. When the test ends, the program goes back to the real clock and keeps running.</p>
+<p>Use <code>s.Start(cmd)</code> for a program that your test starts itself. If a goroutine of your test is in <code>cmd.Wait()</code> for the program, <code>s.Attach</code> does not work.</p>
 
 <h2 id="session">Several processes, one clock</h2>
 <p>A <code>Session</code> keeps a group of processes on the same time. <code>NewTestSession</code>, used above, makes one that belongs to a test, with tracking on, and cleans up after it. Outside a test, or to share a session between tests, use <code>NewSession</code>:</p>

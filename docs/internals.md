@@ -119,10 +119,10 @@ the second one changes, the return address is signed either way. After `paciasp`
 goes to a short piece of code in the trampoline page that takes the signature off
 (`pageCode` in `arch_arm64.go`).
 
-On x86-64, taking the hook out is safe in the same way. Putting it in while a thread is in a
-handler that returns to the middle of the overwritten bytes is not, and cannot be detected
-from outside. It needs a signal to arrive within the first instructions of the function, in
-a process that is already running.
+On x86-64, taking the hook out is safe in the same way. Putting it in is not safe while a
+thread is in a handler that returns to the middle of the overwritten bytes. The kernel saves
+the return address on the handler's stack, so epochd looks for one there first, and lets the
+process go on for a moment if it finds one (`seizeToPatch`).
 
 ## The trampoline
 

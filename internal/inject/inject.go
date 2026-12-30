@@ -180,19 +180,15 @@ func InjectFrozenKeepTracer(pid int, target time.Time) (*Handle, *procmem.Tracer
 // when finished.
 func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64, everyThread bool) (*Handle, *procmem.Tracer, []int, error) {
 	tr := procmem.NewTracer()
-	if err := tr.Seize(pid); err != nil {
+	info, err := seizeToPatch(tr, pid)
+	if err != nil {
 		tr.Close()
-		return nil, nil, nil, fmt.Errorf("inject: Seize pid %d: %w", pid, err)
+		return nil, nil, nil, err
 	}
 	fail := func(err error) (*Handle, *procmem.Tracer, []int, error) {
 		tr.Detach() //nolint:errcheck
 		tr.Close()
 		return nil, nil, nil, err
-	}
-	// Read maps while the process is ptrace-stopped — address space is stable.
-	info, err := vdso.Locate(pid)
-	if err != nil {
-		return fail(fmt.Errorf("inject: vdso.Locate: %w", err))
 	}
 	h, err := injectWithTracer(tr, pid, info, sec, nsec, mask)
 	if err != nil {
@@ -420,6 +416,47 @@ func injectFollowChild(cmd *exec.Cmd, sec, nsec int64, mask uint64) (h *Handle, 
 	return injectWithTracer(tr, pid, info, sec, nsec, mask)
 }
 
+// How often, and how long apart, seizeToPatch lets a process go on.
+const (
+	handlerRetries = 50
+	handlerWait    = 2 * time.Millisecond
+)
+
+// seizeToPatch stops every thread of pid, and finds its vDSO.
+//
+// If a thread is in a signal handler that goes back to the middle of the bytes that a hook
+// is about to replace, it lets the process go on until the handler has ended. The thread
+// would otherwise run whatever instruction those bytes make up, and crash. It does so for a
+// limited time only: a handler need not end, and what looks like one can be left over from
+// an earlier one.
+func seizeToPatch(tr *procmem.Tracer, pid int) (*vdso.VDSOInfo, error) {
+	for try := 0; ; try++ {
+		if err := tr.Seize(pid); err != nil {
+			return nil, fmt.Errorf("inject: Seize pid %d: %w", pid, err)
+		}
+		// Read while the process is stopped, so that its address space is stable.
+		info, err := vdso.Locate(pid)
+		if err != nil {
+			tr.Detach() //nolint:errcheck
+			return nil, fmt.Errorf("inject: vdso.Locate: %w", err)
+		}
+		if _, hooked := existingTrampoline(pid, info); hooked || try == handlerRetries {
+			return info, nil
+		}
+		var middle []procmem.AddrRange
+		for _, hook := range hooksFor(info) {
+			middle = append(middle, procmem.AddrRange{Start: hook.addr + 1, End: hook.addr + hookLen})
+		}
+		if returns, err := tr.HandlerReturnsInto(middle...); err != nil || !returns {
+			return info, nil
+		}
+		if err := tr.Detach(); err != nil {
+			return nil, fmt.Errorf("inject: waiting for a signal handler of pid %d: %w", pid, err)
+		}
+		time.Sleep(handlerWait)
+	}
+}
+
 // injectCore attaches to pid, writes the trampoline with the given state values,
 // patches the vDSO, and detaches. InjectAtTime and InjectFrozen are the preferred callers.
 // vDSO maps are read after SEIZE+INTERRUPT (process stopped) to avoid a race where
@@ -430,14 +467,11 @@ func injectCore(pid int, sec, nsec int64, mask uint64) (*Handle, error) {
 	tr := procmem.NewTracer()
 	tr.LeaveExit = true // the target can be a child that this program waits for
 	defer tr.Close()
-	if err := tr.Seize(pid); err != nil {
-		return nil, fmt.Errorf("inject: Seize pid %d: %w", pid, err)
+	info, err := seizeToPatch(tr, pid)
+	if err != nil {
+		return nil, err
 	}
 	defer tr.Detach() //nolint:errcheck // runs before tr.Close: LIFO
-	info, err := vdso.Locate(pid)
-	if err != nil {
-		return nil, fmt.Errorf("inject: vdso.Locate: %w", err)
-	}
 	return injectWithTracer(tr, pid, info, sec, nsec, mask)
 }
 
