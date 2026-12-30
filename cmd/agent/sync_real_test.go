@@ -43,6 +43,13 @@ func (groupInjector) pids(id string) ([]int, error) {
 	return out, nil
 }
 
+func (g groupInjector) scan() (func(string) ([]int, error), error) { return g.pids, nil }
+
+func (groupInjector) holds(id string, pid int) bool {
+	g, err := syscall.Getpgid(pid)
+	return err == nil && strconv.Itoa(g) == id
+}
+
 // A program the container exec's after the timeshift was applied must end up on
 // the fake clock without anyone updating the timeshift.
 func TestSyncFakesAProgramStartedLater(t *testing.T) {
