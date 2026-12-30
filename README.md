@@ -180,6 +180,7 @@ where `latest` is the newest release.
 - [Alternatives](https://bkaznowski.github.io/epochd/alternatives.html): when to use something else.
 - [How it works](https://bkaznowski.github.io/epochd/how-it-works.html) ([contributor detail](docs/internals.md))
 - [Contributing](CONTRIBUTING.md): building and testing.
+- [Security](SECURITY.md): how to report a vulnerability privately.
 
 ## Supported Go versions
 

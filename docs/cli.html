@@ -80,6 +80,12 @@ epochd scan --junitxml=scan.xml -- go test ./...</code></pre>
 TZ=America/Los_Angeles go test -count=1 ./...
 TZ=Asia/Kathmandu go test -count=1 ./...     # not a whole number of hours from UTC</code></pre>
 <p>With Go, keep <code>-count=1</code>: without it, <code>go test</code> can repeat a pass from another zone.</p>
+<p><code>TZ</code> does not reach everything, so a pass can mean that part of your setup never changed zone:</p>
+<ul>
+<li><strong>PostgreSQL</strong> takes its zone from <code>TZ</code> only when <code>initdb</code> creates the data, not when the server starts. For data that already exists, set it for the connection: add <code>timezone=Asia/Kathmandu</code> to the connection string in Go, or set <code>PGTZ</code> for <code>psql</code>.</li>
+<li><strong>Containers</strong> that your tests start need <code>TZ</code> passed to them, and services that were already running keep their zone.</li>
+<li><strong>A zone that cannot be found</strong> usually means UTC, with no error. Check the spelling, and in a small image that the time zone files (<code>tzdata</code>) are there.</li>
+</ul>
 
 <h3 id="languages">Other languages</h3>
 <p><code>scan</code> takes any command that exits with an error when a test fails. These find a planted time bomb, to the day:</p>
@@ -144,7 +150,7 @@ epochd delete &lt;id&gt;</code></pre>
 <p><code>doctor</code> reports whether this machine, user and container can fake a clock, and what to change if not. Include its output in bug reports.</p>
 <pre><code class="sh">epochd doctor</code></pre>
 
-<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a></footer>
+<footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/SECURITY.md">Security</a></footer>
 </main>
 </div>
 <script src="site.js"></script>
