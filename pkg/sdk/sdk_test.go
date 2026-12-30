@@ -85,11 +85,14 @@ func (fs *fakeServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := &api.TimeshiftResponse{
-		ID:        "test-id-1234",
-		Namespace: req.Namespace,
-		Time:      req.Time,
-		Frozen:    req.Freeze,
-		AppliedTo: []string{"pod-a/main"},
+		ID:            "test-id-1234",
+		Name:          req.Name,
+		Namespace:     req.Namespace,
+		LabelSelector: req.LabelSelector,
+		Time:          req.Time,
+		Frozen:        req.Freeze,
+		CreatedAt:     "2026-12-30T09:00:00Z",
+		AppliedTo:     []string{"pod-a/main"},
 	}
 	if req.TTL != "" {
 		ttl, _ := time.ParseDuration(req.TTL)
@@ -735,6 +738,9 @@ func TestWithTimeTRunsFn(t *testing.T) {
 				if ts.ID == "" {
 					t.Error("expected non-empty ID inside WithTimeT")
 				}
+				if !strings.HasPrefix(ts.Name, "testwithtimetrunsfn-inner-") {
+					t.Errorf("name = %q, want one made from the test's", ts.Name)
+				}
 			},
 		)
 	})
@@ -911,5 +917,28 @@ func TestDeleteIgnoresTheBody(t *testing.T) {
 	defer srv.Close()
 	if err := sdk.NewClient(srv.URL).DeleteTimeshift(context.Background(), "x"); err != nil {
 		t.Errorf("DeleteTimeshift = %v, want nil", err)
+	}
+}
+
+func TestCreateWithAName(t *testing.T) {
+	client, fake := startFake(t)
+	target := time.Date(2030, 12, 31, 0, 0, 0, 0, time.UTC)
+	ts, err := client.Create(context.Background(), sdk.CreateOptions{
+		Name: "year-end", Namespace: "shop", LabelSelector: "app=billing", Time: target, TTL: time.Hour, Freeze: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	if ts.Name != "year-end" || ts.Namespace != "shop" || ts.LabelSelector != "app=billing" || !ts.Time.Equal(target) ||
+		!ts.Frozen || ts.ExpiresAt.IsZero() || !ts.CreatedAt.Equal(created) {
+		t.Errorf("created %+v", ts)
+	}
+
+	// A controller from before names sends none of the new fields.
+	fake.stored.Name, fake.stored.LabelSelector, fake.stored.CreatedAt = "", "", ""
+	ts, err = client.GetTimeshift(context.Background(), ts.ID)
+	if err != nil || ts.Name != "" || !ts.CreatedAt.IsZero() {
+		t.Errorf("from an old controller: %+v, %v", ts, err)
 	}
 }

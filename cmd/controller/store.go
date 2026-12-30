@@ -40,6 +40,7 @@ type storedHandle struct {
 // storedTimeshift is the JSON-serialisable form of timeshift.
 type storedTimeshift struct {
 	ID            string         `json:"id"`
+	Name          string         `json:"name,omitempty"`
 	Namespace     string         `json:"namespace"`
 	LabelSelector string         `json:"labelSelector"`
 	Offset        int64          `json:"offset"`             // nanoseconds; advancing: fake_time = now + offset
@@ -68,6 +69,7 @@ func (s *store) encode(timeshifts map[string]*timeshift) ([]byte, error) {
 		}
 		stored = append(stored, storedTimeshift{
 			ID:            ts.id,
+			Name:          ts.name,
 			Namespace:     ts.namespace,
 			LabelSelector: ts.labelSelector,
 			Offset:        int64(ts.offset),
@@ -150,6 +152,7 @@ func (s *store) load(ctx context.Context) (map[string]*timeshift, error) {
 		}
 		ts := newTimeshift()
 		ts.id = st.ID
+		ts.name = st.Name
 		ts.namespace = st.Namespace
 		ts.labelSelector = st.LabelSelector
 		ts.offset = time.Duration(st.Offset)

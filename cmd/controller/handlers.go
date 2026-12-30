@@ -109,6 +109,12 @@ func (c *controller) handleCreateTimeshift(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "labelSelector is required")
 		return
 	}
+	if req.Name != "" {
+		if err := checkName(req.Name); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	target, err := time.Parse(time.RFC3339, req.Time)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "time must be RFC3339: "+err.Error())
@@ -128,7 +134,7 @@ func (c *controller) handleCreateTimeshift(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	s, err := c.createTimeshift(r.Context(), req.Namespace, req.LabelSelector, target, ttl, req.Freeze)
+	s, err := c.createTimeshift(r.Context(), req.Name, req.Namespace, req.LabelSelector, target, ttl, req.Freeze)
 	if err != nil {
 		if isNotFound(err) {
 			writeError(w, http.StatusNotFound, err.Error())
@@ -266,6 +272,7 @@ func (c *controller) handleTimeshiftStatus(w http.ResponseWriter, r *http.Reques
 
 	writeJSON(w, http.StatusOK, api.TimeshiftStatusResponse{
 		ID:         s.id,
+		Name:       s.name,
 		Namespace:  s.namespace,
 		Containers: entries,
 	})
@@ -333,7 +340,8 @@ func isNotFound(err error) bool {
 
 func isConflict(err error) bool {
 	var ce *conflictError
-	return errors.As(err, &ce)
+	var nt *nameTakenError
+	return errors.As(err, &ce) || errors.As(err, &nt)
 }
 
 // maxShift bounds how far from now an advancing timeshift may be. The registry

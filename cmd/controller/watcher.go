@@ -236,6 +236,7 @@ func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod
 	c.log.Info("pod watcher re-injected pod",
 		"pod", pod.Namespace+"/"+pod.Name,
 		"timeshift_id", shortID(s.id),
+		"timeshift_name", s.name,
 		"containers", len(newHandles))
 }
 
@@ -285,7 +286,7 @@ func (c *controller) handlePodDeleted(ctx context.Context, ns, name string) {
 			c.discard(ctx, h)
 		}
 		c.log.Info("pod watcher dropped a deleted pod",
-			"pod", ns+"/"+name, "timeshift_id", shortID(s.id), "containers", len(gone))
+			"pod", ns+"/"+name, "timeshift_id", shortID(s.id), "timeshift_name", s.name, "containers", len(gone))
 	}
 }
 

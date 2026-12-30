@@ -6,6 +6,11 @@ package api
 
 // CreateTimeshiftRequest is the body of POST /timeshifts.
 type CreateTimeshiftRequest struct {
+	// Name is optional. It says what the timeshift is for, and works in place of
+	// the ID in every other request. It must be a lowercase DNS label, like the
+	// name of a Kubernetes service, and unique among the active timeshifts of all
+	// namespaces.
+	Name          string `json:"name,omitempty"`
 	Namespace     string `json:"namespace"`
 	LabelSelector string `json:"labelSelector"`
 	Time          string `json:"time"`             // RFC3339 absolute timestamp
@@ -13,7 +18,8 @@ type CreateTimeshiftRequest struct {
 	Freeze        bool   `json:"freeze,omitempty"` // if true, clock does not advance past target
 }
 
-// UpdateTimeshiftRequest is the body of PATCH /timeshifts/{id}.
+// UpdateTimeshiftRequest is the body of PATCH /timeshifts/{id}. As in every
+// other path, {id} is the ID or the name.
 // Provide either Time (absolute) or Duration (relative advance); not both.
 //
 // Time sets the clock to an absolute instant, and Freeze chooses the mode: true
@@ -32,12 +38,15 @@ type UpdateTimeshiftRequest struct {
 
 // TimeshiftResponse is returned by POST /timeshifts, GET /timeshifts/{id}, and PATCH /timeshifts/{id}.
 type TimeshiftResponse struct {
-	ID        string   `json:"id"`
-	Namespace string   `json:"namespace"`
-	Time      string   `json:"time"`                // RFC3339
-	Frozen    bool     `json:"frozen,omitempty"`    // true when clock is frozen at Time
-	ExpiresAt string   `json:"expiresAt,omitempty"` // RFC3339; absent when no TTL was set
-	AppliedTo []string `json:"appliedTo"`           // "pod-name/container-name", sorted
+	ID            string   `json:"id"`
+	Name          string   `json:"name,omitempty"` // absent when none was given
+	Namespace     string   `json:"namespace"`
+	LabelSelector string   `json:"labelSelector"`
+	Time          string   `json:"time"`                // RFC3339
+	Frozen        bool     `json:"frozen,omitempty"`    // true when clock is frozen at Time
+	CreatedAt     string   `json:"createdAt"`           // RFC3339, on the real clock
+	ExpiresAt     string   `json:"expiresAt,omitempty"` // RFC3339; absent when no TTL was set
+	AppliedTo     []string `json:"appliedTo"`           // "pod-name/container-name", sorted
 
 	// Warnings lists containers an update did not reach, as
 	// "pod-name/container-name: reason". It is set only when some containers took
@@ -87,6 +96,7 @@ type ContainerStatusEntry struct {
 // TimeshiftStatusResponse is returned by GET /timeshifts/{id}/status.
 type TimeshiftStatusResponse struct {
 	ID         string                 `json:"id"`
+	Name       string                 `json:"name,omitempty"`
 	Namespace  string                 `json:"namespace"`
 	Containers []ContainerStatusEntry `json:"containers"`
 }

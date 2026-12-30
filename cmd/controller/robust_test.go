@@ -75,7 +75,7 @@ func do(t *testing.T, ctrl *controller, method, path, body string) *httptest.Res
 
 func mustCreate(t *testing.T, ctrl *controller, selector string, freeze bool) *timeshift {
 	t.Helper()
-	s, err := ctrl.createTimeshift(context.Background(), "default", selector, time.Now().Add(24*time.Hour), 0, freeze)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", selector, time.Now().Add(24*time.Hour), 0, freeze)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestDeleteKeepsTheTimeshiftWhenAContainerCannotBeReset(t *testing.T) {
 // fails must stay and be retried, not vanish with its container still faked.
 func TestSweepRetriesAnExpiredTimeshiftWhoseResetFails(t *testing.T) {
 	ctrl, pool, _ := newestController(t, podOf("web-1", "web", "main=aaaaaaaa1111"))
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), time.Minute, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), time.Minute, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,12 +412,12 @@ func TestConcurrentCreatesCannotClaimTheSameContainer(t *testing.T) {
 
 	first := make(chan error, 1)
 	go func() {
-		_, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), 0, false)
+		_, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), 0, false)
 		first <- err
 	}()
 	<-entered
 
-	_, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), 0, false)
+	_, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), 0, false)
 	var conflict *conflictError
 	if !errors.As(err, &conflict) {
 		t.Errorf("a second create while the first is injecting = %v, want a conflict", err)
@@ -444,11 +444,11 @@ func TestFailedCreateReleasesItsReservation(t *testing.T) {
 	pool.injectFn = func(context.Context, string, string, time.Time, bool) (string, error) {
 		return "", errors.New("agent down")
 	}
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), 0, false); err == nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), 0, false); err == nil {
 		t.Fatal("expected the create to fail")
 	}
 	pool.injectFn = nil
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), 0, false); err != nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), 0, false); err != nil {
 		t.Errorf("retrying after a failed create: %v (the reservation was never released)", err)
 	}
 }
@@ -469,7 +469,7 @@ func TestCreateUndoesItsInjectionsWhenTheCallerGivesUp(t *testing.T) {
 	pool.resetFn = func(context.Context, string, string) error { resets.Add(1); return nil }
 	pool.releaseFn = func(context.Context, string, string) error { releases.Add(1); return nil }
 
-	_, err := ctrl.createTimeshift(ctx, "default", "app=web", time.Now().Add(time.Hour), 0, false)
+	_, err := ctrl.createTimeshift(ctx, "", "default", "app=web", time.Now().Add(time.Hour), 0, false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("createTimeshift = %v, want context.Canceled", err)
 	}
@@ -535,7 +535,7 @@ func TestDeleteWaitsForAnUpdateInFlight(t *testing.T) {
 
 func TestSweepLeavesATimeshiftAloneWhileAnOperationIsInFlight(t *testing.T) {
 	ctrl, pool, _ := newestController(t, podOf("web-1", "web", "main=aaaaaaaa1111"))
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), time.Minute, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), time.Minute, false)
 	if err != nil {
 		t.Fatal(err)
 	}

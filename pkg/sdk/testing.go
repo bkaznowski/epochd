@@ -2,7 +2,9 @@ package sdk
 
 import (
 	"context"
+	"crypto/rand"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -10,6 +12,9 @@ import (
 // WithTimeT is a test helper version of WithTime. It registers cleanup via
 // t.Cleanup so the timeshift is deleted even if the test panics, and calls
 // t.Fatalf on create or delete failure rather than returning an error.
+//
+// The timeshift is named after the test, with a few random characters, so that
+// `epochd list` shows where one that was left behind came from.
 //
 // The test is skipped automatically when the EPOCHD_URL environment variable
 // is not set, making it safe to include in regular unit test runs where no
@@ -38,7 +43,9 @@ func WithTimeT(
 		t.Fatal("sdk: WithTimeT requires a positive ttl")
 	}
 
-	ts, err := c.CreateTimeshift(context.Background(), ns, labelSelector, target, ttl)
+	ts, err := c.Create(context.Background(), CreateOptions{
+		Name: nameForTest(t.Name()), Namespace: ns, LabelSelector: labelSelector, Time: target, TTL: ttl,
+	})
 	if err != nil {
 		t.Fatalf("sdk: WithTimeT create: %v", err)
 	}
@@ -50,4 +57,27 @@ func WithTimeT(
 	})
 
 	fn(t, ts)
+}
+
+// nameForTest turns the name of a test into a valid timeshift name. The random
+// end keeps two runs of the same test apart.
+func nameForTest(test string) string {
+	const maxLen, randLen = 63, 6
+	var b strings.Builder
+	for _, r := range strings.ToLower(test) {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else if s := b.String(); s != "" && s[len(s)-1] != '-' {
+			b.WriteByte('-')
+		}
+	}
+	name := b.String()
+	if limit := maxLen - randLen - 1; len(name) > limit {
+		name = name[:limit]
+	}
+	name = strings.TrimRight(name, "-")
+	if name == "" {
+		name = "test"
+	}
+	return name + "-" + strings.ToLower(rand.Text()[:randLen])
 }

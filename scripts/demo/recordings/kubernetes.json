@@ -3,120 +3,168 @@
   "cmd": "kubectl logs -f -l app=shop --prefix --tail=1",
   "events": [
    [
-    0.083,
-    "[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:39\n"
+    0.065,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:23\n[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:23\n"
    ],
    [
-    0.084,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:39\n"
+    0.073,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:24\n"
    ],
    [
-    0.263,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:40\n[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:40\n"
+    0.075,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:24\n"
    ],
    [
-    1.261,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:41\n"
+    1.074,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:25\n"
    ],
    [
-    1.261,
-    "[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:41\n"
+    1.075,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:25\n"
    ],
    [
-    2.261,
-    "[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:42\n"
+    2.074,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:26\n"
    ],
    [
-    2.261,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:42\n"
+    2.076,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:26"
    ],
    [
-    3.261,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:43\n"
-   ],
-   [
-    3.262,
-    "[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:43\n"
-   ],
-   [
-    4.262,
-    "[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:44\n[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:44\n"
-   ],
-   [
-    5.262,
-    "[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:00\n[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:00\n"
-   ],
-   [
-    6.262,
-    "[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:01\n[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:01\n"
-   ],
-   [
-    7.262,
-    "[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:02\n[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:02\n"
-   ],
-   [
-    8.262,
-    "[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:03\n"
-   ],
-   [
-    8.262,
-    "[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:03\n"
-   ],
-   [
-    9.263,
-    "[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:04\n[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:04\n"
-   ],
-   [
-    10.263,
-    "[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:05\n[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:05\n"
-   ],
-   [
-    11.264,
-    "[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:06\n[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:06"
-   ],
-   [
-    11.264,
+    2.076,
     "\n"
    ],
    [
-    12.264,
-    "[pod/shop-585dbf886c-d79lc/python] Tue 01 January 2030  00:00:07\n[pod/shop-585dbf886c-s74pb/python] Tue 01 January 2030  00:00:07\n"
+    3.074,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:27\n"
    ],
    [
-    13.264,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:53\n[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:53\n"
+    3.076,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:27\n"
    ],
    [
-    14.264,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:54\n[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:54\n"
+    4.075,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:28\n"
    ],
    [
-    15.264,
-    "[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:55\n[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:55\n"
+    4.076,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:28\n"
    ],
    [
-    16.265,
-    "[pod/shop-585dbf886c-s74pb/python] Wed 30 December 2026  11:07:56\n[pod/shop-585dbf886c-d79lc/python] Wed 30 December 2026  11:07:56\n"
+    5.075,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:29\n"
+   ],
+   [
+    5.076,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:29\n"
+   ],
+   [
+    6.075,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:00\n"
+   ],
+   [
+    6.076,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:00\n"
+   ],
+   [
+    7.075,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:01\n"
+   ],
+   [
+    7.076,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:01\n"
+   ],
+   [
+    8.076,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:02\n"
+   ],
+   [
+    8.077,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:02\n"
+   ],
+   [
+    9.076,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:03\n"
+   ],
+   [
+    9.077,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:03\n"
+   ],
+   [
+    10.076,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:04\n"
+   ],
+   [
+    10.077,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:04\n"
+   ],
+   [
+    11.076,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:05\n"
+   ],
+   [
+    11.078,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:05\n"
+   ],
+   [
+    12.077,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:06\n"
+   ],
+   [
+    12.078,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:06\n"
+   ],
+   [
+    13.077,
+    "[pod/shop-585dbf886c-n8v2c/python] Tue 01 January 2030  00:00:07\n"
+   ],
+   [
+    13.078,
+    "[pod/shop-585dbf886c-mhwkc/python] Tue 01 January 2030  00:00:07\n"
+   ],
+   [
+    14.078,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:38\n"
+   ],
+   [
+    14.078,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:38\n"
+   ],
+   [
+    15.078,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:39\n"
+   ],
+   [
+    15.078,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:39\n"
+   ],
+   [
+    16.078,
+    "[pod/shop-585dbf886c-n8v2c/python] Wed 30 December 2026  16:46:40\n"
+   ],
+   [
+    16.079,
+    "[pod/shop-585dbf886c-mhwkc/python] Wed 30 December 2026  16:46:40\n"
    ]
   ],
   "side": [
    {
-    "cmd": "epochd create --namespace=default --selector=app=shop --time=2030-01-01T00:00:00Z",
-    "at": 5.211,
-    "done": 5.242,
-    "out": "created timeshift 0ec5a06d4fbdc8eb8a4839163e301226\n  namespace:  default\n  time:       2030-01-01T00:00:00Z\n  applied to: shop-585dbf886c-d79lc/python, shop-585dbf886c-s74pb/python\n"
+    "cmd": "epochd create --name=new-year --namespace=default --selector=app=shop --time=2030-01-01T00:00:00Z",
+    "at": 5.217,
+    "done": 5.248,
+    "out": "created timeshift 58e23ccfaa962142f840e7cc3ddc4434\n  name:       new-year\n  namespace:  default\n  selector:   app=shop\n  time:       2030-01-01T00:00:00Z\n  created at: 2026-12-30T16:46:29Z\n  applied to: shop-585dbf886c-mhwkc/python, shop-585dbf886c-n8v2c/python\n"
    },
    {
     "cmd": "kubectl get pods",
-    "at": 8.605,
-    "done": 8.654,
-    "out": "NAME                    READY   STATUS    RESTARTS   AGE\nshop-585dbf886c-d79lc   1/1     Running   0          32s\nshop-585dbf886c-s74pb   1/1     Running   0          32s\n"
+    "at": 8.601,
+    "done": 8.664,
+    "out": "NAME                    READY   STATUS    RESTARTS   AGE\nshop-585dbf886c-mhwkc   1/1     Running   0          32s\nshop-585dbf886c-n8v2c   1/1     Running   0          32s\n"
    },
    {
-    "cmd": "epochd delete 0ec5a06d4fbdc8eb8a4839163e301226",
-    "at": 13.212,
-    "done": 13.233,
-    "out": "deleted timeshift 0ec5a06d4fbdc8eb8a4839163e301226\n"
+    "cmd": "epochd delete new-year",
+    "at": 13.219,
+    "done": 13.239,
+    "out": "deleted timeshift new-year\n"
    }
   ]
  }

@@ -78,12 +78,15 @@ func (c *Client) WithHTTPClient(h *http.Client) *Client {
 // Timeshift is a parsed representation of api.TimeshiftResponse with typed
 // time fields instead of RFC3339 strings.
 type Timeshift struct {
-	ID        string
-	Namespace string
-	Time      time.Time
-	Frozen    bool      // true when the clock does not advance past Time
-	ExpiresAt time.Time // zero value when no TTL was set
-	AppliedTo []string  // "pod/container", sorted
+	ID            string
+	Name          string // empty when none was given
+	Namespace     string
+	LabelSelector string
+	Time          time.Time
+	Frozen        bool      // true when the clock does not advance past Time
+	CreatedAt     time.Time // on the real clock
+	ExpiresAt     time.Time // zero value when no TTL was set
+	AppliedTo     []string  // "pod/container", sorted
 
 	// Warnings lists containers an update did not reach ("pod/container: reason").
 	// It is set only when some containers took the change and others did not.
@@ -102,14 +105,24 @@ func timeshiftFromResponse(r api.TimeshiftResponse) (*Timeshift, error) {
 			return nil, fmt.Errorf("sdk: parse ExpiresAt %q: %w", r.ExpiresAt, err)
 		}
 	}
+	var created time.Time
+	if r.CreatedAt != "" { // a controller before v0.29.0 does not send it
+		created, err = time.Parse(time.RFC3339, r.CreatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("sdk: parse CreatedAt %q: %w", r.CreatedAt, err)
+		}
+	}
 	return &Timeshift{
-		ID:        r.ID,
-		Namespace: r.Namespace,
-		Time:      t,
-		Frozen:    r.Frozen,
-		ExpiresAt: exp,
-		AppliedTo: r.AppliedTo,
-		Warnings:  r.Warnings,
+		ID:            r.ID,
+		Name:          r.Name,
+		Namespace:     r.Namespace,
+		LabelSelector: r.LabelSelector,
+		Time:          t,
+		Frozen:        r.Frozen,
+		CreatedAt:     created,
+		ExpiresAt:     exp,
+		AppliedTo:     r.AppliedTo,
+		Warnings:      r.Warnings,
 	}, nil
 }
 
@@ -137,8 +150,8 @@ func IsNotFound(err error) bool {
 }
 
 // IsConflict reports whether err is a 409 response from the controller,
-// meaning one or more containers in the request are already targeted by an
-// active timeshift. Delete or update the conflicting timeshift first.
+// meaning an active timeshift already targets one or more containers in the
+// request, or already has the requested name. Delete or update it first.
 func IsConflict(err error) bool {
 	var ae *APIError
 	if ok := isAPIError(err, &ae); ok {
@@ -157,6 +170,41 @@ func isAPIError(err error, out **APIError) bool {
 // CRUD methods
 // ---------------------------------------------------------------------------
 
+// CreateOptions describes a new timeshift. Namespace, LabelSelector and Time are
+// required.
+type CreateOptions struct {
+	// Name says what the timeshift is for, and can be passed instead of the ID to
+	// every method that takes one. It must be a lowercase DNS label ("year-end"),
+	// and unique among the active timeshifts of all namespaces. A controller before
+	// v0.29.0 ignores it, and the Timeshift returned then has no Name.
+	Name          string
+	Namespace     string
+	LabelSelector string
+	Time          time.Time
+	TTL           time.Duration // when it expires; 0 for never
+	Freeze        bool          // pin the clock at Time instead of letting it run on
+}
+
+// Create creates a new timeshift. It does what CreateTimeshift and
+// CreateFrozenTimeshift do, and can also give the timeshift a name.
+func (c *Client) Create(ctx context.Context, o CreateOptions) (*Timeshift, error) {
+	body := api.CreateTimeshiftRequest{
+		Name:          o.Name,
+		Namespace:     o.Namespace,
+		LabelSelector: o.LabelSelector,
+		Time:          o.Time.UTC().Format(time.RFC3339),
+		Freeze:        o.Freeze,
+	}
+	if o.TTL > 0 {
+		body.TTL = o.TTL.String()
+	}
+	var resp api.TimeshiftResponse
+	if err := c.do(ctx, http.MethodPost, "/timeshifts", body, &resp); err != nil {
+		return nil, err
+	}
+	return timeshiftFromResponse(resp)
+}
+
 // CreateTimeshift creates a new timeshift for all running containers in ns
 // that match labelSelector, setting their clock to target with time advancing
 // at the real rate. Pass a positive ttl for automatic expiry; pass 0 for no expiry.
@@ -172,20 +220,9 @@ func (c *Client) CreateFrozenTimeshift(ctx context.Context, ns, labelSelector st
 }
 
 func (c *Client) createTimeshift(ctx context.Context, ns, labelSelector string, target time.Time, ttl time.Duration, freeze bool) (*Timeshift, error) {
-	body := api.CreateTimeshiftRequest{
-		Namespace:     ns,
-		LabelSelector: labelSelector,
-		Time:          target.UTC().Format(time.RFC3339),
-		Freeze:        freeze,
-	}
-	if ttl > 0 {
-		body.TTL = ttl.String()
-	}
-	var resp api.TimeshiftResponse
-	if err := c.do(ctx, http.MethodPost, "/timeshifts", body, &resp); err != nil {
-		return nil, err
-	}
-	return timeshiftFromResponse(resp)
+	return c.Create(ctx, CreateOptions{
+		Namespace: ns, LabelSelector: labelSelector, Time: target, TTL: ttl, Freeze: freeze,
+	})
 }
 
 // ListTimeshifts returns all active timeshifts, sorted oldest-first.
@@ -205,7 +242,7 @@ func (c *Client) ListTimeshifts(ctx context.Context) ([]Timeshift, error) {
 	return out, nil
 }
 
-// GetTimeshift returns the timeshift with the given id.
+// GetTimeshift returns the timeshift with the given ID or name.
 func (c *Client) GetTimeshift(ctx context.Context, id string) (*Timeshift, error) {
 	var resp api.TimeshiftResponse
 	if err := c.do(ctx, http.MethodGet, timeshiftPath(id), nil, &resp); err != nil {

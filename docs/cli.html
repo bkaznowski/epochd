@@ -141,10 +141,11 @@ sudo epochd docker reset my-postgres</code></pre>
 
 <h2 id="cluster">Manage a cluster</h2>
 <p>Needs <a href="epochd.html#install">epochd installed</a>, with <code>EPOCHD_URL</code> and <code>EPOCHD_TOKEN</code> set.</p>
-<pre><code class="sh">epochd create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
-epochd advance &lt;id&gt; --by=24h
-epochd delete &lt;id&gt;</code></pre>
-<div class="table"><table><thead><tr><th>Command</th><th>Does</th></tr></thead><tbody><tr><td><code>create --namespace --selector --time [--ttl] [--freeze]</code></td><td>Fake the clock of matching pods</td></tr><tr><td><code>list</code>, <code>get &lt;id&gt;</code></td><td>Show timeshifts</td></tr><tr><td><code>update &lt;id&gt; --time [--freeze]</code></td><td>Move to a new time</td></tr><tr><td><code>advance &lt;id&gt; --by</code></td><td>Move by a duration</td></tr><tr><td><code>delete &lt;id&gt;</code></td><td>Back to the real clock</td></tr><tr><td><code>status &lt;id&gt;</code></td><td>Per-container state</td></tr><tr><td><code>resolve --namespace --selector</code></td><td>Preview matching pods</td></tr></tbody></table></div>
+<pre><code class="sh">epochd create --name=new-year --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
+epochd advance new-year --by=24h
+epochd delete new-year</code></pre>
+<p><code>--name</code> is optional. It shows others what the timeshift is for, and works wherever <code>&lt;id&gt;</code> is asked for below. It can hold lowercase letters, digits and hyphens, and no two active timeshifts can share one, even in different namespaces. Without a name, use the ID that <code>create</code> and <code>list</code> print.</p>
+<div class="table"><table><thead><tr><th>Command</th><th>Does</th></tr></thead><tbody><tr><td><code>create --namespace --selector --time [--name] [--ttl] [--freeze]</code></td><td>Fake the clock of matching pods</td></tr><tr><td><code>list</code>, <code>get &lt;id&gt;</code></td><td>Show timeshifts: their name, selector, clock and when they were created</td></tr><tr><td><code>update &lt;id&gt; --time [--freeze]</code></td><td>Move to a new time</td></tr><tr><td><code>advance &lt;id&gt; --by</code></td><td>Move by a duration</td></tr><tr><td><code>delete &lt;id&gt;</code></td><td>Back to the real clock</td></tr><tr><td><code>status &lt;id&gt;</code></td><td>Per-container state</td></tr><tr><td><code>resolve --namespace --selector</code></td><td>Preview matching pods</td></tr></tbody></table></div>
 
 <h2 id="doctor">Check a machine</h2>
 <p><code>doctor</code> reports whether this machine, user and container can fake a clock, and what to change if not. Include its output in bug reports.</p>

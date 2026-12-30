@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"flag"
 	"fmt"
@@ -61,6 +62,25 @@ func tokenFromEnv() (string, error) {
 	return "", nil
 }
 
+// parseRef parses the arguments of a command that takes one timeshift ID or name,
+// and returns that. Flags may stand before or after it.
+func parseRef(fs *flag.FlagSet, args []string) (string, error) {
+	if err := fs.Parse(args); err != nil {
+		return "", err
+	}
+	if fs.NArg() == 0 {
+		return "", fmt.Errorf("%s: timeshift ID or name required", fs.Name())
+	}
+	ref := fs.Arg(0)
+	if err := fs.Parse(fs.Args()[1:]); err != nil {
+		return "", err
+	}
+	if fs.NArg() > 0 {
+		return "", fmt.Errorf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))
+	}
+	return ref, nil
+}
+
 func newTabWriter() *tabwriter.Writer {
 	return tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 }
@@ -73,10 +93,19 @@ func printTimeshift(prefix string, ts *sdk.Timeshift) {
 	} else {
 		fmt.Fprintf(stdout, "timeshift %s\n", ts.ID)
 	}
+	if ts.Name != "" {
+		fmt.Fprintf(stdout, "  name:       %s\n", ts.Name)
+	}
 	fmt.Fprintf(stdout, "  namespace:  %s\n", ts.Namespace)
+	if ts.LabelSelector != "" {
+		fmt.Fprintf(stdout, "  selector:   %s\n", ts.LabelSelector)
+	}
 	fmt.Fprintf(stdout, "  time:       %s\n", ts.Time.Format(time.RFC3339))
 	if ts.Frozen {
 		fmt.Fprintf(stdout, "  frozen:     yes\n")
+	}
+	if !ts.CreatedAt.IsZero() {
+		fmt.Fprintf(stdout, "  created at: %s\n", ts.CreatedAt.Format(time.RFC3339))
 	}
 	if !ts.ExpiresAt.IsZero() {
 		fmt.Fprintf(stdout, "  expires at: %s\n", ts.ExpiresAt.Format(time.RFC3339))
@@ -96,6 +125,7 @@ func cmdCreate(args []string) error {
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	url := addURLFlag(fs)
+	name := fs.String("name", "", "what the timeshift is for, e.g. year-end; works in place of the ID (optional)")
 	ns := fs.String("namespace", "", "Kubernetes namespace (required)")
 	sel := fs.String("selector", "", "label selector, e.g. app=web (required)")
 	timeStr := fs.String("time", "", "fake time in RFC3339, e.g. 2030-01-01T00:00:00Z (required)")
@@ -128,17 +158,17 @@ func cmdCreate(args []string) error {
 	if err != nil {
 		return err
 	}
-	var ts *sdk.Timeshift
-	if *freeze {
-		ts, err = client.CreateFrozenTimeshift(context.Background(), *ns, *sel, target, ttl)
-	} else {
-		ts, err = client.CreateTimeshift(context.Background(), *ns, *sel, target, ttl)
-	}
+	ts, err := client.Create(context.Background(), sdk.CreateOptions{
+		Name: *name, Namespace: *ns, LabelSelector: *sel, Time: target, TTL: ttl, Freeze: *freeze,
+	})
 	if err != nil {
 		if sdk.IsConflict(err) {
 			return fmt.Errorf("create: %v (use 'delete' to remove the existing timeshift first)", err)
 		}
 		return fmt.Errorf("create: %v", err)
+	}
+	if ts.Name != *name {
+		fmt.Fprintln(stderr, "warning: this controller is too old for names, so the timeshift has none; use its ID")
 	}
 	printTimeshift("created", ts)
 	return nil
@@ -168,22 +198,23 @@ func cmdList(args []string) error {
 		return nil
 	}
 	w := newTabWriter()
-	fmt.Fprintln(w, "ID\tNAMESPACE\tTARGET TIME\tMODE\tEXPIRES AT\tAPPLIED TO")
+	fmt.Fprintln(w, "ID\tNAME\tNAMESPACE\tSELECTOR\tTARGET TIME\tMODE\tCREATED AT\tEXPIRES AT\tAPPLIED TO")
 	for _, ts := range timeshifts {
 		mode := "advancing"
 		if ts.Frozen {
 			mode = "frozen"
 		}
-		exp := "-"
+		created, exp := "-", "-"
+		if !ts.CreatedAt.IsZero() {
+			created = ts.CreatedAt.Format(time.RFC3339)
+		}
 		if !ts.ExpiresAt.IsZero() {
 			exp = ts.ExpiresAt.Format(time.RFC3339)
 		}
-		applied := strings.Join(ts.AppliedTo, ", ")
-		if applied == "" {
-			applied = "-"
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			ts.ID, ts.Namespace, ts.Time.Format(time.RFC3339), mode, exp, applied)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			ts.ID, cmp.Or(ts.Name, "-"), ts.Namespace, cmp.Or(ts.LabelSelector, "-"),
+			ts.Time.Format(time.RFC3339), mode, created, exp,
+			cmp.Or(strings.Join(ts.AppliedTo, ", "), "-"))
 	}
 	w.Flush()
 	return nil
@@ -197,20 +228,18 @@ func cmdGet(args []string) error {
 	fs := flag.NewFlagSet("get", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	url := addURLFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	ref, err := parseRef(fs, args)
+	if err != nil {
 		return err
-	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("get: timeshift ID required")
 	}
 	client, err := clientFromURL(*url)
 	if err != nil {
 		return err
 	}
-	ts, err := client.GetTimeshift(context.Background(), fs.Arg(0))
+	ts, err := client.GetTimeshift(context.Background(), ref)
 	if err != nil {
 		if sdk.IsNotFound(err) {
-			return fmt.Errorf("get: timeshift %q not found", fs.Arg(0))
+			return fmt.Errorf("get: timeshift %q not found", ref)
 		}
 		return fmt.Errorf("get: %v", err)
 	}
@@ -228,11 +257,9 @@ func cmdUpdate(args []string) error {
 	url := addURLFlag(fs)
 	timeStr := fs.String("time", "", "new fake time in RFC3339 (required)")
 	freeze := fs.Bool("freeze", false, "freeze clock at --time (pass false to thaw and advance)")
-	if err := fs.Parse(args); err != nil {
+	ref, err := parseRef(fs, args)
+	if err != nil {
 		return err
-	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("update: timeshift ID required")
 	}
 	if *timeStr == "" {
 		return fmt.Errorf("update: --time is required")
@@ -247,13 +274,13 @@ func cmdUpdate(args []string) error {
 	}
 	var ts *sdk.Timeshift
 	if *freeze {
-		ts, err = client.FreezeTimeshift(context.Background(), fs.Arg(0), target)
+		ts, err = client.FreezeTimeshift(context.Background(), ref, target)
 	} else {
-		ts, err = client.UpdateTimeshift(context.Background(), fs.Arg(0), target)
+		ts, err = client.UpdateTimeshift(context.Background(), ref, target)
 	}
 	if err != nil {
 		if sdk.IsNotFound(err) {
-			return fmt.Errorf("update: timeshift %q not found", fs.Arg(0))
+			return fmt.Errorf("update: timeshift %q not found", ref)
 		}
 		return fmt.Errorf("update: %v", err)
 	}
@@ -270,11 +297,9 @@ func cmdAdvance(args []string) error {
 	fs.SetOutput(stderr)
 	url := addURLFlag(fs)
 	byStr := fs.String("by", "", "duration to advance by, e.g. 24h or -1h (required)")
-	if err := fs.Parse(args); err != nil {
+	ref, err := parseRef(fs, args)
+	if err != nil {
 		return err
-	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("advance: timeshift ID required")
 	}
 	if *byStr == "" {
 		return fmt.Errorf("advance: --by is required")
@@ -287,10 +312,10 @@ func cmdAdvance(args []string) error {
 	if err != nil {
 		return err
 	}
-	ts, err := client.AdvanceTimeshift(context.Background(), fs.Arg(0), delta)
+	ts, err := client.AdvanceTimeshift(context.Background(), ref, delta)
 	if err != nil {
 		if sdk.IsNotFound(err) {
-			return fmt.Errorf("advance: timeshift %q not found", fs.Arg(0))
+			return fmt.Errorf("advance: timeshift %q not found", ref)
 		}
 		return fmt.Errorf("advance: %v", err)
 	}
@@ -306,24 +331,21 @@ func cmdDelete(args []string) error {
 	fs := flag.NewFlagSet("delete", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	url := addURLFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	ref, err := parseRef(fs, args)
+	if err != nil {
 		return err
 	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("delete: timeshift ID required")
-	}
-	id := fs.Arg(0)
 	client, err := clientFromURL(*url)
 	if err != nil {
 		return err
 	}
-	if err := client.DeleteTimeshift(context.Background(), id); err != nil {
+	if err := client.DeleteTimeshift(context.Background(), ref); err != nil {
 		if sdk.IsNotFound(err) {
-			return fmt.Errorf("delete: timeshift %q not found", id)
+			return fmt.Errorf("delete: timeshift %q not found", ref)
 		}
 		return fmt.Errorf("delete: %v", err)
 	}
-	fmt.Fprintf(stdout, "deleted timeshift %s\n", id)
+	fmt.Fprintf(stdout, "deleted timeshift %s\n", ref)
 	return nil
 }
 
@@ -335,21 +357,18 @@ func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	url := addURLFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	ref, err := parseRef(fs, args)
+	if err != nil {
 		return err
 	}
-	if fs.NArg() == 0 {
-		return fmt.Errorf("status: timeshift ID required")
-	}
-	id := fs.Arg(0)
 	client, err := clientFromURL(*url)
 	if err != nil {
 		return err
 	}
-	resp, err := client.TimeshiftStatus(context.Background(), id)
+	resp, err := client.TimeshiftStatus(context.Background(), ref)
 	if err != nil {
 		if sdk.IsNotFound(err) {
-			return fmt.Errorf("status: timeshift %q not found", id)
+			return fmt.Errorf("status: timeshift %q not found", ref)
 		}
 		return fmt.Errorf("status: %v", err)
 	}
@@ -358,7 +377,11 @@ func cmdStatus(args []string) error {
 }
 
 func printStatus(resp *api.TimeshiftStatusResponse) {
-	fmt.Fprintf(stdout, "timeshift %s  namespace: %s\n\n", resp.ID, resp.Namespace)
+	if resp.Name != "" {
+		fmt.Fprintf(stdout, "timeshift %s  name: %s  namespace: %s\n\n", resp.ID, resp.Name, resp.Namespace)
+	} else {
+		fmt.Fprintf(stdout, "timeshift %s  namespace: %s\n\n", resp.ID, resp.Namespace)
+	}
 	w := newTabWriter()
 	fmt.Fprintln(w, "POD\tCONTAINER\tGENERATION\tTARGET TIME\tPID\tERROR")
 	for _, c := range resp.Containers {

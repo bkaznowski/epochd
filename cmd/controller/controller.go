@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/record"
 )
@@ -60,6 +62,7 @@ type containerHandle struct {
 // requests are being served.
 type timeshift struct {
 	id            string
+	name          string // optional, unique among the registered timeshifts; never changes
 	namespace     string
 	labelSelector string
 	// For advancing mode: fake_time = time.Now() + offset.
@@ -110,6 +113,14 @@ func (s *timeshift) effectiveTime() time.Time {
 	return time.Now().Add(s.offset)
 }
 
+// describe names the timeshift for people: its name, if it has one, and its short ID.
+func (s *timeshift) describe() string {
+	if s.name == "" {
+		return shortID(s.id)
+	}
+	return fmt.Sprintf("%s (%s)", s.name, shortID(s.id))
+}
+
 func (s *timeshift) appliedTo() []string {
 	out := make([]string, len(s.handles))
 	for i, h := range s.handles {
@@ -121,12 +132,15 @@ func (s *timeshift) appliedTo() []string {
 
 func (s *timeshift) toResponse() api.TimeshiftResponse {
 	r := api.TimeshiftResponse{
-		ID:        s.id,
-		Namespace: s.namespace,
-		Time:      s.effectiveTime().UTC().Format(time.RFC3339),
-		Frozen:    s.frozen,
-		AppliedTo: s.appliedTo(),
-		Warnings:  s.warnings,
+		ID:            s.id,
+		Name:          s.name,
+		Namespace:     s.namespace,
+		LabelSelector: s.labelSelector,
+		Time:          s.effectiveTime().UTC().Format(time.RFC3339),
+		Frozen:        s.frozen,
+		CreatedAt:     s.createdAt.UTC().Format(time.RFC3339),
+		AppliedTo:     s.appliedTo(),
+		Warnings:      s.warnings,
 	}
 	if !s.expiresAt.IsZero() {
 		r.ExpiresAt = s.expiresAt.UTC().Format(time.RFC3339)
@@ -144,6 +158,8 @@ type controller struct {
 	// reserved holds containers a createTimeshift is in the middle of injecting, so
 	// two concurrent creates cannot both claim the same one.
 	reserved map[string]bool
+	// reservedNames holds the names of those creates, for the same reason.
+	reservedNames map[string]bool
 	// persistMu serialises writes of the registry to the store. Without it two
 	// concurrent persists can reach the ConfigMap out of order, and a stale
 	// snapshot overwrites a newer one.
@@ -157,13 +173,14 @@ type controller struct {
 
 func newController(k8s kubernetes.Interface, agents AgentPool, st *store, logger *slog.Logger) *controller {
 	return &controller{
-		k8s:        k8s,
-		agents:     agents,
-		store:      st,
-		timeshifts: make(map[string]*timeshift),
-		reserved:   make(map[string]bool),
-		met:        newMetrics(),
-		log:        logger.With("component", "controller"),
+		k8s:           k8s,
+		agents:        agents,
+		store:         st,
+		timeshifts:    make(map[string]*timeshift),
+		reserved:      make(map[string]bool),
+		reservedNames: make(map[string]bool),
+		met:           newMetrics(),
+		log:           logger.With("component", "controller"),
 	}
 }
 
@@ -318,8 +335,8 @@ func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, t
 }
 
 // createTimeshift lists pods matching ns+labelSel, injects target into each running
-// container via the per-node agent, and registers the timeshift.
-func (c *controller) createTimeshift(ctx context.Context, ns, labelSel string, target time.Time, ttl time.Duration, freeze bool) (*timeshift, error) {
+// container via the per-node agent, and registers the timeshift. name may be empty.
+func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel string, target time.Time, ttl time.Duration, freeze bool) (*timeshift, error) {
 	pods, err := c.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
 		LabelSelector: labelSel,
 	})
@@ -333,7 +350,7 @@ func (c *controller) createTimeshift(ctx context.Context, ns, labelSel string, t
 	// Claim the containers before injecting, so a concurrent create for an
 	// overlapping selector is refused instead of injecting the same containers
 	// and leaving two timeshifts that each believe they own the clock.
-	release, err := c.reserve(ns, pods.Items)
+	release, err := c.reserve(name, ns, pods.Items)
 	if err != nil {
 		return nil, err
 	}
@@ -354,6 +371,7 @@ func (c *controller) createTimeshift(ctx context.Context, ns, labelSel string, t
 	now := time.Now()
 	s := newTimeshift()
 	s.id = newID()
+	s.name = name
 	s.namespace = ns
 	s.labelSelector = labelSel
 	s.frozen = freeze
@@ -387,6 +405,7 @@ func (c *controller) createTimeshift(ctx context.Context, ns, labelSel string, t
 	}
 	c.log.Info("created timeshift",
 		"timeshift_id", shortID(snapshot.id),
+		"timeshift_name", name,
 		"namespace", ns,
 		"selector", labelSel,
 		"target", snapshot.effectiveTime().UTC().Format(time.RFC3339),
@@ -415,27 +434,52 @@ func (c *controller) listTimeshifts() []api.TimeshiftResponse {
 	return responses
 }
 
-// getTimeshift returns a snapshot of the timeshift for id, or errNotFound.
-func (c *controller) getTimeshift(id string) (*timeshift, error) {
+// getTimeshift returns a snapshot of the timeshift with the given ID or name, or
+// a notFoundError.
+func (c *controller) getTimeshift(ref string) (*timeshift, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	s := c.timeshifts[id]
-	if s == nil {
-		return nil, &notFoundError{fmt.Sprintf("timeshift %q not found", id)}
+	s, err := c.findLocked(ref)
+	if err != nil {
+		return nil, err
 	}
 	return s.clone(), nil
 }
 
 // lookup returns the registered timeshift itself, for callers that must lock its
-// op mutex and then mutate it. Everything else uses getTimeshift.
-func (c *controller) lookup(id string) (*timeshift, error) {
+// op mutex and then mutate it. Everything else uses getTimeshift. ref may be a
+// name, so afterwards use the ID of the result, not ref, as a key.
+func (c *controller) lookup(ref string) (*timeshift, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	s := c.timeshifts[id]
-	if s == nil {
-		return nil, &notFoundError{fmt.Sprintf("timeshift %q not found", id)}
+	return c.findLocked(ref)
+}
+
+// findLocked finds a timeshift by its ID or name. The two cannot be confused:
+// checkName refuses a name that looks like an ID. c.mu must be held.
+func (c *controller) findLocked(ref string) (*timeshift, error) {
+	if s := c.timeshifts[ref]; s != nil {
+		return s, nil
 	}
-	return s, nil
+	if ref != "" {
+		for _, s := range c.timeshifts {
+			if s.name == ref {
+				return s, nil
+			}
+		}
+	}
+	return nil, &notFoundError{fmt.Sprintf("timeshift %q not found", ref)}
+}
+
+// checkName reports what is wrong with the name of a new timeshift, or nil.
+func checkName(name string) error {
+	if len(validation.IsDNS1123Label(name)) > 0 {
+		return fmt.Errorf("name %q: use at most 63 lowercase letters, digits and hyphens, with a letter or digit at each end", name)
+	}
+	if b, err := hex.DecodeString(name); err == nil && len(b) == idBytes {
+		return fmt.Errorf("name %q looks like a timeshift ID", name)
+	}
+	return nil
 }
 
 // registered reports whether s is still the timeshift registered under its id,
@@ -620,7 +664,7 @@ func (c *controller) deleteTimeshift(ctx context.Context, id string) error {
 
 	c.mu.Lock()
 	if len(failed) == 0 {
-		delete(c.timeshifts, id)
+		delete(c.timeshifts, s.id)
 	} else {
 		s.handles = failedHandles(failed)
 		s.resetFailures++
@@ -636,7 +680,7 @@ func (c *controller) deleteTimeshift(ctx context.Context, id string) error {
 		return &releaseError{remaining: len(failed), failures: failures}
 	}
 	c.met.timeshiftsActive.Dec()
-	c.log.Info("deleted timeshift", "timeshift_id", shortID(id))
+	c.log.Info("deleted timeshift", "timeshift_id", shortID(s.id), "timeshift_name", s.name)
 	return nil
 }
 
@@ -797,7 +841,7 @@ func (c *controller) expire(ctx context.Context, s *timeshift, now time.Time) {
 
 	if len(failed) > 0 {
 		c.log.Warn("expired timeshift could not be fully reset; will retry",
-			"timeshift_id", shortID(s.id), "containers_still_faked", len(failed), "attempt", attempts)
+			"timeshift_id", shortID(s.id), "timeshift_name", s.name, "containers_still_faked", len(failed), "attempt", attempts)
 		if attempts <= maxResetFailureEvents {
 			c.postResetFailedEvents(snapshot, failed)
 		}
@@ -806,6 +850,7 @@ func (c *controller) expire(ctx context.Context, s *timeshift, now time.Time) {
 
 	c.log.Info("expiring timeshift",
 		"timeshift_id", shortID(s.id),
+		"timeshift_name", s.name,
 		"overdue", now.Sub(snapshot.expiresAt).Round(time.Millisecond).String())
 	c.met.sweepExpiredTotal.Inc()
 	c.met.timeshiftsActive.Dec()
@@ -820,7 +865,7 @@ func (c *controller) postExpiryEvents(s *timeshift) {
 		return
 	}
 	msg := fmt.Sprintf("Timeshift %s (target: %s) expired after %s",
-		shortID(s.id), s.effectiveTime().UTC().Format(time.RFC3339), s.ttl.String())
+		s.describe(), s.effectiveTime().UTC().Format(time.RFC3339), s.ttl.String())
 
 	seen := make(map[string]bool, len(s.handles))
 	for _, h := range s.handles {
@@ -849,7 +894,7 @@ func (c *controller) postResetFailedEvents(s *timeshift, failed []failedRelease)
 		podRef := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: f.h.pod, Namespace: s.namespace}}
 		c.recorder.Event(podRef, corev1.EventTypeWarning, "TimeshiftResetFailed",
 			fmt.Sprintf("Timeshift %s expired but container %s could not be reset to real time and is still on a fake clock; retrying: %v",
-				shortID(s.id), f.h.container, f.err))
+				s.describe(), f.h.container, f.err))
 	}
 }
 
@@ -864,32 +909,40 @@ func (e *notFoundError) Error() string { return e.msg }
 type conflictError struct{ entries []conflictEntry }
 
 type conflictEntry struct {
-	pod         string
-	container   string
-	timeshiftID string // empty when the container is being claimed by a create in flight
+	pod       string
+	container string
+	owner     string // the timeshift's name or ID; empty when a create in flight is claiming it
+}
+
+// nameTakenError is returned by createTimeshift when an active timeshift, or a
+// create in flight, already has the name.
+type nameTakenError struct{ name string }
+
+func (e *nameTakenError) Error() string {
+	return fmt.Sprintf("the name %q is already used by an active timeshift", e.name)
 }
 
 func (e *conflictError) Error() string {
 	parts := make([]string, len(e.entries))
 	for i, ce := range e.entries {
 		owner := "another request in progress"
-		if ce.timeshiftID != "" {
-			owner = "timeshift " + shortID(ce.timeshiftID)
+		if ce.owner != "" {
+			owner = "timeshift " + ce.owner
 		}
 		parts[i] = fmt.Sprintf("%s/%s (%s)", ce.pod, ce.container, owner)
 	}
 	return "containers already have an active timeshift: " + strings.Join(parts, ", ")
 }
 
-// occupiedContainers returns a map of "namespace\x00pod\x00container" → timeshiftID
-// for every container currently tracked by an active timeshift.
+// occupiedContainers returns a map of "namespace\x00pod\x00container" → the timeshift's
+// name, or its ID if it has none, for every container currently tracked by an active timeshift.
 // Must be called with c.mu held for reading.
 func (c *controller) occupiedContainers() map[string]string {
 	m := make(map[string]string)
 	for _, s := range c.timeshifts {
 		for _, h := range s.handles {
 			key := s.namespace + "\x00" + h.pod + "\x00" + h.container
-			m[key] = s.id
+			m[key] = cmp.Or(s.name, s.id)
 		}
 	}
 	return m
@@ -907,8 +960,8 @@ func (c *controller) conflictsLocked(ns string, pods []corev1.Pod) ([]string, er
 	var conflicts []conflictEntry
 	for _, t := range runningContainers(pods) {
 		key := containerKey(ns, t.pod.Name, t.status.Name)
-		if existingID, ok := occupied[key]; ok {
-			conflicts = append(conflicts, conflictEntry{pod: t.pod.Name, container: t.status.Name, timeshiftID: existingID})
+		if owner, ok := occupied[key]; ok {
+			conflicts = append(conflicts, conflictEntry{pod: t.pod.Name, container: t.status.Name, owner: owner})
 		} else if c.reserved[key] {
 			conflicts = append(conflicts, conflictEntry{pod: t.pod.Name, container: t.status.Name})
 		} else {
@@ -922,15 +975,23 @@ func (c *controller) conflictsLocked(ns string, pods []corev1.Pod) ([]string, er
 }
 
 // reserve atomically checks that none of the running containers in pods is
-// taken and claims them all, so a concurrent create cannot slip between the
+// taken, nor the name, and claims them all, so a concurrent create cannot slip between the
 // check and the registration. The returned function releases the claim; call it
 // once the timeshift is registered (or the create has failed).
-func (c *controller) reserve(ns string, pods []corev1.Pod) (func(), error) {
+func (c *controller) reserve(name, ns string, pods []corev1.Pod) (func(), error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if name != "" {
+		if _, err := c.findLocked(name); err == nil || c.reservedNames[name] {
+			return nil, &nameTakenError{name}
+		}
+	}
 	keys, err := c.conflictsLocked(ns, pods)
 	if err != nil {
 		return nil, err
+	}
+	if name != "" {
+		c.reservedNames[name] = true
 	}
 	for _, k := range keys {
 		c.reserved[k] = true
@@ -938,6 +999,7 @@ func (c *controller) reserve(ns string, pods []corev1.Pod) (func(), error) {
 	return func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		delete(c.reservedNames, name)
 		for _, k := range keys {
 			delete(c.reserved, k)
 		}
@@ -966,8 +1028,11 @@ func isUnimplemented(err error) bool {
 	return false
 }
 
+// idBytes is the length of a timeshift ID before it is written in hex.
+const idBytes = 16
+
 func newID() string {
-	var b [16]byte
+	var b [idBytes]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		panic(fmt.Sprintf("controller: rand.Read: %v", err))
 	}

@@ -96,7 +96,7 @@ func TestSweeperRunsUntilItsContextEnds(t *testing.T) {
 	ctrl, _, _ := newestController(t, podOf("web-1", "web", "main=aaaaaaaa1111"))
 	create := func(ttl time.Duration) string {
 		t.Helper()
-		s, err := ctrl.createTimeshift(context.Background(), "default", "app=web", time.Now().Add(time.Hour), ttl, false)
+		s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web", time.Now().Add(time.Hour), ttl, false)
 		if err != nil {
 			t.Fatal(err)
 		}

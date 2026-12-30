@@ -21,6 +21,8 @@ type fakeController struct {
 	stored *api.TimeshiftResponse
 	status *api.TimeshiftStatusResponse
 	pods   []api.ResolvedPod
+
+	ignoreNames bool // like a controller from before v0.29.0
 }
 
 func newFakeController() *fakeController {
@@ -48,6 +50,9 @@ func (fc *fakeController) handleCreate(w http.ResponseWriter, r *http.Request) {
 		Time:      req.Time,
 		Frozen:    req.Freeze,
 		AppliedTo: []string{"web-abc/app"},
+	}
+	if !fc.ignoreNames {
+		resp.Name = req.Name
 	}
 	if req.TTL != "" {
 		ttl, _ := time.ParseDuration(req.TTL)
@@ -261,7 +266,7 @@ func TestCmdGetNotFound(t *testing.T) {
 
 func TestCmdGetMissingID(t *testing.T) {
 	_, url := startFake(t)
-	mustFail(t, []string{"get", "--url=" + url}, "ID required")
+	mustFail(t, []string{"get", "--url=" + url}, "ID or name required")
 }
 
 func TestCmdUpdate(t *testing.T) {
@@ -422,7 +427,7 @@ func TestCmdAdvanceMissingBy(t *testing.T) {
 
 func TestCmdAdvanceMissingID(t *testing.T) {
 	_, url := startFake(t)
-	mustFail(t, []string{"advance", "--url=" + url, "--by=24h"}, "ID required")
+	mustFail(t, []string{"advance", "--url=" + url, "--by=24h"}, "ID or name required")
 }
 
 func TestCmdAdvanceNotFound(t *testing.T) {

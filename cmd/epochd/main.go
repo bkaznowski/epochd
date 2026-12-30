@@ -8,13 +8,13 @@
 //
 // Controller subcommands:
 //
-//	create   --namespace=NS --selector=SEL --time=RFC3339 [--ttl=DURATION]
+//	create   --namespace=NS --selector=SEL --time=RFC3339 [--name=NAME] [--ttl=DURATION] [--freeze]
 //	list
-//	get      <id>
-//	update   <id> --time=RFC3339
-//	advance  <id> --by=DURATION
-//	delete   <id>
-//	status   <id>
+//	get      <id|name>
+//	update   <id|name> --time=RFC3339
+//	advance  <id|name> --by=DURATION
+//	delete   <id|name>
+//	status   <id|name>
 //	resolve  --namespace=NS --selector=SEL
 //
 // Local injection subcommands (Linux only, requires CAP_SYS_PTRACE or root):
@@ -100,13 +100,13 @@ func run(args []string) error {
 const usageText = `Usage: epochd <command> [flags]
 
 Controller subcommands (require --url flag or EPOCHD_URL environment variable):
-  create   --namespace=NS --selector=SEL --time=RFC3339 [--ttl=DURATION]
+  create   --namespace=NS --selector=SEL --time=RFC3339 [--name=NAME] [--ttl=DURATION] [--freeze]
   list
-  get      <id>
-  update   <id> --time=RFC3339
-  advance  <id> --by=DURATION
-  delete   <id>
-  status   <id>
+  get      <id|name>
+  update   <id|name> --time=RFC3339
+  advance  <id|name> --by=DURATION
+  delete   <id|name>
+  status   <id|name>
   resolve  --namespace=NS --selector=SEL
 
 Local injection subcommands (Linux only, requires CAP_SYS_PTRACE or root):

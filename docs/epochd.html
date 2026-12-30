@@ -33,7 +33,7 @@
   <div>Your test<small>SDK, HTTP or CLI</small></div><i>→</i><div>Controller<small>one Deployment</small></div><i>→</i><div>Agent<small>one per node</small></div><i>→</i><div>Your pods<small>fake clock</small></div>
 </div>
 <figure>
-<video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="1164" poster="demo/kubernetes.png" src="demo/kubernetes.mp4" aria-label="Two pods print the time. epochd create moves both to 1 January 2030, kubectl shows no restarts, and epochd delete puts them back"></video>
+<video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="1308" poster="demo/kubernetes.png" src="demo/kubernetes.mp4" aria-label="Two pods print the time. epochd create moves both to 1 January 2030, kubectl shows no restarts, and epochd delete puts them back"></video>
 <video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1368" poster="demo/kubernetes-phone.png" src="demo/kubernetes-phone.mp4" aria-label="Two pods print the time. epochd create moves both to 1 January 2030, kubectl shows no restarts, and epochd delete puts them back"></video>
 <figcaption>Two pods move to 2030 and back, without a restart.</figcaption>
 </figure>
@@ -87,24 +87,28 @@ defer client.DeleteTimeshift(ctx, ts.ID)
 if err := client.WaitForActive(ctx, ts.ID); err != nil {
     t.Fatal(err)
 }</code></pre>
-<div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>UpdateTimeshift</code></td><td>Move to a new time, advancing</td></tr><tr><td><code>FreezeTimeshift</code></td><td>Move to a new time and pin it</td></tr><tr><td><code>AdvanceTimeshift</code></td><td>Move by a duration, keeping the mode</td></tr><tr><td><code>ListTimeshifts</code>, <code>GetTimeshift</code></td><td>See what is active</td></tr><tr><td><code>TimeshiftStatus</code></td><td>Per-container state from the agents</td></tr><tr><td><code>Resolve</code></td><td>Preview which pods a selector matches</td></tr><tr><td><code>WithTime</code>, <code>WithFrozenTime</code></td><td>Helpers for code outside a <code>*testing.T</code></td></tr></tbody></table></div>
+<div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>Create</code></td><td>Create a timeshift with a <a href="cli.html#cluster">name</a>, set in <code>CreateOptions</code></td></tr><tr><td><code>UpdateTimeshift</code></td><td>Move to a new time, advancing</td></tr><tr><td><code>FreezeTimeshift</code></td><td>Move to a new time and pin it</td></tr><tr><td><code>AdvanceTimeshift</code></td><td>Move by a duration, keeping the mode</td></tr><tr><td><code>ListTimeshifts</code>, <code>GetTimeshift</code></td><td>See what is active</td></tr><tr><td><code>TimeshiftStatus</code></td><td>Per-container state from the agents</td></tr><tr><td><code>Resolve</code></td><td>Preview which pods a selector matches</td></tr><tr><td><code>WithTime</code>, <code>WithFrozenTime</code></td><td>Helpers for code outside a <code>*testing.T</code></td></tr></tbody></table></div>
 
 <h2 id="api">HTTP API</h2>
 <p>For other languages. Every request except <code>/healthz</code> and <code>/metrics</code> needs <code>Authorization: Bearer &lt;api-token&gt;</code>.</p>
 <div class="table"><table><thead><tr><th>Request</th><th>Does</th></tr></thead><tbody><tr><td><code class="m post">POST</code> <code>/timeshifts</code></td><td>Create</td></tr><tr><td><code class="m get">GET</code> <code>/timeshifts</code></td><td>List</td></tr><tr><td><code class="m get">GET</code> <code>/timeshifts/{id}</code></td><td>Get one</td></tr><tr><td><code class="m patch">PATCH</code> <code>/timeshifts/{id}</code></td><td>Set <code>time</code> or add <code>duration</code></td></tr><tr><td><code class="m delete">DELETE</code> <code>/timeshifts/{id}</code></td><td>Put the pods back on the real clock</td></tr><tr><td><code class="m get">GET</code> <code>/timeshifts/{id}/status</code></td><td>Per-container state</td></tr><tr><td><code class="m get">GET</code> <code>/resolve?namespace=…&amp;selector=…</code></td><td>Preview matching pods</td></tr><tr><td><code class="m get">GET</code> <code>/healthz</code>, <code>/metrics</code></td><td>Health and Prometheus metrics</td></tr></tbody></table></div>
 <p>Create a timeshift:</p>
 <pre><code class="json">{
+  &quot;name&quot;: &quot;new-year&quot;,
   &quot;namespace&quot;: &quot;default&quot;,
   &quot;labelSelector&quot;: &quot;app=my-service&quot;,
   &quot;time&quot;: &quot;2030-01-01T00:00:00Z&quot;,
   &quot;ttl&quot;: &quot;1h&quot;,
   &quot;freeze&quot;: false
 }</code></pre>
-<p><code>ttl</code> and <code>freeze</code> are optional. The response:</p>
+<p><code>name</code>, <code>ttl</code> and <code>freeze</code> are optional. A <a href="cli.html#cluster">name</a> can take the place of <code>{id}</code>. The response:</p>
 <pre><code class="json">{
   &quot;id&quot;: &quot;b3f5c2d1&quot;,
+  &quot;name&quot;: &quot;new-year&quot;,
   &quot;namespace&quot;: &quot;default&quot;,
+  &quot;labelSelector&quot;: &quot;app=my-service&quot;,
   &quot;time&quot;: &quot;2030-01-01T00:00:00Z&quot;,
+  &quot;createdAt&quot;: &quot;2026-06-21T10:00:00Z&quot;,
   &quot;expiresAt&quot;: &quot;2026-06-21T11:00:00Z&quot;,
   &quot;appliedTo&quot;: [&quot;my-service-abc/app&quot;, &quot;my-service-def/app&quot;]
 }</code></pre>
