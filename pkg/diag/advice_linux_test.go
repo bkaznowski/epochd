@@ -85,14 +85,23 @@ func TestAdviceForOtherMachines(t *testing.T) {
 
 func TestAdviceWithoutTheCapability(t *testing.T) {
 	onMachine(t, map[string]string{"/proc/self/status": "CapEff:\t0000000000000000\n"})
-	var r Report
-	checkPrivileges(&r)
-	want, hint := Info, "attaching to another process"
-	if os.Geteuid() == 0 {
-		want, hint = Warn, "add CAP_SYS_PTRACE"
-	}
-	if c, _ := r.Find("privileges"); c.Status != want || !strings.Contains(c.Hint, hint) {
-		t.Errorf("got %+v, want %v with a hint about %q", c, want, hint)
+	t.Cleanup(func() { geteuid = os.Geteuid })
+	for uid, want := range map[int]struct {
+		status Status
+		advice string
+	}{
+		0:    {Warn, "add CAP_SYS_PTRACE"},
+		1000: {Info, "attaching to another process"},
+	} {
+		geteuid = func() int { return uid }
+		var r Report
+		checkPrivileges(&r)
+		if c, _ := r.Find("privileges"); c.Status != want.status || (c.Hint != "") != (want.status == Warn) {
+			t.Errorf("uid %d: got %+v, want %v, and a hint only for a warning", uid, c, want.status)
+		}
+		if !strings.Contains(r.String(), want.advice) {
+			t.Errorf("uid %d: the printed report does not say %q:\n%s", uid, want.advice, r)
+		}
 	}
 }
 
