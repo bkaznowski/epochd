@@ -340,6 +340,7 @@ func (h *Handle) Uninstall() error {
 		return nil
 	}
 	tr := procmem.NewTracer()
+	tr.LeaveExit = true // the target can be a child that this program waits for
 	defer tr.Close()
 	if err := tr.Seize(h.PID); err != nil {
 		if errors.Is(err, unix.ESRCH) {
@@ -411,6 +412,7 @@ func injectFollowChild(cmd *exec.Cmd, sec, nsec int64, mask uint64) (h *Handle, 
 // procmem.Tracer.Seize), not just the one whose id is pid.
 func injectCore(pid int, sec, nsec int64, mask uint64) (*Handle, error) {
 	tr := procmem.NewTracer()
+	tr.LeaveExit = true // the target can be a child that this program waits for
 	defer tr.Close()
 	if err := tr.Seize(pid); err != nil {
 		return nil, fmt.Errorf("inject: Seize pid %d: %w", pid, err)
