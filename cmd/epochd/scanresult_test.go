@@ -136,3 +136,37 @@ FAIL
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+func TestFailedInFindsTheMessage(t *testing.T) {
+	const testify = "    a_test.go:4: \n" +
+		"        \tError Trace:\t/x/a_test.go:4\n" +
+		"        \tError:      \tNot equal: \n" +
+		"        \t            \texpected: 1\n" +
+		"        \t            \tactual  : 2\n" +
+		"        \t            \t\n" +
+		"        \t            \tDiff:\n" +
+		"        \tTest:       \tTestOne\n"
+	const failed = "--- FAIL: TestOne (0.00s)\n"
+	for name, c := range map[string]struct{ output, want string }{
+		"testify":                   {failed + testify, "a_test.go:4: Not equal: expected: 1 actual  : 2"},
+		"starts with an empty line": {failed + "    a_test.go:4: \n        got 1\n        want 2\n", "a_test.go:4: got 1"},
+		"empty":                     {failed + "    a_test.go:4: \n", "a_test.go:4:"},
+		"empty, then another":       {failed + "    a_test.go:4: \n    a_test.go:5: why\n", "a_test.go:5: why"},
+		"-v":                        {"=== RUN   TestOne\n" + testify + failed + "=== RUN   TestTwo\n    a_test.go:9: no\n", "a_test.go:4: Not equal: expected: 1 actual  : 2"},
+		"-v with a subtest": {"=== RUN   TestOne\n=== RUN   TestOne/good\n    a_test.go:4: fine\n=== RUN   TestOne/bad\nprinted\n    a_test.go:5: why\n" +
+			failed + "    --- PASS: TestOne/good (0.00s)\n    --- FAIL: TestOne/bad (0.00s)\n", "a_test.go:5: why"},
+		"-v in parallel": {"=== RUN   TestOne\n=== PAUSE TestOne\n=== RUN   TestTwo\n=== PAUSE TestTwo\n=== CONT  TestTwo\n    a_test.go:9: no\n" +
+			"=== NAME  TestOne\n    a_test.go:4: why\n=== NAME  TestTwo\n    a_test.go:9: no\n" + failed, "a_test.go:4: why"},
+		"-v with a panic": {"=== RUN   TestOne\n" + failed + "panic: boom\n", "panic: boom"},
+		// What gotestsum runs.
+		"-json": {"\x16=== RUN   TestOne\n\x16=== RUN   TestOne/good\n    a_test.go:4: fine\n\x16--- PASS: TestOne/good (0.00s)\n" +
+			"\x16=== NAME  TestOne\n\x16=== RUN   TestOne/bad\n\x0f    a_test.go:5: why\x0e\n\x16--- FAIL: TestOne/bad (0.00s)\n" +
+			"\x16=== NAME  TestOne\n\x16" + failed + "\x16=== NAME  \n", "a_test.go:5: why"},
+		"the output of another go test": {failed + "    a_test.go:4: it printed:\n        --- FAIL: TestInner (0.00s)\n            b_test.go:1: inner\n", "a_test.go:4: it printed:"},
+	} {
+		got := failedIn(map[string]string{"/a": c.output}, []string{"/a"})
+		if want := []scanFailed{{"/a", "TestOne", c.want}}; !slices.Equal(got, want) {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
