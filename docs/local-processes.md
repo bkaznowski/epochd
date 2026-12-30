@@ -79,6 +79,10 @@ session.SetTime(target)         // advancing from target
 In a test, use `faketime.NewTestSession(t, target)`: it has tracking on and cleans up when the
 test ends.
 
+Use `session.WaitPID(cmd.Process.Pid)` to wait for a program. With tracking it does not wait
+for output that goes to a buffer (`cmd.Stdout = &buf`), so call `cmd.Wait()` after it, and
+ignore its error, before you read the buffer.
+
 `faketime.Diagnose` returns the same report as `epochd doctor`.
 
 ## Choosing a mode
@@ -117,7 +121,8 @@ What that costs:
 `WithMainThreadTracking` follows only the main thread of each process, which leaves the other
 threads alone. A process started from one of those is then found by sweeping `/proc` every
 100 ms and given the clock's current state; one that goes on to `exec` reads real time until
-the next sweep reaches it.
+the next sweep reaches it. The same goes for a process that calls `exec` itself from another
+thread.
 
 ## Absolute deadlines
 
