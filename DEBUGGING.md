@@ -26,7 +26,7 @@ everything below.
 
 | Mode | How | Needs | Does not work for |
 |---|---|---|---|
-| `ModeVDSO` (default) | ptrace patches the process's vDSO `clock_gettime`, `gettimeofday` and `time` to jump to a trampoline that adds an offset | ptrace permission (see 4.1) | absolute `CLOCK_REALTIME` deadlines passed to the kernel (4.6) |
+| `ModeVDSO` (default) | ptrace patches the process's vDSO `clock_gettime`, `gettimeofday` and `time` to jump to a trampoline that adds an offset | ptrace permission (see 4.1) | absolute `CLOCK_REALTIME` deadlines passed to the kernel (4.6), the extra rights of setuid programs (4.13) |
 | `ModePreload` | `LD_PRELOAD` of `libepochd_preload.so`; the clock is shared memory, so one `SetTime` reaches every process on it | a dynamically linked, non-setuid, non-Go binary | Go binaries, static binaries, setuid/setgid or file-capability binaries, scripts that exec those |
 | `ModePreloadEnv` | `ModePreload` without the check of the launched binary: it only puts the library in the command's environment. For a launcher that cannot load it but execs a dynamic program, such as a static Python `.pex` | the program that is eventually exec'd must be dynamic | a launcher that never execs stays on real time; `Session.PreloadAttached` counts the processes that loaded the library |
 
@@ -168,7 +168,7 @@ without `WithLogger` too, and then writes to `slog.Default`.
 
 The ptrace trace is a property of the whole program, not of one session: the last
 `WithLogger` wins, and it applies to every session and to `inject` called directly.
-`procmem.SetLogger` sets it without a session.
+Without a session, use `EPOCHD_PTRACE_DEBUG`, below.
 
 ### `EPOCHD_PTRACE_DEBUG` (any non-empty value)
 
@@ -239,7 +239,8 @@ when this error would. By hand, check in this order:
    both must be allowed. `grep Seccomp /proc/self/status` says whether a filter is active
    (`2`), and the pod's or container's `securityContext` says which profile.
 2. **Capabilities.** To touch a process that is not your own child you need
-   `CAP_SYS_PTRACE` (`capsh --print`). The DaemonSet adds exactly that, with `hostPID`.
+   `CAP_SYS_PTRACE` (`capsh --print`), unless it runs as your user and `ptrace_scope` is 0.
+   The DaemonSet adds exactly that, with `hostPID`.
 3. **Yama.** `cat /proc/sys/kernel/yama/ptrace_scope`: `0` and `1` work (`1` only for your
    own descendants), `2` needs `CAP_SYS_PTRACE`, `3` forbids it.
 4. **Security modules.** AppArmor and SELinux can deny ptrace on top of all that. This has
@@ -249,16 +250,21 @@ when this error would. By hand, check in this order:
    is non-zero if a debugger, `strace` or an EDR agent already holds it. The same goes the
    other way: none of those can attach to a process that epochd is tracking.
 
+**`opening mem: open /proc/PID/mem: permission denied`** means that the program runs as another
+user than yours, and you do not have `CAP_SYS_PTRACE`. That is common in a container, where even
+root lacks it: a test that is root starts PostgreSQL as `postgres`, or a script under `--track`
+switches user. Add the capability (`docker run --cap-add SYS_PTRACE`), or run everything as that
+other user.
+
 `ModePreload` needs none of this; if you can use it, it is the way around a hostile
 sandbox.
 
 ### 4.2 `preload: binary cannot be affected by LD_PRELOAD`
 
 The wrapped error names the reason: a Go binary (its runtime reads the vDSO directly),
-a statically linked one, a setuid/setgid or file-capability binary (the loader ignores
-`LD_PRELOAD` in secure-execution mode), a script (it may exec something the library
-cannot touch), or a binary for another architecture. Use `ModeVDSO` for it, or
-`WithAutoMode`. `preload.Classify(path)` reports the kind without starting anything.
+a statically linked one, or a binary for another architecture. Use `ModeVDSO` for it, or
+`WithAutoMode`, which also uses ptrace for scripts and setuid programs. To see what
+`WithAutoMode` took a program for, look at `why=` in the log of `WithLogger` (section 3).
 
 ### 4.3 Preload is silently not applied
 
@@ -303,6 +309,10 @@ hands it to the kernel (`pthread_cond_timedwait`, `sem_timedwait`, `clock_nanosl
 an hour ahead means an hour's wait, behind means no wait at all. Preload mode translates
 these. Relative waits and monotonic waits are unaffected.
 
+In both modes, a program that compares the wall clock with a deadline itself follows the fake
+clock. PostgreSQL's timeouts work this way: a jump ahead can end a waiting query at once, and on
+a frozen clock no timeout fires, so a deadlock or `pg_sleep` hangs.
+
 ### 4.7 Time far from now reads wrong, or the API rejects it
 
 A shift is held as whole seconds and nanoseconds, so any `time.Time` works in the library.
@@ -331,8 +341,8 @@ returns (it sets `cmd.Process.Pid` to -1). `ls /proc/self/fd | wc -l` shows the 
 ### 4.10 `ErrPreloadLoaded` on attach
 
 The process already has the preload library, so its clock is already faked and a vDSO patch
-would shift it a second time. Do not attach to it; change its clock through the preload
-`Handle` that started it.
+would shift it a second time. Do not attach to it; change its clock through the `Session` that
+started it.
 
 ### 4.11 A child with `Pdeathsig` dies at the wrong time
 
@@ -349,6 +359,22 @@ Every thread is stopped, the state is written, then they resume; the stop rescan
 pass finds no thread it has not already stopped, because a running thread can clone before
 it is stopped. A process with hundreds of threads takes tens of milliseconds on a machine
 with spare CPUs and much longer on a single CPU.
+
+### 4.13 `sudo` says `effective uid is not 0`
+
+```
+sudo: effective uid is not 0, is /usr/bin/sudo on a file system with the 'nosuid' option set or an NFS file system without root privileges?
+```
+
+The file system is fine. Linux ignores the setuid bit and file capabilities of a program that is
+traced by a process without `CAP_SYS_PTRACE`. The program sees the fake time, but runs without
+its extra rights. This affects a command that `epochd run` or a session starts directly, and with
+`--track` or `WithTracking()` everything that it starts. `epochd scan` can then say that the
+command fails at today's date, although it passes on its own.
+
+Run `epochd` or the test as root (`sudo epochd run ...`), so that nothing inside has to gain
+rights. Or do without tracking, or use preload mode: `sudo` called from a script then works, but
+what it runs reads real time.
 
 ## 5. Isolating a problem
 

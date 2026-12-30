@@ -46,7 +46,7 @@
   <div>Your program<small>asks for the time</small></div><i>→</i><div>vDSO<small>now a jump</small></div><i>→</i><div>epochd code<small>works out the time</small></div><i>→</i><div>Fake time<small>returned</small></div>
 </div>
 <div class="table"><table><thead><tr><th>Function</th><th>x86-64</th><th>arm64</th></tr></thead><tbody><tr><td><code>clock_gettime</code></td><td>Patched</td><td>Patched</td></tr><tr><td><code>gettimeofday</code></td><td>Patched</td><td>Patched</td></tr><tr><td><code>time</code></td><td>Patched</td><td>Not in the vDSO; goes through <code>clock_gettime</code></td></tr></tbody></table></div>
-<p>Only the wall clock is changed. Monotonic and boot-time clocks pass straight through, so the program's timeouts keep working on real time.</p>
+<p>Only the wall clock is changed. Monotonic and boot-time clocks pass straight through, so most timeouts keep working on real time.</p>
 
 <h2 id="update">Changing the time</h2>
 <p>The new code adds an offset to the real time, or returns a fixed instant if the clock is frozen. Moving the clock only rewrites those few bytes, so the process is not paused again. A sequence number stops the process from reading a half-written value.</p>
@@ -67,7 +67,7 @@
 <p><code>faketime</code> and <code>epochd run</code> also offer a mode that patches nothing. A library loaded with <code>LD_PRELOAD</code> replaces the clock functions in dynamically linked programs. It does not work for Go or static binaries. See <a href="faketime.html#modes">the two modes</a>.</p>
 
 <h2 id="access">Access it needs</h2>
-<div class="table"><table><thead><tr><th>Case</th><th>Needs</th></tr></thead><tbody><tr><td>A command you start</td><td>No special permissions</td></tr><tr><td>A process already running</td><td><code>root</code> or <code>CAP_SYS_PTRACE</code>, and <code>ptrace_scope</code> of 1 or lower</td></tr><tr><td>Kubernetes</td><td>An agent on each node with <code>CAP_SYS_PTRACE</code> and <code>hostPID</code>. See <a href="epochd.html#security">security</a>.</td></tr></tbody></table></div>
+<div class="table"><table><thead><tr><th>Case</th><th>Needs</th></tr></thead><tbody><tr><td>A command you start as your own user</td><td>No special permissions</td></tr><tr><td>A process already running</td><td><code>CAP_SYS_PTRACE</code> (or <code>root</code>), or for your own processes a <code>ptrace_scope</code> of 0</td></tr><tr><td>Kubernetes</td><td>An agent on each node with <code>CAP_SYS_PTRACE</code> and <code>hostPID</code>. See <a href="epochd.html#security">security</a>.</td></tr></tbody></table></div>
 <p>For the code-level detail, read <a href="https://github.com/bkaznowski/epochd/blob/main/docs/internals.md">the contributor notes</a>.</p>
 <footer>MIT licensed · <a href="how-it-works.html">How it works</a> · <a href="moving-time.html">What breaks when time moves</a> · <a href="alternatives.html">Alternatives</a> · <a href="https://github.com/bkaznowski/epochd">Source</a> · <a href="https://github.com/bkaznowski/epochd/releases">Releases</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">Debugging guide</a> · <a href="https://github.com/bkaznowski/epochd/blob/main/SECURITY.md">Security</a></footer>
 </main>

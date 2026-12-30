@@ -9,7 +9,9 @@ Linux only.
 epochd run --time=2030-01-01T00:00:00Z [--freeze] [--track] [--mode=vdso|preload] -- COMMAND [ARGS]
 ```
 
-`run` needs no privileges for a process it starts itself.
+`run` needs no privileges for a process it starts itself. Without them, `sudo` and other setuid
+programs do not get their extra rights while they are traced: see
+[Choosing a mode](#choosing-a-mode).
 
 There are two ways to fake the clock, chosen per command with `--mode`:
 
@@ -42,8 +44,8 @@ epochd reset  --pid=PID
 | `--time` | Fake wall-clock time in RFC3339, e.g. `2030-01-01T00:00:00Z` |
 | `--freeze` | Pin the clock at `--time` so it never advances |
 
-**Permissions**: local injection calls `PTRACE_ATTACH`, which requires `CAP_SYS_PTRACE`
-(or `root`) and `ptrace_scope` ≤ 1:
+**Permissions**: attaching to a process needs `CAP_SYS_PTRACE` (or `root`), or for your own
+processes a `ptrace_scope` of 0:
 
 ```bash
 echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
@@ -89,14 +91,20 @@ ignore its error, before you read the buffer.
 
 The mode can also be chosen per process within one `faketime.Session`, with `WithMode`,
 `WithModeFilter` and `Session.StartMode`. `WithAutoMode()` makes the common choice for you:
-preload for a binary that is positively a dynamically linked, non-Go ELF, ptrace for everything else (scripts, Go, static, setuid) and for
-`Attach`.
+preload for a binary that is positively a dynamically linked, non-Go ELF, ptrace for everything
+else (scripts, Go, static, setuid) and for `Attach`.
+
+A setuid program, such as `sudo`, or one with file capabilities gets the fake time from ptrace,
+but Linux gives it its extra rights only if the process that traces it has `CAP_SYS_PTRACE`.
+Without that, it runs as an ordinary program. In preload mode it keeps its rights, and reads real
+time.
 
 `ModePreloadEnv` puts the library in the environment without checking the launcher, which is
 what a statically linked Python `.pex` needs: the launcher ignores the library, and the
 interpreter it execs loads it. Ask for it with `Session.StartMode`. A static program that never
 execs stays on real time without a word; `Session.PreloadAttached()` says whether anything
-loaded the library.
+loaded the library. It does not count programs that run as another user than yours, although they
+are on the fake clock.
 
 A session's preload processes share one clock and one library copy (a single temporary
 directory, not one per process). `WithPreloadDir(dir)` puts it somewhere other than `$TMPDIR`:
@@ -139,6 +147,7 @@ translates those deadlines back to real time for `pthread_cond_timedwait` (and
 means "never". In a frozen clock the deadline is never reached, so the wait lasts as long
 in real time as it was asked to in fake time. Translation happens when the call is made, so
 an offset changed while a process is already blocked does not affect that wait, and a
-`timerfd` that was `dup()`ed is not recognised. **`--mode=vdso` does not translate these:** it
+`timerfd` that was `dup()`ed is not recognised. C++'s `std::future::wait_until` with
+`system_clock` is not translated either; `wait_for` is not affected. **`--mode=vdso` does not translate these:** it
 only changes what the process reads, so there the original problem remains. Relative
 timeouts and the monotonic clocks need nothing and behave normally.

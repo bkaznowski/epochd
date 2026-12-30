@@ -158,9 +158,10 @@ Key design choices:
   contains an absolute address, a GOT/PLT entry or a `call`.
 - **`clock_gettime` intercepts `CLOCK_REALTIME` and `CLOCK_REALTIME_COARSE`** (same wall
   clock, the latter is just a faster/coarser read of it). `CLOCK_MONOTONIC`,
-  `CLOCK_BOOTTIME`, etc. deliberately pass through unchanged, so internal
-  timeout/latency logic in the target process (e.g. PostgreSQL's `statement_timeout`,
-  lock waits) keeps seeing real elapsed time.
+  `CLOCK_BOOTTIME`, etc. deliberately pass through unchanged, so
+  timeouts and latency measurements that use them keep seeing real elapsed time. Not every
+  program's do: PostgreSQL compares `statement_timeout` and lock waits with the wall clock, so
+  they follow the fake one.
 - **`gettimeofday` and `time` are also intercepted**, not just `clock_gettime`: they are
   independent functions at independent vDSO addresses, not aliases, and PostgreSQL's
   `GetCurrentTimestamp()` calls `gettimeofday`, not `clock_gettime`.
@@ -282,7 +283,7 @@ as closures over a channel and executed on that pinned thread.
 | | `StartAndFollowChild` | `Seize` |
 |---|---|---|
 | Mechanism | The child calls `PTRACE_TRACEME` and stops at its `exec` | `PTRACE_SEIZE` and `PTRACE_INTERRUPT` on every thread |
-| Requires | Starting the process | `CAP_SYS_PTRACE` + `ptrace_scope ≤ 1` |
+| Requires | Starting the process, and `CAP_SYS_PTRACE` if it runs as another user | `CAP_SYS_PTRACE`, or for your own processes `ptrace_scope` 0 |
 | Used by | `epochd run` and `scan`, `Session.Start` | `epochd inject` and `docker`, `Session.Attach`, the agent |
 
 `PTRACE_SEIZE` is used and not `PTRACE_ATTACH` because it sends the target no `SIGSTOP`.
