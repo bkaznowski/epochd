@@ -172,13 +172,14 @@ func WithAutoModeLenient() SessionOption {
 // pickMode applies the precedence between the ways a mode can be chosen:
 // an explicit StartMode, then the filter, then auto mode, then the default.
 func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) Mode {
-	m, _ := pickModeWhy(path, attach, explicit, def, filter, auto)
+	m, _ := pickModeWhy(path, path, attach, explicit, def, filter, auto)
 	return m
 }
 
 // pickModeWhy is pickMode that also says why, for the session's debug log: which rule
-// decided, and for auto mode what the binary was classified as.
-func pickModeWhy(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) (Mode, string) {
+// decided, and for auto mode what the binary was classified as. file is where the program
+// can be read, which path does not say when it is relative to the command's own directory.
+func pickModeWhy(path, file string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) (Mode, string) {
 	switch {
 	case explicit != nil:
 		return *explicit, "StartMode"
@@ -188,7 +189,7 @@ func pickModeWhy(path string, attach bool, explicit *Mode, def Mode, filter Mode
 		if attach {
 			return ModeVDSO, "auto: a running process can only be attached with vdso"
 		}
-		kind := preload.Classify(path)
+		kind := preload.Classify(file)
 		switch {
 		case kind == preload.KindDynamic:
 			return ModePreload, "auto: dynamically linked binary"
@@ -313,7 +314,8 @@ type TrackingFilter func(path string) bool
 //
 // In exchange, a process started from another thread is only found by looking for new
 // processes every 100 ms. Until then it misses changes to the clock, and if it has called
-// exec it reads real time. Go programs, among others, start processes from any thread.
+// exec it reads real time. So does a process that calls exec itself from another thread.
+// Go programs, among others, do both from any thread.
 //
 // Combined with WithTrackingFilter, the filter still decides which processes are tracked.
 func WithMainThreadTracking() SessionOption {

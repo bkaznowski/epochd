@@ -93,7 +93,7 @@ func testTrackerFollowsForks(t *testing.T, mainThreadOnly bool) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeForkerHelper", "-test.v")
 	cmd.Env = append(os.Environ(), forkerEnv+"=1")
 	cmd.Stdout = pw
-	ct, err := startTracked("StartWithTracking", cmd, time.Now().Add(firstOffset), false, mainThreadOnly)
+	ct, err := startTracked("StartWithTracking", cmd, clockAt(time.Now().Add(firstOffset), false), mainThreadOnly)
 	pw.Close()
 	if err != nil {
 		t.Fatalf("StartWithTracking: %v", err)
@@ -228,7 +228,7 @@ func testSweepFreezes(t *testing.T, want int, cmd *exec.Cmd) {
 	first := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	second := time.Date(2031, 6, 1, 12, 0, 0, 0, time.UTC)
 	cmd.Stdout = pw
-	ct, err := startTracked("StartFrozenWithTracking", cmd, first, true, true)
+	ct, err := startTracked("StartFrozenWithTracking", cmd, clockAt(first, true), true)
 	pw.Close()
 	if err != nil {
 		t.Fatal(err)

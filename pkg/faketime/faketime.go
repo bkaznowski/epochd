@@ -12,7 +12,9 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -47,20 +49,21 @@ type Handle struct {
 	// warnAboutChildren. Guarded by the session's opMu.
 	warned bool
 
+	// mu is held while the clock is written to the process as well, so that the last write
+	// is always of the clock recorded here. Lock order: ChildTracker.mu, then this.
 	mu    sync.Mutex
-	clock // what the process is on, or, during an exec, is to be put on; guarded by mu
+	clock // what the process is on, or is about to be put on; guarded by mu
+	// rehookErr is why the tracker could not hook the process again after an exec. Guarded
+	// by mu.
+	rehookErr error
 }
 
-func newAdvancingHandle(h *inject.Handle, target time.Time) *Handle {
-	return &Handle{h: h, clock: clockAt(target, false)}
+func newHandle(ih *inject.Handle, k clock) *Handle {
+	return &Handle{h: ih, clock: k}
 }
 
-func newFrozenHandle(h *inject.Handle, target time.Time) *Handle {
-	return &Handle{h: h, clock: clockAt(target, true)}
-}
-
-func newPreloadHandle(pre *preload.Handle, pid int, target time.Time, frozen bool) *Handle {
-	return &Handle{pre: pre, pid: pid, clock: clockAt(target, frozen)}
+func newPreloadHandle(pre *preload.Handle, pid int, k clock) *Handle {
+	return &Handle{pre: pre, pid: pid, clock: k}
 }
 
 // backend returns the vDSO injection handle currently behind h. Exec
@@ -112,12 +115,21 @@ func (h *Handle) EffectiveTime() time.Time {
 //
 // Deprecated: use a Session, and Session.Start. It will be removed before v1.0.0.
 func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
+	return startUntracked(cmd, clockAt(target, false))
+}
+
+// startUntracked is Start and StartFrozen.
+func startUntracked(cmd *exec.Cmd, k clock) (*Handle, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Ptrace = true
 	scrubPreloadEnv(cmd)
-	h, err := inject.InjectAtTimeFollowChild(cmd, target)
+	start := inject.InjectAtTimeFollowChild
+	if k.frozen {
+		start = inject.InjectFrozenFollowChild
+	}
+	h, err := start(cmd, k.effectiveTime())
 	if err != nil {
 		if cmd.Process != nil {
 			cmd.Process.Kill() //nolint:errcheck
@@ -125,7 +137,7 @@ func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 		}
 		return nil, fmt.Errorf("faketime: %w", explainPtrace(err))
 	}
-	return newAdvancingHandle(h, target), nil
+	return newHandle(h, k), nil
 }
 
 // StartFrozen starts cmd with the clock frozen at target. Unlike Start, the
@@ -135,20 +147,7 @@ func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 //
 // Deprecated: use a Session, and call Session.Freeze before Session.Start. It will be removed before v1.0.0.
 func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
-	cmd.SysProcAttr.Ptrace = true
-	scrubPreloadEnv(cmd)
-	h, err := inject.InjectFrozenFollowChild(cmd, target)
-	if err != nil {
-		if cmd.Process != nil {
-			cmd.Process.Kill() //nolint:errcheck
-			cmd.Wait()         //nolint:errcheck
-		}
-		return nil, fmt.Errorf("faketime: %w", explainPtrace(err))
-	}
-	return newFrozenHandle(h, target), nil
+	return startUntracked(cmd, clockAt(target, true))
 }
 
 // StartPreload is like Start but fakes the clock with LD_PRELOAD instead of
@@ -178,17 +177,16 @@ func StartFrozenPreload(cmd *exec.Cmd, target time.Time) (*Handle, error) {
 }
 
 func startPreload(cmd *exec.Cmd, target time.Time, frozen bool) (*Handle, error) {
-	var pre *preload.Handle
-	var err error
+	k := clockAt(target, frozen)
+	start := preload.Start
 	if frozen {
-		pre, err = preload.StartFrozen(cmd, target)
-	} else {
-		pre, err = preload.Start(cmd, target)
+		start = preload.StartFrozen
 	}
+	pre, err := start(cmd, target)
 	if err != nil {
 		return nil, fmt.Errorf("faketime: preload: %w", err)
 	}
-	return newPreloadHandle(pre, cmd.Process.Pid, target, frozen), nil
+	return newPreloadHandle(pre, cmd.Process.Pid, k), nil
 }
 
 // sharedPreload returns the session's one preload clock, creating it (and so the
@@ -196,7 +194,7 @@ func startPreload(cmd *exec.Cmd, target time.Time, frozen bool) (*Handle, error)
 // process the session starts in a preload mode shares it, rather than each
 // getting a directory and a library copy of its own: a session that starts sixty
 // processes makes one directory, not sixty. Its state is kept current by
-// applyAll, so it follows SetTime, Freeze, Advance and Reset whether or not any
+// applyLocked, so it follows SetTime, Freeze, Advance and Reset whether or not any
 // process handle is left.
 func (s *Session) sharedPreload() (*preload.Handle, error) {
 	s.mu.Lock()
@@ -222,7 +220,7 @@ func (s *Session) sharedPreload() (*preload.Handle, error) {
 
 // startSessionPreload starts cmd on the session's shared preload clock.
 // unchecked skips the check of cmd's own binary (ModePreloadEnv).
-func (s *Session) startSessionPreload(cmd *exec.Cmd, target time.Time, frozen, unchecked bool) (*Handle, error) {
+func (s *Session) startSessionPreload(cmd *exec.Cmd, k clock, unchecked bool) (*Handle, error) {
 	pre, err := s.sharedPreload()
 	if err != nil {
 		return nil, err
@@ -235,7 +233,7 @@ func (s *Session) startSessionPreload(cmd *exec.Cmd, target time.Time, frozen, u
 	if err != nil {
 		return nil, fmt.Errorf("faketime: preload: %w", err)
 	}
-	h := newPreloadHandle(pre, cmd.Process.Pid, target, frozen)
+	h := newPreloadHandle(pre, cmd.Process.Pid, k)
 	h.shared = true
 	return h, nil
 }
@@ -245,14 +243,23 @@ func (s *Session) startSessionPreload(cmd *exec.Cmd, target time.Time, frozen, u
 //
 // Deprecated: use a Session, and Session.Attach. It will be removed before v1.0.0.
 func Attach(pid int, target time.Time) (*Handle, error) {
+	return attachUntracked("Attach", pid, clockAt(target, false))
+}
+
+// attachUntracked is Attach and AttachFrozen; name is the one to blame in errors.
+func attachUntracked(name string, pid int, k clock) (*Handle, error) {
 	if err := checkNotPreloaded(pid); err != nil {
 		return nil, err
 	}
-	h, err := inject.InjectAtTime(pid, target)
-	if err != nil {
-		return nil, fmt.Errorf("faketime: Attach pid %d: %w", pid, explainPtrace(err))
+	attach := inject.InjectAtTime
+	if k.frozen {
+		attach = inject.InjectFrozen
 	}
-	return newAdvancingHandle(h, target), nil
+	h, err := attach(pid, k.effectiveTime())
+	if err != nil {
+		return nil, fmt.Errorf("faketime: %s pid %d: %w", name, pid, explainPtrace(err))
+	}
+	return newHandle(h, k), nil
 }
 
 // AttachFrozen injects a frozen clock into an already-running process.
@@ -260,14 +267,7 @@ func Attach(pid int, target time.Time) (*Handle, error) {
 //
 // Deprecated: use a Session, and call Session.Freeze before Session.Attach. It will be removed before v1.0.0.
 func AttachFrozen(pid int, target time.Time) (*Handle, error) {
-	if err := checkNotPreloaded(pid); err != nil {
-		return nil, err
-	}
-	h, err := inject.InjectFrozen(pid, target)
-	if err != nil {
-		return nil, fmt.Errorf("faketime: AttachFrozen pid %d: %w", pid, explainPtrace(err))
-	}
-	return newFrozenHandle(h, target), nil
+	return attachUntracked("AttachFrozen", pid, clockAt(target, true))
 }
 
 // Close releases the resources behind a preload Handle (its shared state and
@@ -297,37 +297,13 @@ func (h *Handle) PreloadAttached() (n int, ok bool) {
 // SetTime updates the fake time without stopping the process (process_vm_writev
 // for the vDSO backend, a shared-memory write for the preload backend).
 func (h *Handle) SetTime(target time.Time) error {
-	var err error
-	if h.pre != nil {
-		err = h.pre.SetTime(target)
-	} else {
-		err = h.backend().SetTime(target)
-	}
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.clock = clockAt(target, false)
-	h.mu.Unlock()
-	return nil
+	return h.set(clockAt(target, false))
 }
 
 // Freeze freezes the process's clock at target. Every subsequent call to
 // clock_gettime in the target process returns exactly target.
 func (h *Handle) Freeze(target time.Time) error {
-	var err error
-	if h.pre != nil {
-		err = h.pre.Freeze(target)
-	} else {
-		err = h.backend().Freeze(target)
-	}
-	if err != nil {
-		return err
-	}
-	h.mu.Lock()
-	h.clock = clockAt(target, true)
-	h.mu.Unlock()
-	return nil
+	return h.set(clockAt(target, true))
 }
 
 // Advance shifts the current fake time by d (may be negative to rewind).
@@ -335,13 +311,8 @@ func (h *Handle) Freeze(target time.Time) error {
 // frozen point shifts by d. The clock mode (advancing or frozen) is preserved.
 func (h *Handle) Advance(d time.Duration) error {
 	h.mu.Lock()
-	frozen := h.frozen
-	target := h.effectiveTime().Add(d)
-	h.mu.Unlock()
-	if frozen {
-		return h.Freeze(target)
-	}
-	return h.SetTime(target)
+	defer h.mu.Unlock()
+	return h.setLocked(h.shifted(d))
 }
 
 // Reset snaps the process back to the real clock. Equivalent to SetTime(time.Now()).
@@ -417,8 +388,8 @@ func NewSession(target time.Time, opts ...SessionOption) *Session {
 // Use Session.WaitPID(cmd.Process.Pid), not cmd.Wait(), to learn when cmd
 // exits — it works the same way whether or not cmd ends up tracked, so
 // callers don't need to know or care which applies; see WaitPID's doc
-// comment for why calling cmd.Wait() directly should be avoided. Use Session.Stop
-// to stop cmd.
+// comment for why calling cmd.Wait() directly should be avoided, and for what to do
+// before reading output that cmd writes to a buffer. Use Session.Stop to stop cmd.
 //
 // WaitPID is only required for a process the session tracks (WithTracking),
 // because the tracker also waits on it. For any other process, including every
@@ -463,19 +434,10 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 
 func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 	s.mu.Lock()
-	target := s.effectiveTime()
-	frozen := s.frozen
-	tracking := s.tracking
-	mainThreadOnly := s.mainThreadOnly
-	trackingFilter := s.trackingFilter
-	fakeTimeFilter := s.fakeTimeFilter
-	mode := s.mode
-	modeFilter := s.modeFilter
-	auto := s.auto
-	gen0 := s.gen
+	k, gen0 := s.clock, s.gen
 	s.mu.Unlock()
 
-	if fakeTimeFilter != nil && !fakeTimeFilter(cmd.Path) {
+	if s.fakeTimeFilter != nil && !s.fakeTimeFilter(cmd.Path) {
 		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "path", cmd.Path)
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("faketime: Session.Start: %w", err)
@@ -486,69 +448,58 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		return nil
 	}
 
-	mode, why := pickModeWhy(cmd.Path, false, explicit, mode, modeFilter, auto)
+	mode, why := pickModeWhy(cmd.Path, programFile(cmd), false, explicit, s.mode, s.modeFilter, s.auto)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Start: %w", err)
 	}
-	s.logger().Debug("starting", "path", cmd.Path, "mode", mode, "why", why, "frozen", frozen, "target", target)
+	s.logger().Debug("starting", "path", cmd.Path, "mode", mode, "why", why, "frozen", k.frozen, "target", k.effectiveTime())
 
 	// Preload mode needs no tracer: descendants inherit the clock through the
 	// environment, so the tracking switch and filter are irrelevant here.
 	if mode.usesPreload() {
-		h, err := s.startSessionPreload(cmd, target, frozen, mode == ModePreloadEnv)
+		h, err := s.startSessionPreload(cmd, k, mode == ModePreloadEnv)
 		if err != nil {
 			return err
 		}
 		h.path = cmd.Path
 		return s.publish(gen0, cmd.Process.Pid, func() {
-			s.handles = append(s.handles, h)
 			s.addCmdLocked(cmd)
-		}, h.bring)
+			s.handles = append(s.handles, h)
+		}, h.apply)
 	}
 
-	if trackingFilter != nil {
-		tracking = trackingFilter(cmd.Path)
+	tracking := s.tracking
+	if s.trackingFilter != nil {
+		tracking = s.trackingFilter(cmd.Path)
 	}
 
 	if tracking {
-		var ct *ChildTracker
-		var err error
-		if frozen {
-			ct, err = startTracked("StartFrozenWithTracking", cmd, target, true, mainThreadOnly)
-		} else {
-			ct, err = startTracked("StartWithTracking", cmd, target, false, mainThreadOnly)
-		}
+		ct, err := startTracked("Session.Start", cmd, k, s.mainThreadOnly)
 		if err != nil {
 			return err
 		}
 		ct.Handle.path = cmd.Path
 		ct.started = true
 		return s.publish(gen0, cmd.Process.Pid, func() {
+			s.addCmdLocked(cmd)
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
-			s.addCmdLocked(cmd)
 			// The tracker reaps this process, so nothing will ever call cmd.Wait on it:
 			// the session lets go of the command once the process is gone. Only now that
 			// it is on the list, because it may be gone already.
 			go s.forgetCmdWhenGone(ct, cmd.Process.Pid, cmd)
-		}, ct.bring)
+		}, ct.applyToTree)
 	}
 
-	var h *Handle
-	var err error
-	if frozen {
-		h, err = StartFrozen(cmd, target)
-	} else {
-		h, err = Start(cmd, target)
-	}
+	h, err := startUntracked(cmd, k)
 	if err != nil {
 		return err
 	}
 	h.path = cmd.Path
 	return s.publish(gen0, cmd.Process.Pid, func() {
-		s.handles = append(s.handles, h)
 		s.addCmdLocked(cmd)
-	}, h.bring)
+		s.handles = append(s.handles, h)
+	}, h.apply)
 }
 
 // publish adds a process that has just been started or attached to the session
@@ -561,40 +512,35 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 // opMu keeps such an update from running between the add and the check: either it
 // finished before (the generation has moved, so the process is brought up to date
 // here) or it starts after (and the process is in the session for it).
-func (s *Session) publish(gen0 uint64, pid int, add func(), bring func(target time.Time, frozen bool) error) error {
+//
+// apply puts the process on a clock, and does not report one that has exited as an error:
+// a short program can be over by the time it is published.
+func (s *Session) publish(gen0 uint64, pid int, add func(), apply func(clock) (gone bool, err error)) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
 	s.mu.Lock()
 	add()
 	moved := s.gen != gen0
-	target, frozen := s.effectiveTime(), s.frozen
+	k := s.clock
 	s.mu.Unlock()
 
 	if !moved {
 		return nil
 	}
-	if err := bring(target, frozen); err != nil {
+	if _, err := apply(k); err != nil {
 		return fmt.Errorf("faketime: process %d was started, but its clock could not be brought up to date with a change made while it started: %w", pid, err)
 	}
 	return nil
 }
 
-// bring puts a handle on the clock (target, frozen) without changing the
-// process's mode logic: used to catch a new process up with its session.
-func (h *Handle) bring(target time.Time, frozen bool) error {
-	if frozen {
-		return h.Freeze(target)
+// programFile returns a path at which cmd's program can be read. A relative cmd.Path is
+// relative to cmd.Dir, and not to this process's directory.
+func programFile(cmd *exec.Cmd) string {
+	if cmd.Dir == "" || filepath.IsAbs(cmd.Path) || !strings.Contains(cmd.Path, "/") {
+		return cmd.Path
 	}
-	return h.SetTime(target)
-}
-
-// bring is Handle.bring for a tracked process and the children seen so far.
-func (c *ChildTracker) bring(target time.Time, frozen bool) error {
-	if frozen {
-		return c.Freeze(target)
-	}
-	return c.SetTime(target)
+	return cmd.Dir + "/" + cmd.Path // not filepath.Join, which goes wrong with ".." after a symlink
 }
 
 // Attach attaches to an already-running process and adds it to the session.
@@ -617,30 +563,21 @@ func (s *Session) Attach(pid int) error {
 
 func (s *Session) attachProcess(pid int) error {
 	s.mu.Lock()
-	target := s.effectiveTime()
-	frozen := s.frozen
-	tracking := s.tracking
-	mainThreadOnly := s.mainThreadOnly
-	trackingFilter := s.trackingFilter
-	fakeTimeFilter := s.fakeTimeFilter
-	mode := s.mode
-	modeFilter := s.modeFilter
-	auto := s.auto
-	gen0 := s.gen
+	k, gen0 := s.clock, s.gen
 	s.mu.Unlock()
 
 	var path string
-	if trackingFilter != nil || fakeTimeFilter != nil || modeFilter != nil {
+	if s.trackingFilter != nil || s.fakeTimeFilter != nil || s.modeFilter != nil {
 		path = readBinaryPath(pid)
 	}
 
-	if fakeTimeFilter != nil && !fakeTimeFilter(path) {
+	if s.fakeTimeFilter != nil && !s.fakeTimeFilter(path) {
 		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "pid", pid, "path", path)
 		return nil
 	}
 
-	mode, why := pickModeWhy(path, true, nil, mode, modeFilter, auto)
-	s.logger().Debug("attaching", "pid", pid, "path", path, "mode", mode, "why", why, "tracking", tracking, "frozen", frozen, "target", target)
+	mode, why := pickModeWhy(path, path, true, nil, s.mode, s.modeFilter, s.auto)
+	s.logger().Debug("attaching", "pid", pid, "path", path, "mode", mode, "why", why, "tracking", s.tracking, "frozen", k.frozen, "target", k.effectiveTime())
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Attach pid %d: %w", pid, err)
 	}
@@ -652,18 +589,13 @@ func (s *Session) attachProcess(pid int) error {
 		return fmt.Errorf("faketime: Session.Attach pid %d: %s cannot attach to a running process; use ModeVDSO (WithModeFilter can pick it per process)", pid, mode.constName())
 	}
 
-	if trackingFilter != nil {
-		tracking = trackingFilter(path)
+	tracking := s.tracking
+	if s.trackingFilter != nil {
+		tracking = s.trackingFilter(path)
 	}
 
 	if tracking {
-		var ct *ChildTracker
-		var err error
-		if frozen {
-			ct, err = attachTracked("AttachFrozenWithTracking", pid, target, true, mainThreadOnly)
-		} else {
-			ct, err = attachTracked("AttachWithTracking", pid, target, false, mainThreadOnly)
-		}
+		ct, err := attachTracked("Session.Attach", pid, k, s.mainThreadOnly)
 		if err != nil {
 			return err
 		}
@@ -671,23 +603,17 @@ func (s *Session) attachProcess(pid int) error {
 		return s.publish(gen0, pid, func() {
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
-		}, ct.bring)
+		}, ct.applyToTree)
 	}
 
-	var h *Handle
-	var err error
-	if frozen {
-		h, err = AttachFrozen(pid, target)
-	} else {
-		h, err = Attach(pid, target)
-	}
+	h, err := attachUntracked("Session.Attach", pid, k)
 	if err != nil {
 		return err
 	}
 	h.path = readBinaryPath(pid)
 	return s.publish(gen0, pid, func() {
 		s.handles = append(s.handles, h)
-	}, h.bring)
+	}, h.apply)
 }
 
 // SetTime updates the fake time for all processes in the session concurrently.
@@ -704,28 +630,20 @@ func (s *Session) attachProcess(pid int) error {
 func (s *Session) SetTime(target time.Time) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	return s.setTimeLocked(target)
-}
-
-func (s *Session) setTimeLocked(target time.Time) error {
-	return s.logClockChange("SetTime", target, s.applyAllLocked(func(h *Handle) error { return h.SetTime(target) }, func(p *preload.Handle) error { return p.SetTime(target) }, target, false))
+	return s.logClockChange("SetTime", s.applyLocked(clockAt(target, false)))
 }
 
 // Freeze freezes the clock at target for all processes in the session concurrently.
 func (s *Session) Freeze(target time.Time) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	return s.freezeLocked(target)
+	return s.logClockChange("Freeze", s.applyLocked(clockAt(target, true)))
 }
 
-func (s *Session) freezeLocked(target time.Time) error {
-	return s.logClockChange("Freeze", target, s.applyAllLocked(func(h *Handle) error { return h.Freeze(target) }, func(p *preload.Handle) error { return p.Freeze(target) }, target, true))
-}
-
-// logClockChange logs a SetTime or Freeze and passes err through. The count is of the
+// logClockChange logs a change of the clock and passes err through. The count is of the
 // session's handles, which is what the change was applied to.
-func (s *Session) logClockChange(op string, target time.Time, err error) error {
-	l := s.logger()
+func (s *Session) logClockChange(op string, err error) error {
+	l, target := s.logger(), s.EffectiveTime()
 	if err != nil {
 		l.Warn(op+" did not reach every process", "target", target, "processes", s.Len(), "err", err)
 	} else {
@@ -747,13 +665,9 @@ func (s *Session) Advance(d time.Duration) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mu.Lock()
-	frozen := s.frozen
-	target := s.effectiveTime().Add(d)
+	k := s.shifted(d)
 	s.mu.Unlock()
-	if frozen {
-		return s.freezeLocked(target)
-	}
-	return s.setTimeLocked(target)
+	return s.logClockChange("Advance", s.applyLocked(k))
 }
 
 // Reset snaps all processes back to the real clock.
@@ -813,6 +727,8 @@ func (s *Session) PreloadAttached() (n int, ok bool) {
 // library, and is required for that reason. Call it after the processes (and
 // their descendants) have exited; the fake clock is gone once it returns, so
 // call Reset first if you still want the processes on real time.
+//
+// Closing a session again does nothing more.
 func (s *Session) Close() error {
 	s.mu.Lock()
 	trackers := make([]*ChildTracker, len(s.trackers))
@@ -841,85 +757,6 @@ func (s *Session) Close() error {
 	return errors.Join(append(errs, preErrs...)...)
 }
 
-// applyAllLocked puts the session and everything in it on the clock that reads target now:
-// it calls fn on every handle concurrently, writes the session's shared preload clock with
-// preloadFn if there is one, and then commits the new clock to the session, whether or not
-// every process was reached.
-//
-// A process that has gone is not an error: its handle is dropped and the update
-// goes on without it. That is decided by looking at the process, not only at the
-// error, because what a write to a dead process reports depends on whether it is
-// a zombie waiting to be reaped, a recycled pid or already gone. Every other
-// per-handle error is joined and returned, naming the pid and the program.
-// The caller holds opMu.
-func (s *Session) applyAllLocked(fn func(*Handle) error, preloadFn func(*preload.Handle) error, target time.Time, frozen bool) error {
-	s.mu.Lock()
-	handles := slices.Clone(s.handles)
-	nPrimary := len(handles)
-	tracker := make(map[*Handle]*ChildTracker, len(s.trackers)) // by the handle of its parent
-	for _, ct := range s.trackers {
-		tracker[ct.Handle] = ct
-		handles = append(handles, ct.Children()...)
-	}
-	pre := s.pre
-	s.mu.Unlock()
-
-	followed := func(i int) bool { return i >= nPrimary || tracker[handles[i]] != nil }
-	errs := applyEach(handles, fn, followed)
-
-	// The preload clock belongs to the session, not to any one process: write it
-	// even when every process that used it has gone, since descendants of those
-	// processes still read it.
-	var preErr error
-	if pre != nil {
-		if err := preloadFn(pre); err != nil {
-			preErr = fmt.Errorf("preload clock: %w", err)
-		}
-	}
-
-	// The session's own clock is committed even when some process could not be
-	// reached. It has to agree with the shared preload clock, which was written
-	// above, and with every process that was reached, or the next Advance or Start
-	// would build on a time nothing is on. The error says who was missed.
-	s.mu.Lock()
-	s.clock = clockAt(target, frozen)
-	next := s.clock
-	s.gen++
-	s.mu.Unlock()
-
-	dead := map[*Handle]bool{}
-	for i, h := range handles {
-		if followed(i) && errors.Is(errs[i], inject.ErrHooksLost) {
-			// Still not hooked again. The tracker gives it the new clock when it is. One
-			// that has gone, or a stray that exec'd, is for the tracker to deal with too
-			// (see sweepStrays). Only a tracker that failed leaves its parent behind.
-			err := h.catchUp(next)
-			if ct := tracker[h]; ct == nil || ct.Err() == nil {
-				err = nil
-			}
-			errs[i] = err
-		}
-		switch {
-		case errs[i] == nil:
-		case errors.Is(errs[i], unix.ESRCH), i < nPrimary && !h.IsAlive():
-			dead[h] = i < nPrimary // the tracker removes its children itself
-			errs[i] = nil
-		default:
-			errs[i] = fmt.Errorf("pid %d (%s): %w", h.PID(), h.describe(), errs[i])
-		}
-	}
-	if len(dead) > 0 {
-		s.mu.Lock()
-		s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return dead[h] })
-		s.mu.Unlock()
-	}
-
-	if err := errors.Join(append(errs, preErr)...); err != nil {
-		return fmt.Errorf("faketime: applyAll: %w", err)
-	}
-	return nil
-}
-
 // describe names the program behind h for an error message: the path it was
 // started with if known, otherwise what the process is running now.
 func (h *Handle) describe() string {
@@ -934,52 +771,44 @@ func (h *Handle) describe() string {
 
 // Prune removes handles for processes that are no longer alive and returns the
 // number of handles removed. For sessions created with WithTracking, trackers
-// whose parent process has exited are also closed and removed. A preload handle
+// whose parent process has exited are also closed and removed, unless they still
+// follow child processes that it left behind: those stay on the session's clock, and
+// their tracker goes with the first Prune after they have exited. A preload handle
 // process that has exited is dropped like any other: the clock belongs to the
 // session, so descendants it left behind stay on it and still follow SetTime.
 func (s *Session) Prune() int {
-	// Determine which trackers are dead outside the lock (IsAlive is cheap).
 	s.mu.Lock()
-	liveTrackers := make([]*ChildTracker, 0, len(s.trackers))
-	var deadTrackers []*ChildTracker
+	var kept, done []*ChildTracker
+	parentGone := make(map[*Handle]bool, len(s.trackers))
+	n := 0
 	for _, ct := range s.trackers {
-		if ct.Handle.IsAlive() {
-			liveTrackers = append(liveTrackers, ct)
+		gone := ct.parentDead()
+		parentGone[ct.Handle] = gone
+		if gone && !ct.pruned {
+			ct.pruned = true
+			n++
+		}
+		if gone && !ct.hasLiveChildren() {
+			done = append(done, ct)
 		} else {
-			deadTrackers = append(deadTrackers, ct)
+			kept = append(kept, ct)
 		}
 	}
-	s.trackers = liveTrackers
-
-	// Build a set of handles to remove: dead tracker parents + dead standalone handles.
-	deadSet := make(map[*Handle]bool, len(deadTrackers))
-	for _, ct := range deadTrackers {
-		deadSet[ct.Handle] = true
-	}
-	liveTrackerHandles := make(map[*Handle]bool, len(liveTrackers))
-	for _, ct := range liveTrackers {
-		liveTrackerHandles[ct.Handle] = true
-	}
-
-	n := len(deadTrackers)
-	live := make([]*Handle, 0, len(s.handles))
-	for _, h := range s.handles {
-		switch {
-		case deadSet[h]:
-			// dead tracker parent — already counted above
-		case liveTrackerHandles[h]:
-			live = append(live, h) // alive tracker parent, keep
-		case h.IsAlive():
-			live = append(live, h)
-		default:
-			n++ // dead standalone handle
+	s.trackers = kept
+	s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool {
+		if gone, tracked := parentGone[h]; tracked {
+			return gone // counted above
 		}
-	}
-	s.handles = live
+		if h.IsAlive() {
+			return false
+		}
+		n++
+		return true
+	})
 	s.mu.Unlock()
 
-	// Close dead trackers outside the lock — Close waits for the watchLoop goroutine.
-	for _, ct := range deadTrackers {
+	// Close the trackers outside the lock — Close waits for the watchLoop goroutine.
+	for _, ct := range done {
 		ct.Close() //nolint:errcheck
 	}
 	return n
@@ -1014,6 +843,17 @@ var errNotInSession = errors.New("not found in this session")
 // Either way, callers should use WaitPID instead of calling cmd.Wait()
 // directly on a cmd added to this Session via Start.
 //
+// There is one difference. If cmd.Stdout or cmd.Stderr is a buffer, or anything else that
+// is not an *os.File, a goroutine copies the output to it, and only cmd.Wait waits for
+// that goroutine. For a tracked process WaitPID does not, so call cmd.Wait before reading
+// the buffer, once WaitPID has returned:
+//
+//	ws, err := s.WaitPID(cmd.Process.Pid)
+//	_ = cmd.Wait() // waits for the output; ws has the exit status, so ignore the error
+//
+// WaitPID leaves this to the caller because cmd.Wait also waits for every child process
+// that still has the output open, and closes what cmd.StdoutPipe returned.
+//
 // One resource note for tracked processes. Go keeps a process descriptor (a pidfd)
 // for every command it starts, and releases it in cmd.Wait. A tracked process is
 // reaped by its tracker and never goes through cmd.Wait, so its descriptor is held
@@ -1028,14 +868,7 @@ var errNotInSession = errors.New("not found in this session")
 // but its cmd/tracker can no longer be found — e.g. after Prune).
 func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 	s.mu.Lock()
-	var ct *ChildTracker
-	for _, t := range s.trackers {
-		if t.parentPID == pid {
-			ct = t
-			break
-		}
-	}
-	if ct != nil {
+	if ct := s.trackerOfLocked(pid); ct != nil {
 		s.mu.Unlock()
 		return ct.Wait()
 	}
@@ -1076,14 +909,35 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 	return cw.ws, cw.err
 }
 
-// addCmdLocked records a command the session started, by pid. A result cached for an
-// earlier process that had the same pid is dropped: it is not this one's.
+// trackerOfLocked returns the tracker of a process the session started or attached to, or
+// nil if it has none. The caller holds mu.
+func (s *Session) trackerOfLocked(pid int) *ChildTracker {
+	for _, ct := range slices.Backward(s.trackers) {
+		if ct.parentPID == pid && !ct.pidReused {
+			return ct
+		}
+	}
+	return nil
+}
+
+// addCmdLocked records a command the session started, by pid. What the session still has
+// of an earlier process with the same pid is not this one's. That process has gone, so its
+// handle and the result cached for it are dropped. Its tracker stays, for the child
+// processes that it may still follow. Call it before adding the new process's own handle
+// and tracker.
 func (s *Session) addCmdLocked(cmd *exec.Cmd) {
 	if s.cmds == nil {
 		s.cmds = make(map[int]*exec.Cmd)
 	}
-	s.cmds[cmd.Process.Pid] = cmd
-	delete(s.cmdWaiters, cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	s.cmds[pid] = cmd
+	delete(s.cmdWaiters, pid)
+	for _, ct := range s.trackers {
+		if ct.parentPID == pid {
+			ct.pidReused = true
+		}
+	}
+	s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return h.PID() == pid })
 }
 
 // forgetCmd stops the session holding cmd. The session keeps every command it starts
@@ -1102,15 +956,8 @@ func (s *Session) forgetCmd(pid int, cmd *exec.Cmd) {
 // process is still running, detached, and stays on the list so that it can still be
 // found and cleaned up.
 func (s *Session) forgetCmdWhenGone(ct *ChildTracker, pid int, cmd *exec.Cmd) {
-	select {
-	case <-ct.parentExitCh:
-	case <-ct.done:
-		// Prune closes the tracker of a process that has exited, so both can be true.
-		select {
-		case <-ct.parentExitCh:
-		default:
-			return
-		}
+	if !ct.waitParent() {
+		return
 	}
 	s.forgetCmd(pid, cmd)
 }
@@ -1167,7 +1014,7 @@ func checkNotPreloaded(pid int) error {
 func scrubPreloadEnv(cmd *exec.Cmd) {
 	env := cmd.Env
 	if env == nil {
-		env = os.Environ()
+		env = cmd.Environ() // what the program would get anyway, with PWD set to cmd.Dir
 	}
 	if out, changed := preload.StripEnv(env); changed {
 		cmd.Env = out

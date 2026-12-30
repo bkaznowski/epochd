@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,31 +48,37 @@ const strayScanInterval = 100 * time.Millisecond
 // Its children are found by the next sweep; one that execs loses its hooks, and
 // is noticed the same way and hooked afresh.
 func (c *ChildTracker) sweepStrays() {
+	if c.mainThreadOnly {
+		c.findUntraced()
+	}
 	c.mu.Lock()
 	known := make(map[int]bool, len(c.children)+len(c.pendingStop)+1)
-	known[c.parentPID] = true
+	if !c.parentGone {
+		known[c.parentPID] = true
+	}
 	for pid := range c.children {
 		known[pid] = true
 	}
 	for pid := range c.pendingStop {
 		known[pid] = true
 	}
-	strays := make([]int, 0, len(c.strays))
+	strays := make([]*Handle, 0, len(c.strays))
 	for pid := range c.strays {
-		strays = append(strays, pid)
+		strays = append(strays, c.children[pid])
 	}
 	c.mu.Unlock()
 
 	// Strays that exited, or exec'd and so lost their hooks, are forgotten; an
 	// exec'd one that is still around is found again below and hooked afresh.
-	for _, pid := range strays {
+	for _, h := range strays {
+		pid := h.PID()
 		if !processRunning(pid) {
-			c.forgetStray(pid)
+			c.forgetStray(h)
 			delete(known, pid)
 			continue
 		}
 		if _, err := inject.Adopt(pid); errors.Is(err, inject.ErrNotInjected) {
-			c.forgetStray(pid)
+			c.forgetStray(h)
 			delete(known, pid)
 		}
 	}
@@ -87,63 +94,130 @@ func (c *ChildTracker) sweepStrays() {
 	}
 }
 
-// adoptStray hooks child, which parent forked without a ptrace event to say so,
-// and gives it parent's clock as it stands now.
-func (c *ChildTracker) adoptStray(child, parent int) {
-	parentH := c.Handle
-	if parent != c.parentPID {
-		c.mu.Lock()
-		h, ok := c.children[parent]
-		c.mu.Unlock()
-		if !ok {
-			return
-		}
-		parentH = h
+// findUntraced finds the processes that are attached to no longer, because another thread
+// than the main one has called exec. That thread takes over the pid, and as it was never
+// attached to, no event says so. A child is a stray from here on. The parent is hooked
+// again here.
+func (c *ChildTracker) findUntraced() {
+	c.mu.Lock()
+	pids := make([]int, 0, 1+len(c.children))
+	if !c.parentGone {
+		pids = append(pids, c.parentPID)
 	}
-	parentH.mu.Lock()
-	frozen := parentH.frozen
-	target := parentH.effectiveTime()
-	parentH.mu.Unlock()
+	for pid := range c.children {
+		if !c.strays[pid] && !c.pendingStop[pid] {
+			pids = append(pids, pid)
+		}
+	}
+	c.mu.Unlock()
+
+	for _, pid := range pids {
+		if tracerOf(pid) != 0 || !processRunning(pid) {
+			continue
+		}
+		h := c.handleOf(pid)
+		if h != c.Handle {
+			c.mu.Lock()
+			if c.children[pid] != nil { // a clock change may have found that it has gone
+				c.strays[pid] = true
+			}
+			c.mu.Unlock()
+			continue
+		}
+		if _, err := inject.Adopt(pid); !errors.Is(err, inject.ErrNotInjected) {
+			continue
+		}
+		ih, k, err := hookStray(pid, h)
+		h.mu.Lock()
+		if err == nil {
+			h.h = ih
+			if h.clock != k {
+				err = h.writeLocked(h.clock)
+			}
+		}
+		h.rehookErr = err
+		h.mu.Unlock()
+	}
+}
+
+// hookStray hooks pid, or finds the hooks it has, and puts it on the clock that from has,
+// which it returns.
+func hookStray(pid int, from *Handle) (*inject.Handle, clock, error) {
+	from.mu.Lock()
+	k := from.clock
+	from.mu.Unlock()
 
 	// A fork copies the hooks, so Adopt normally finds them and only the state
 	// needs bringing up to date. A child that has already exec'd has none.
-	ih, err := inject.Adopt(child)
+	ih, err := inject.Adopt(pid)
 	switch {
 	case err == nil:
-		if frozen {
-			err = ih.Freeze(target)
-		} else {
-			err = ih.SetTime(target)
-		}
+		err = newHandle(ih, k).sync()
+	case errors.Is(err, inject.ErrNotInjected) && k.frozen:
+		ih, err = inject.InjectFrozen(pid, k.effectiveTime())
 	case errors.Is(err, inject.ErrNotInjected):
-		if frozen {
-			ih, err = inject.InjectFrozen(child, target)
-		} else {
-			ih, err = inject.InjectAtTime(child, target)
-		}
+		ih, err = inject.InjectAtTime(pid, k.effectiveTime())
 	}
+	return ih, k, err
+}
+
+// adoptStray hooks child, which parent forked without a ptrace event to say so,
+// and gives it parent's clock as it stands now.
+func (c *ChildTracker) adoptStray(child, parent int) {
+	parentH := c.handleOf(parent)
+	if parentH == nil {
+		return
+	}
+	ih, k, err := hookStray(child, parentH)
 	if err != nil {
 		return // gone already, or not ours to touch; the next sweep will try again
 	}
-
-	var h *Handle
-	if frozen {
-		h = newFrozenHandle(ih, target)
-	} else {
-		h = newAdvancingHandle(ih, target)
+	if f := testBeforeStrayKnown.Load(); f != nil {
+		(*f)(child)
 	}
+
 	c.mu.Lock()
+	parentH.mu.Lock()
+	h := newHandle(ih, parentH.clock)
+	parentH.mu.Unlock()
 	c.children[child] = h
 	c.strays[child] = true
 	c.mu.Unlock()
+
+	// The clock may have changed before the child was in the books (see apply.go).
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.clock != k {
+		h.writeLocked(h.clock) //nolint:errcheck // it has exec'd or gone, which the next sweep notices
+	}
 }
 
-// forgetStray removes a stray from the tracker's books.
-func (c *ChildTracker) forgetStray(pid int) {
+// testBeforeStrayKnown, if a test set it, runs when a stray has been hooked and before it
+// is entered in the books.
+var testBeforeStrayKnown atomic.Pointer[func(pid int)]
+
+// forgetStray removes a stray from the tracker's books. It reports whether h was one.
+func (c *ChildTracker) forgetStray(h *Handle) bool {
+	pid := h.PID()
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.children[pid] != h || !c.strays[pid] {
+		return false
+	}
 	delete(c.children, pid)
 	delete(c.strays, pid)
-	c.mu.Unlock()
+	return true
+}
+
+// forgetChild removes a child that has gone.
+func (c *ChildTracker) forgetChild(h *Handle) {
+	pid := h.PID()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.children[pid] == h {
+		delete(c.children, pid)
+		delete(c.strays, pid)
+	}
 }
 
 // childrenOf returns the pids of the processes that any thread of pid has forked,
@@ -242,7 +316,9 @@ func (s *Session) warnAboutChildren() {
 	s.mu.Lock()
 	known := map[int]bool{}
 	for _, ct := range s.trackers {
-		known[ct.parentPID] = true
+		if !ct.pidReused {
+			known[ct.parentPID] = true
+		}
 	}
 	var untracked []*Handle
 	for _, h := range s.handles {

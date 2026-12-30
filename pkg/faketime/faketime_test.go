@@ -332,7 +332,7 @@ func TestSessionWithTracking(t *testing.T) {
 		t.Fatalf("received only %d/%d timestamps", got, wantEach)
 	}
 
-	// Advance the session clock; children are updated via applyAll.
+	// Advance the session clock; children are updated via applyToTree.
 	const newOffset = 48 * time.Hour
 	if err := s.SetTime(time.Now().Add(newOffset)); err != nil {
 		t.Fatalf("Session.SetTime: %v", err)
@@ -2364,9 +2364,9 @@ func TestSessionWaitPIDNoTracking(t *testing.T) {
 	}
 }
 
-// TestChildTrackerApplyAllParentESRCH verifies that ChildTracker.applyAll
+// TestChildTrackerApplyAllParentESRCH verifies that ChildTracker.applyToTree
 // silently clears ESRCH when the tracked parent process has died. Covers the
-// errs[0]=nil path inside ChildTracker.applyAll.
+// errs[0]=nil path inside ChildTracker.applyToTree.
 func TestChildTrackerApplyAllParentESRCH(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -2386,11 +2386,11 @@ func TestChildTrackerApplyAllParentESRCH(t *testing.T) {
 	cmd.Process.Kill() //nolint:errcheck
 	time.Sleep(50 * time.Millisecond)
 
-	// SetTime with a dead parent: inject writes ESRCH, applyAll clears it.
+	// SetTime with a dead parent: inject writes ESRCH, applyToTree clears it.
 	if err := ct.SetTime(time.Now().Add(48 * time.Hour)); err != nil {
 		t.Errorf("SetTime with dead parent: %v", err)
 	}
-	t.Logf("SetTime succeeded — parent ESRCH was cleared in applyAll")
+	t.Logf("SetTime succeeded — parent ESRCH was cleared in applyToTree")
 }
 
 // TestHandleFreezeDeadProcess verifies that Handle.Freeze returns an error when
