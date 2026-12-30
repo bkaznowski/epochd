@@ -31,6 +31,9 @@ func TestInjectHelperBusyClock(t *testing.T) {
 	if os.Getenv(helperEnv) != "3" {
 		t.Skip()
 	}
+	// Where Yama lets only a parent trace a process, let any other of this user's do it:
+	// TestInjectorOnAFakeClock needs that. The error is that there is no Yama.
+	unix.Prctl(unix.PR_SET_PTRACER, ^uintptr(0), 0, 0, 0) //nolint:errcheck
 	for i := 0; i < 4; i++ {
 		go func() {
 			for {

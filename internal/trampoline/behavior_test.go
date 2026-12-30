@@ -302,7 +302,7 @@ func TestHooksGettimeofdayPassesTimezoneThrough(t *testing.T) {
 	for _, mode := range []struct {
 		name string
 		mask uint64
-	}{{"disabled", 0}, {"advancing", MaskEnabled}} {
+	}{{"disabled", 0}, {"advancing", MaskEnabled}, {"frozen", MaskFrozen}} {
 		t.Run(mode.name, func(t *testing.T) {
 			h := newHooks(t)
 			h.setState(0, 0, mode.mask)
@@ -319,7 +319,39 @@ func TestHooksGettimeofdayPassesTimezoneThrough(t *testing.T) {
 			if west == -1 && dst == -1 {
 				t.Error("struct timezone was never written: tz was not passed to the syscall")
 			}
+			// The time is optional, and a bad pointer an error, whatever the clock does.
+			if rc := h.gettimeofday(0, tzOff); rc != 0 {
+				t.Errorf("gettimeofday(NULL, tz) = %d, want 0", rc)
+			}
+			if rc := int32(callasm.Call(h.addr(GettimeofdayEntryOffset), 0, 8)); rc != -int32(unix.EFAULT) {
+				t.Errorf("gettimeofday(NULL, bad pointer) = %d, want %d (-EFAULT)", rc, -int32(unix.EFAULT))
+			}
 		})
+	}
+}
+
+// gettimeofday must be clock_gettime's time cut down to microseconds: reads made one after
+// the other never go backwards, whatever the offset's own fraction of a microsecond is.
+func TestHooksGettimeofdayNeverDisagreesWithClockGettime(t *testing.T) {
+	for _, offNsec := range []int64{-500, 500, -1, 999, 999_999_999, -999_999_999} {
+		h := newHooks(t)
+		h.setState(100, offNsec, MaskEnabled)
+		for i := range 5_000 {
+			h.clockGettime(clockRealtime, bufOffset)
+			s1, n1 := h.pair(bufOffset)
+			h.gettimeofday(bufOffset, 0)
+			s2, us := h.pair(bufOffset)
+			h.clockGettime(clockRealtime, bufOffset)
+			s3, n3 := h.pair(bufOffset)
+			before, got, after := s1*1e9+n1, s2*1e9+us*1000, s3*1e9+n3
+			if after < before {
+				continue // the real clock was set back
+			}
+			if got <= before-1000 || got > after {
+				t.Fatalf("offset %d ns, read %d: gettimeofday is %d ns after the clock_gettime before it and %d ns before the one after it",
+					offNsec, i, got-before, after-got)
+			}
+		}
 	}
 }
 

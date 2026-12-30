@@ -540,6 +540,10 @@ func (s *Session) publish(gen0 uint64, pid int, add func(), apply func(clock) (g
 // session-wide WithTracking on/off switch. Both filters read pid's path from
 // /proc/<pid>/exe.
 // Requires CAP_SYS_PTRACE and ptrace_scope <= 1 when tracking is active.
+//
+// If this program started pid itself, it must not be in cmd.Wait for it meanwhile, in
+// another goroutine: cmd.Wait then takes what the kernel tells Attach for the end of the
+// process. Use Session.Start for such a program.
 func (s *Session) Attach(pid int) error {
 	err := s.attachProcess(pid)
 	if err != nil {

@@ -4,7 +4,7 @@
 package procmem
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,11 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,7 +29,7 @@ var ErrTracerClosed = errors.New("procmem: tracer is closed")
 // Tracer wraps ptrace for a single tracee. All ptrace calls are dispatched to a
 // dedicated goroutine that calls runtime.LockOSThread at startup and never
 // releases it, satisfying the Linux kernel requirement that every ptrace call for
-// a given tracee come from the same OS thread that issued PTRACE_ATTACH.
+// a given tracee come from the same OS thread that attached to it.
 //
 // This requirement is exact-thread, not just same-thread-group: PTRACE_TRACEME
 // records the tracee's tracer as the specific task that was its parent at the
@@ -53,8 +55,8 @@ type Tracer struct {
 	// that process has exited (see CloseWhenGone).
 	hold int
 
-	// tgid is the thread-group leader that threads and held belong to. They are
-	// only meaningful while pid == tgid: SetTracee can point pid at another
+	// tgid is the thread-group leader that threads belong to. They are only
+	// meaningful while pid == tgid: SetTracee can point pid at another
 	// process (a child that just exec'd), whose threads are not these.
 	tgid    int
 	threads []int        // the other seized threads of tgid, when Seize stopped a whole group
@@ -63,9 +65,16 @@ type Tracer struct {
 
 	// TrapWait bounds how long ContUntilTrap lets injected code run, StepWait a single
 	// PTRACE_SINGLESTEP, and InterruptGrace how long to wait for a thread to stop after it
-	// has been PTRACE_INTERRUPTed for overrunning. NewTracer sets them; only tests change
-	// them, before the first call.
-	TrapWait, StepWait, InterruptGrace time.Duration
+	// has been PTRACE_INTERRUPTed for overrunning. SeizeWait bounds how long Seize waits for
+	// all the threads to stop. NewTracer sets them; only tests change them, before the
+	// first call.
+	TrapWait, StepWait, InterruptGrace, SeizeWait time.Duration
+
+	// LeaveExit makes the Tracer leave the exit of its primary tracee for the process's
+	// parent to collect. When the tracee is a child of this program, collecting it here
+	// would take it from exec.Cmd.Wait. It is for a caller that does not use TakeDeaths.
+	// Set it before the first call.
+	LeaveExit bool
 }
 
 // Death is the exit of a process or thread, as wait4 reported it.
@@ -87,6 +96,7 @@ func NewTracer() *Tracer {
 	t := &Tracer{
 		ch: make(chan func()), quit: make(chan struct{}),
 		TrapWait: 10 * time.Second, StepWait: 2 * time.Second, InterruptGrace: 2 * time.Second,
+		SeizeWait: 10 * time.Second,
 	}
 	go t.loop(nil)
 	return t
@@ -190,17 +200,7 @@ func processRunning(pid int) bool {
 	if unix.Kill(pid, 0) != nil {
 		return false
 	}
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return false
-	}
-	// "pid (comm) S ...": comm may hold spaces and parentheses, so look after the last ')'.
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] == ')' {
-			return i+2 < len(b) && b[i+2] != 'Z' && b[i+2] != 'X'
-		}
-	}
-	return false
+	return !exiting(pid)
 }
 
 // run sends fn to the pinned OS thread and blocks until it returns. It reports
@@ -227,7 +227,7 @@ func (t *Tracer) do(fn func() error) error {
 
 // followChildLocked waits for pid's initial post-execve ptrace stop and
 // records it as this Tracer's tracee. Must be called from the pinned thread
-// (i.e. from within run) — see StartAndFollowChild and FollowChild.
+// (i.e. from within run) — see StartAndFollowChild.
 func (t *Tracer) followChildLocked(pid int) error {
 	var ws unix.WaitStatus
 	if _, e := unix.Wait4(pid, &ws, 0, nil); e != nil {
@@ -243,21 +243,6 @@ func (t *Tracer) followChildLocked(pid int) error {
 	t.tgid = pid
 	t.threads = nil
 	return nil
-}
-
-// FollowChild sets up the Tracer for a child that was started with
-// SysProcAttr{Ptrace: true}. The child calls PTRACE_TRACEME before exec and
-// then stops on SIGTRAP; this method collects that stop without issuing
-// PTRACE_ATTACH. Use this in tests and any context where you own the child
-// process. Use Attach for attaching to an already-running process.
-//
-// The caller must have started pid from this same Tracer's pinned thread —
-// via StartAndFollowChild — not via a plain cmd.Start() on some other
-// goroutine. See the Tracer doc comment for why: a wait4 for the initial stop
-// works from any thread, but this Tracer's later ptrace requests (GetRegs,
-// PokeText, ...) require the fork to have happened on its own pinned thread.
-func (t *Tracer) FollowChild(pid int) error {
-	return t.do(func() error { return t.followChildLocked(pid) })
 }
 
 // StartAndFollowChild starts cmd (which must already have SysProcAttr.Ptrace
@@ -286,99 +271,203 @@ func (t *Tracer) StartAndFollowChild(cmd *exec.Cmd) (int, error) {
 	return pid, err
 }
 
-// Attach calls PTRACE_ATTACH and waits for the tracee to stop.
-func (t *Tracer) Attach(pid int) error {
-	return t.do(func() error {
-		if e := unix.PtraceAttach(pid); e != nil {
-			return fmt.Errorf("procmem: PTRACE_ATTACH pid %d: %w", pid, e)
-		}
-		var ws unix.WaitStatus
-		if _, e := unix.Wait4(pid, &ws, 0, nil); e != nil {
-			return fmt.Errorf("procmem: wait after PTRACE_ATTACH pid %d: %w", pid, e)
-		}
-		if !ws.Stopped() {
-			return fmt.Errorf("procmem: pid %d exited while attaching: %w", pid, unix.ESRCH)
-		}
-		t.pid = pid
-		t.tgid = pid
-		t.threads = nil
-		dbg(pid, "attached (PTRACE_ATTACH)")
-		return nil
-	})
-}
+// testAfterSeize, set by a test, runs between the two requests of seizeInterrupt.
+var testAfterSeize func(tid int)
 
-// seizeStop attaches to one thread via PTRACE_SEIZE, stops it with
-// PTRACE_INTERRUPT and waits for the stop.
-func seizeStop(tid int) error {
+// seizeInterrupt attaches to one thread via PTRACE_SEIZE and asks it to stop. The stop is
+// for waitInterrupt to collect. The error wraps ESRCH if the thread has exited.
+func seizeInterrupt(tid int) error {
 	if e := unix.PtraceSeize(tid); e != nil {
+		if errors.Is(e, unix.EPERM) && exiting(tid) {
+			e = unix.ESRCH
+		}
 		return fmt.Errorf("procmem: PTRACE_SEIZE pid %d: %w", tid, e)
+	}
+	if testAfterSeize != nil {
+		testAfterSeize(tid)
 	}
 	if e := unix.PtraceInterrupt(tid); e != nil {
 		unix.PtraceDetach(tid) //nolint:errcheck
 		return fmt.Errorf("procmem: PTRACE_INTERRUPT after SEIZE pid %d: %w", tid, e)
 	}
-	var ws unix.WaitStatus
-	if _, e := unix.Wait4(tid, &ws, unix.WALL, nil); e != nil {
-		unix.PtraceDetach(tid) //nolint:errcheck
-		return fmt.Errorf("procmem: wait after SEIZE+INTERRUPT pid %d: %w", tid, e)
-	}
 	return nil
+}
+
+// waitInterrupt waits until deadline for a thread to make the stop that seizeInterrupt
+// asked for. The error wraps ESRCH if the thread exits instead; that exit is collected if
+// reap is set, and otherwise left for the parent of the process.
+//
+// A signal can reach the thread first, and stop it on the way to being delivered. Detaching
+// from that stop would lose the signal, so the thread has to go on with it and be stopped
+// again. It must not get as far as the signal's handler: that would return to where the
+// thread was, which can be inside the code that the caller is about to rewrite. With the
+// signal blocked, the kernel makes it pending again, and it arrives after the detach.
+func waitInterrupt(tid int, reap bool, deadline time.Time) error {
+	var restore func()
+	pause := 50 * time.Microsecond
+	for {
+		ws, ok, err := pollStatus(tid, reap)
+		switch {
+		case errors.Is(err, unix.ECHILD):
+			return fmt.Errorf("procmem: pid %d exited while attaching: %w", tid, unix.ESRCH)
+		case err != nil:
+			return fmt.Errorf("procmem: wait after SEIZE+INTERRUPT pid %d: %w", tid, err)
+		case !ok:
+			if time.Now().After(deadline) {
+				return fmt.Errorf("procmem: thread %d did not stop in time (%s)", tid, procState(tid))
+			}
+			time.Sleep(pause)
+			pause = min(2*pause, time.Millisecond)
+		case !ws.Stopped():
+			return fmt.Errorf("procmem: pid %d exited while attaching: %w", tid, unix.ESRCH)
+		case int(ws)>>16 == unix.PTRACE_EVENT_STOP:
+			return nil
+		default:
+			sig := 0
+			if int(ws)>>16 == 0 {
+				sig = int(ws.StopSignal())
+			}
+			dbg(tid, "signal %d arrived while attaching: leaving it for later", sig)
+			if restore == nil {
+				restore = blockSignals(tid)
+				defer restore()
+			}
+			unix.PtraceInterrupt(tid) //nolint:errcheck // if the thread is gone, the next wait says so
+			unix.PtraceCont(tid, sig) //nolint:errcheck
+		}
+	}
+}
+
+// childInfo is the part of a siginfo_t that waitid fills in, on a 64-bit system.
+type childInfo struct {
+	signo, errno, code, _ int32
+	pid                   int32
+	uid                   uint32
+	status                int32
+	_                     [100]byte
+}
+
+// The values of childInfo.code for a process that has ended.
+const (
+	cldExited = 1
+	cldKilled = 2
+	cldDumped = 3
+)
+
+// pollStatus returns the next wait status of a tracee, and ok=false if there is none yet.
+// The kernel reports each status once, except that without reap an exit is only looked at:
+// it stays for the parent of the process, who may be another part of this program.
+func pollStatus(tid int, reap bool) (ws unix.WaitStatus, ok bool, err error) {
+	if reap {
+		p, err := unix.Wait4(tid, &ws, unix.WNOHANG|unix.WALL, nil)
+		return ws, err == nil && p == tid, ignoreEINTR(err)
+	}
+	// Two requests, so that a tracee that dies in between is not collected by the first.
+	var info childInfo
+	waitid := func(options int) error {
+		info = childInfo{}
+		return ignoreEINTR(unix.Waitid(unix.P_PID, tid, (*unix.Siginfo)(unsafe.Pointer(&info)), options|unix.WNOHANG|unix.WALL, nil))
+	}
+	// ECHILD can mean that it has exited. The second request tells.
+	if err := waitid(unix.WSTOPPED); err != nil && !errors.Is(err, unix.ECHILD) {
+		return 0, false, err
+	}
+	if info.signo != 0 {
+		return unix.WaitStatus(info.status<<8 | 0x7f), true, nil //nolint:gosec // the kernel's own encoding of a stop
+	}
+	if err := waitid(unix.WEXITED | unix.WNOWAIT); err != nil || info.signo == 0 {
+		return 0, false, err
+	}
+	switch info.code {
+	case cldExited:
+		return unix.WaitStatus(info.status << 8), true, nil //nolint:gosec
+	case cldKilled:
+		return unix.WaitStatus(info.status), true, nil //nolint:gosec
+	case cldDumped:
+		return unix.WaitStatus(info.status | 0x80), true, nil //nolint:gosec
+	}
+	return 0, false, nil // a stop made since: the next call collects it
+}
+
+func ignoreEINTR(err error) error {
+	if errors.Is(err, unix.EINTR) {
+		return nil
+	}
+	return err
 }
 
 // seizeStopAll seizes tids and brings them all to a ptrace stop, returning the ones that
 // stopped. Every thread is interrupted before any is waited for, so the wait is for
-// the slowest thread to be scheduled, not for the sum of all of them: seizeStop one
+// the slowest thread to be scheduled, not for the sum of all of them: stopping one
 // at a time took about 10 ms per thread on an idle 24-CPU machine and over a second
 // per thread when the process's threads were spinning on one CPU (a 200-thread attach
 // took two minutes). A thread that exits while this runs is skipped. On error the
 // threads that did stop are still returned, so the caller can release them.
-func seizeStopAll(tids []int) (stopped []int, err error) {
+func seizeStopAll(tids []int, deadline time.Time) (stopped []int, err error) {
 	var pending []int
 	for _, tid := range tids {
-		if e := unix.PtraceSeize(tid); e != nil {
-			if errors.Is(e, unix.ESRCH) || errors.Is(e, unix.EPERM) && exiting(tid) {
-				continue // exited since it was listed
-			}
-			err = fmt.Errorf("procmem: PTRACE_SEIZE pid %d: %w", tid, e)
-			break
-		}
-		if e := unix.PtraceInterrupt(tid); e != nil {
-			unix.PtraceDetach(tid) //nolint:errcheck
-			if errors.Is(e, unix.ESRCH) {
-				continue
-			}
-			err = fmt.Errorf("procmem: PTRACE_INTERRUPT after SEIZE pid %d: %w", tid, e)
+		if e := seizeInterrupt(tid); errors.Is(e, unix.ESRCH) {
+			continue // exited since it was listed
+		} else if e != nil {
+			err = e
 			break
 		}
 		pending = append(pending, tid)
 	}
 	// Whatever happened above, every thread that was interrupted must be waited for:
-	// until it has stopped it cannot be detached.
+	// until it has stopped it cannot be detached. The exit of a thread, unlike that of
+	// the process, has nobody else to collect it.
 	for _, tid := range pending {
-		var ws unix.WaitStatus
-		if _, e := unix.Wait4(tid, &ws, unix.WALL, nil); e != nil {
-			if err == nil && !errors.Is(e, unix.ESRCH) && !errors.Is(e, unix.ECHILD) {
-				err = fmt.Errorf("procmem: wait after SEIZE+INTERRUPT pid %d: %w", tid, e)
-			}
-			continue
-		}
-		if ws.Stopped() {
+		if e := waitInterrupt(tid, true, deadline); e == nil {
 			stopped = append(stopped, tid)
+		} else if err == nil && !errors.Is(e, unix.ESRCH) {
+			err = e
 		}
 	}
 	return stopped, err
 }
 
-// exiting reports whether a thread has exited, whether or not it has been cleaned up yet.
-// The kernel refuses to attach to one that has not with EPERM.
+// exiting reports whether a process or thread has exited, whether or not it has been cleaned
+// up yet. The kernel refuses to attach to one that has not with EPERM.
 func exiting(tid int) bool {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/stat")
+	state := statusField(tid, "State")
+	return state == "" || state[0] == 'Z' || state[0] == 'X'
+}
+
+// statusField returns one field of /proc/<tid>/status, or "" if it cannot be read.
+func statusField(tid int, name string) string {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/status")
 	if err != nil {
-		return true
+		return ""
 	}
-	// "tid (name) S ...": the name may hold spaces and parentheses.
-	i := bytes.LastIndexByte(b, ')')
-	return i+2 < len(b) && (b[i+2] == 'Z' || b[i+2] == 'X')
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, name+":"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// signalPending reports whether a signal waits to be delivered to a thread. field says where
+// to look: "SigPnd" is for signals sent to the thread, "ShdPnd" for those sent to its process.
+func signalPending(tid int, field string, sig unix.Signal) bool {
+	set, err := strconv.ParseUint(statusField(tid, field), 16, 64)
+	return err == nil && set&(1<<(uint(sig)-1)) != 0
+}
+
+// anyThreadRuns reports whether a process of which the first thread has exited has others
+// that go on. When the whole process is on its way out they follow at once, so it gives
+// them a moment.
+func anyThreadRuns(pid int) bool {
+	for deadline := time.Now().Add(500 * time.Millisecond); ; time.Sleep(time.Millisecond) {
+		tids, _ := listThreads(pid)
+		if !slices.ContainsFunc(tids, func(tid int) bool { return !exiting(tid) }) {
+			return false
+		}
+		if time.Now().After(deadline) {
+			return true
+		}
+	}
 }
 
 // listThreads returns the thread ids of the thread group led by pid.
@@ -397,7 +486,7 @@ func listThreads(pid int) ([]int, error) {
 }
 
 // Seize attaches to pid via PTRACE_SEIZE and immediately stops it with
-// PTRACE_INTERRUPT. Unlike Attach (PTRACE_ATTACH), SEIZE does not deliver
+// PTRACE_INTERRUPT. Unlike PTRACE_ATTACH, SEIZE does not deliver
 // SIGSTOP to the tracee's thread group, avoiding group-stop races during
 // subsequent ptrace operations. PTRACE_INTERRUPT works reliably on
 // SEIZE-attached processes, which makes InterruptDetach safe to call even
@@ -410,9 +499,22 @@ func listThreads(pid int) ([]int, error) {
 // itself. Without this, the threads left running can execute code the caller
 // is about to rewrite. Release them with Detach (or ReleaseThreads to keep
 // only the leader attached).
+//
+// The error wraps ESRCH if the process has exited, even if its parent has not collected it
+// yet, or does so meanwhile. That exit is left for the parent. A thread that does not stop
+// within SeizeWait is an error too: one that waits for a disk, or for the program it has
+// just started with vfork, cannot be stopped. Closing the Tracer then lets go of it.
 func (t *Tracer) Seize(pid int) error {
 	return t.do(func() error {
-		if err := seizeStop(pid); err != nil {
+		deadline := time.Now().Add(t.SeizeWait)
+		err := seizeInterrupt(pid)
+		if err == nil {
+			err = waitInterrupt(pid, false, deadline)
+		}
+		if errors.Is(err, unix.ESRCH) && anyThreadRuns(pid) {
+			return fmt.Errorf("procmem: the main thread of %d has exited and others still run; that cannot be attached to: %w", pid, unix.EPERM)
+		}
+		if err != nil {
 			return err
 		}
 		t.pid = pid
@@ -439,7 +541,7 @@ func (t *Tracer) Seize(pid int) error {
 				dbg(pid, "seized the thread group: %d thread(s) stopped", 1+len(t.threads))
 				return nil
 			}
-			stopped, err := seizeStopAll(fresh)
+			stopped, err := seizeStopAll(fresh, deadline)
 			t.threads = append(t.threads, stopped...)
 			if err != nil {
 				t.releaseThreadsLocked()
@@ -490,14 +592,6 @@ func (t *Tracer) KeepThreads(opts int) (tids []int, err error) {
 	return tids, err
 }
 
-// Threads returns the thread ids the Tracer currently has stopped for its
-// primary tracee's thread group, the primary tracee first.
-func (t *Tracer) Threads() []int {
-	var out []int
-	t.run(func() { out = t.stoppedLocked() })
-	return out
-}
-
 // stoppedLocked lists the stopped threads that belong to the primary tracee.
 func (t *Tracer) stoppedLocked() []int {
 	out := []int{t.pid}
@@ -537,38 +631,11 @@ func (t *Tracer) GetRegs() (*unix.PtraceRegs, error) {
 	return &regs, nil
 }
 
-// GetRegsPID reads the general-purpose registers of an arbitrary stopped
-// thread, such as one of the threads Seize stopped, without changing the
-// primary tracee.
-func (t *Tracer) GetRegsPID(tid int) (*unix.PtraceRegs, error) {
-	var regs unix.PtraceRegs
-	err := t.do(func() error {
-		if e := unix.PtraceGetRegs(tid, &regs); e != nil {
-			return fmt.Errorf("procmem: PTRACE_GETREGS pid %d: %w", tid, e)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &regs, nil
-}
-
 // SetRegs writes the tracee's general-purpose registers.
 func (t *Tracer) SetRegs(r *unix.PtraceRegs) error {
 	return t.do(func() error {
 		if e := unix.PtraceSetRegs(t.pid, r); e != nil {
 			return fmt.Errorf("procmem: PTRACE_SETREGS: %w", e)
-		}
-		return nil
-	})
-}
-
-// SingleStep resumes the tracee for exactly one instruction, then stops it again.
-func (t *Tracer) SingleStep() error {
-	return t.do(func() error {
-		if e := unix.PtraceSingleStep(t.pid); e != nil {
-			return fmt.Errorf("procmem: PTRACE_SINGLESTEP: %w", e)
 		}
 		return nil
 	})
@@ -584,18 +651,6 @@ func (t *Tracer) Cont(sig int) error {
 	})
 }
 
-// Wait blocks until the tracee stops or exits and returns its wait status.
-func (t *Tracer) Wait() (unix.WaitStatus, error) {
-	var ws unix.WaitStatus
-	err := t.do(func() error {
-		if _, e := unix.Wait4(t.pid, &ws, 0, nil); e != nil {
-			return fmt.Errorf("procmem: wait4 pid %d: %w", t.pid, e)
-		}
-		return nil
-	})
-	return ws, err
-}
-
 // errStopTimeout is returned when a thread driven by the Tracer does not stop
 // when it should, typically because the instruction it was resumed over is a
 // blocking system call.
@@ -604,16 +659,13 @@ var errStopTimeout = errors.New("procmem: thread did not stop in time")
 // waitStopBounded waits for tid's next wait status, giving up after d. A tracee
 // that overruns is interrupted and given grace to stop, so that it ends up stopped rather
 // than running on with nobody watching it, and errStopTimeout is returned.
-func waitStopBounded(tid int, d, grace time.Duration) (unix.WaitStatus, error) {
-	var ws unix.WaitStatus
+// reap is as for pollStatus.
+func waitStopBounded(tid int, reap bool, d, grace time.Duration) (unix.WaitStatus, error) {
 	deadline := time.Now().Add(d)
 	for {
-		p, err := unix.Wait4(tid, &ws, unix.WNOHANG|unix.WALL, nil)
-		if err != nil {
+		ws, ok, err := pollStatus(tid, reap)
+		if err != nil || ok {
 			return ws, err
-		}
-		if p == tid {
-			return ws, nil
 		}
 		if time.Now().After(deadline) {
 			break
@@ -623,7 +675,7 @@ func waitStopBounded(tid int, d, grace time.Duration) (unix.WaitStatus, error) {
 	unix.PtraceInterrupt(tid) //nolint:errcheck
 	deadline = time.Now().Add(grace)
 	for time.Now().Before(deadline) {
-		if p, err := unix.Wait4(tid, &ws, unix.WNOHANG|unix.WALL, nil); err == nil && p == tid {
+		if ws, ok, err := pollStatus(tid, reap); err == nil && ok {
 			if ws.Exited() || ws.Signaled() {
 				return ws, nil // it did not overrun: it died
 			}
@@ -631,14 +683,15 @@ func waitStopBounded(tid int, d, grace time.Duration) (unix.WaitStatus, error) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return ws, errStopTimeout
+	return 0, errStopTimeout
 }
 
 // waitDriven is waitStopBounded for a thread that the Tracer is driving. The kernel
 // reports an exit once, so one that is seen here is kept for TakeDeaths.
 func (t *Tracer) waitDriven(tid int, d time.Duration) (unix.WaitStatus, error) {
-	ws, err := waitStopBounded(tid, d, t.InterruptGrace)
-	if err == nil && (ws.Exited() || ws.Signaled()) {
+	reap := !t.LeaveExit || tid != t.pid
+	ws, err := waitStopBounded(tid, reap, d, t.InterruptGrace)
+	if err == nil && reap && (ws.Exited() || ws.Signaled()) {
 		t.deaths = append(t.deaths, Death{tid, ws})
 	}
 	return ws, err
@@ -653,19 +706,56 @@ func (t *Tracer) TakeDeaths() []Death {
 	return deaths
 }
 
+// blockSignals keeps signals away from a stopped thread while the Tracer drives it, and
+// returns what puts its signal mask back. A signal that arrives meanwhile stays pending in
+// the kernel, and is delivered afterwards with everything that came with it: who sent it,
+// how, and the value of sigqueue. Holding it and sending it again would lose that, which
+// glibc looks at in setuid, pthread_cancel and timers, for one.
+//
+// SIGTRAP and the faults are left as they are: they are how driven code reports back, and
+// the kernel ends a process that blocks a fault of its own. SIGSTOP cannot be blocked, so
+// callers still have to hold what arrives (see heldSignal). They also do if this fails, as
+// it can under an emulated kernel.
+//
+// For a thread that waits with a mask of its own (ppoll, sigsuspend) the kernel gives the
+// mask it has outside of that call. Putting that back is right: the call starts again when
+// the thread goes on, and sets its own once more.
+func blockSignals(tid int) (restore func()) {
+	const left = 1<<(uint(unix.SIGTRAP)-1) | 1<<(uint(unix.SIGSEGV)-1) | 1<<(uint(unix.SIGBUS)-1) |
+		1<<(uint(unix.SIGILL)-1) | 1<<(uint(unix.SIGFPE)-1)
+	var mask uint64
+	if ptraceSigmask(unix.PTRACE_GETSIGMASK, tid, &mask) != nil {
+		return func() {}
+	}
+	blocked := mask | ^uint64(left)
+	if ptraceSigmask(unix.PTRACE_SETSIGMASK, tid, &blocked) != nil {
+		return func() {}
+	}
+	return func() { ptraceSigmask(unix.PTRACE_SETSIGMASK, tid, &mask) } //nolint:errcheck // it fails if the thread is gone
+}
+
+func ptraceSigmask(request, tid int, mask *uint64) error {
+	_, _, e := unix.Syscall6(unix.SYS_PTRACE, uintptr(request), uintptr(tid), unsafe.Sizeof(*mask), uintptr(unsafe.Pointer(mask)), 0, 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
 // maxTrapSignals bounds how many unrelated signals ContUntilTrap will absorb
 // while waiting for the SIGTRAP it is after, so a tracee stuck re-raising a
 // fault cannot spin it forever.
 const maxTrapSignals = 64
 
 // ContUntilTrap resumes the primary tracee and waits for it to stop on a
-// SIGTRAP, the way an int3 the caller planted reports itself. Any other signal
-// that arrives first (the Go runtime's SIGURG preemption, SIGCHLD, a timer) is
-// suppressed so the tracee can reach the trap, and held to be re-sent by
-// RequeueSignals or Detach so it is not lost. Faults that would only repeat
+// SIGTRAP, the way an int3 the caller planted reports itself. Other signals (the
+// Go runtime's SIGURG preemption, SIGCHLD, a timer) stay pending until then. One
+// that arrives all the same is suppressed so the tracee can reach the trap, and
+// held to be re-sent by RequeueSignals or Detach so it is not lost. Faults that would only repeat
 // (SIGSEGV, SIGBUS, SIGILL, SIGFPE) and the tracee dying are errors.
 func (t *Tracer) ContUntilTrap() error {
 	return t.do(func() error {
+		defer blockSignals(t.pid)()
 		for i := 0; i < maxTrapSignals; i++ {
 			if e := unix.PtraceCont(t.pid, 0); e != nil {
 				return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
@@ -716,7 +806,7 @@ const maxStepsOutOf = 256
 // inside one of ranges until it is outside them all. Call it before rewriting
 // code those threads might be in the middle of: a thread resumed with its
 // instruction pointer inside bytes that changed under it would decode garbage.
-// Signals that surface during the steps are held (see RequeueSignals).
+// Signals wait, as for ContUntilTrap.
 func (t *Tracer) StepOutOf(ranges ...AddrRange) error {
 	return t.do(func() error {
 		for _, tid := range t.stoppedLocked() {
@@ -740,6 +830,9 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		if !inAny(ranges, instructionPointer(&regs)) {
 			return nil
 		}
+		if i == 0 {
+			defer blockSignals(tid)()
+		}
 		if e := unix.PtraceSingleStep(tid); e != nil {
 			return fmt.Errorf("procmem: PTRACE_SINGLESTEP thread %d: %w", tid, e)
 		}
@@ -753,7 +846,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		switch {
 		case ws.Exited() || ws.Signaled():
 			if tid == t.pid {
-				return fmt.Errorf("procmem: tracee %d died while being stepped out of a patch range", tid)
+				return fmt.Errorf("procmem: tracee %d died while being stepped out of a patch range: %w", tid, unix.ESRCH)
 			}
 			return nil
 		case !ws.Stopped():
@@ -773,7 +866,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 // pending while the thread is stopped for the interruption. Nothing in the program expects
 // it: delivered after a detach, it would kill the process.
 func (t *Tracer) dropStepTrap(tid int) {
-	for i := 0; i < maxTrapSignals && trapPending(t.tgid, tid); i++ {
+	for i := 0; i < maxTrapSignals && signalPending(tid, "SigPnd", unix.SIGTRAP); i++ {
 		// A pending signal is taken before the thread returns to user code, so this
 		// runs none of the program's instructions.
 		if unix.PtraceCont(tid, 0) != nil {
@@ -789,21 +882,6 @@ func (t *Tracer) dropStepTrap(tid int) {
 	}
 }
 
-// trapPending reports whether a SIGTRAP waits to be delivered to one thread.
-func trapPending(pid, tid int) bool {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/status", pid, tid))
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if v, ok := strings.CutPrefix(line, "SigPnd:"); ok {
-			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
-			return err == nil && mask&(1<<(uint(unix.SIGTRAP)-1)) != 0
-		}
-	}
-	return false
-}
-
 // RequeueSignals re-sends, with tgkill, every signal that ContUntilTrap or
 // StepOutOf suppressed so the tracee still receives it once it resumes.
 func (t *Tracer) RequeueSignals() error {
@@ -815,7 +893,9 @@ func (t *Tracer) RequeueSignals() error {
 
 func (t *Tracer) requeueLocked() {
 	for _, h := range t.held {
-		unix.Tgkill(t.tgid, h.tid, h.sig) //nolint:errcheck
+		// Not t.tgid: the thread is in another process when SetTracee chose that one,
+		// and the kernel then refuses the signal.
+		unix.Tgkill(ThreadGroup(h.tid), h.tid, h.sig) //nolint:errcheck
 	}
 	t.held = nil
 }
@@ -847,17 +927,6 @@ func (t *Tracer) SetOptions(opts int) error {
 	return t.do(func() error {
 		if e := unix.PtraceSetOptions(t.pid, opts); e != nil {
 			return fmt.Errorf("procmem: PTRACE_SETOPTIONS pid %d: %w", t.pid, e)
-		}
-		return nil
-	})
-}
-
-// SetOptionsPID sets PTRACE_O_* options on an arbitrary ptrace-stopped PID
-// without changing the Tracer's primary tracee (t.pid).
-func (t *Tracer) SetOptionsPID(pid, opts int) error {
-	return t.do(func() error {
-		if e := unix.PtraceSetOptions(pid, opts); e != nil {
-			return fmt.Errorf("procmem: PTRACE_SETOPTIONS pid %d: %w", pid, e)
 		}
 		return nil
 	})
@@ -955,37 +1024,6 @@ func (t *Tracer) WaitAny() (int, unix.WaitStatus, error) {
 	return pid, ws, err
 }
 
-// WaitPIDNonBlocking checks for a stop or exit event on one specific,
-// already-known pid without blocking. ok is false if no event is pending for
-// pid right now.
-//
-// Unlike WaitAnyNonBlocking, this can never observe an event belonging to a
-// different pid, so it carries none of that method's cross-Tracer hazard: it
-// is safe to call concurrently from many independent Tracers (e.g. one
-// ChildTracker per process in a faketime Session using WithTracking, all
-// forked by the same caller and so all real children of the same thread) even
-// though WNOTHREAD only restricts wait4(-1, ...) to children of the calling
-// thread specifically, not children of the calling thread's whole process —
-// an exact-pid wait has no such ambiguity to exploit, because the kernel can
-// only ever report status for the pid actually asked for.
-//
-// Also passes WUNTRACED, WCONTINUED, and WALL/__WALL — see WaitAnyNonBlocking
-// for why: pid may be a clone-created thread of a heavily multi-threaded
-// tracee, not just a SIGCHLD-signaling child.
-func (t *Tracer) WaitPIDNonBlocking(pid int) (unix.WaitStatus, bool, error) {
-	var ws unix.WaitStatus
-	var ok bool
-	err := t.do(func() error {
-		p, e := unix.Wait4(pid, &ws, unix.WNOHANG|unix.WUNTRACED|unix.WCONTINUED|unix.WALL, nil)
-		if e != nil {
-			return fmt.Errorf("procmem: wait4(%d, WNOHANG): %w", pid, e)
-		}
-		ok = p == pid
-		return nil
-	})
-	return ws, ok, err
-}
-
 // GetEventMsgPID retrieves the ptrace event message from an arbitrary
 // ptrace-stopped PID. After PTRACE_EVENT_FORK or PTRACE_EVENT_VFORK,
 // this returns the newly created child's PID.
@@ -1022,7 +1060,7 @@ func needsSigstopFallback(err error) bool {
 	return errors.Is(err, unix.EIO)
 }
 
-// stopWait bounds how long stopAndDetach waits for a tracee to reach a stop it can be
+// stopWait bounds how long detachAllOf waits for a tracee to reach a stop it can be
 // detached from, so a tracee that never gets there cannot hang the caller.
 const stopWait = 2 * time.Second
 
@@ -1047,39 +1085,14 @@ type detachTarget struct {
 // sigstopPending reports whether a SIGSTOP is queued for pid and not yet delivered,
 // to the thread or to its process.
 func sigstopPending(pid int) bool {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
-	if err != nil {
-		return false
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		v, ok := strings.CutPrefix(l, "SigPnd:")
-		if !ok {
-			v, ok = strings.CutPrefix(l, "ShdPnd:")
-		}
-		if !ok {
-			continue
-		}
-		set, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
-		if err == nil && set&(1<<(uint(unix.SIGSTOP)-1)) != 0 {
-			return true
-		}
-	}
-	return false
+	return signalPending(pid, "SigPnd", unix.SIGSTOP) || signalPending(pid, "ShdPnd", unix.SIGSTOP)
 }
 
 // ThreadGroup returns the pid of the process that thread tid belongs to, or tid itself
 // if that cannot be read.
 func ThreadGroup(tid int) int {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/status")
-	if err != nil {
-		return tid
-	}
-	for _, l := range strings.Split(string(b), "\n") {
-		if v, ok := strings.CutPrefix(l, "Tgid:"); ok {
-			if tgid, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-				return tgid
-			}
-		}
+	if tgid, err := strconv.Atoi(statusField(tid, "Tgid")); err == nil {
+		return tgid
 	}
 	return tid
 }
@@ -1156,7 +1169,7 @@ func stepDetach(t *detachTarget, found *[]int) (finished bool, err error) {
 	// Nothing is waiting for us: ask the tracee to stop, once.
 	if !t.asked {
 		t.asked = true
-		dbg(t.pid, "asking it to stop (state: %s)", procState(t.pid))
+		dbg(t.pid, "asking it to stop")
 		if e := unix.PtraceInterrupt(t.pid); e != nil {
 			switch {
 			case needsSigstopFallback(e):
@@ -1227,7 +1240,7 @@ func detachAllOf(pids []int) error {
 				if t.done {
 					continue
 				}
-				dbg(t.pid, "TIMED OUT; state %s", procState(t.pid))
+				dbg(t.pid, "TIMED OUT; %s", procState(t.pid))
 				// Whatever SIGSTOP of ours is still pending would stop it once detached.
 				unix.Kill(t.pid, unix.SIGCONT) //nolint:errcheck
 				ptraceDetachSig(t.pid, 0)      //nolint:errcheck
@@ -1243,7 +1256,7 @@ func detachAllOf(pids []int) error {
 
 // InterruptDetach stops the current tracee and detaches, with any child it forks
 // meanwhile. It works for PTRACE_SEIZE tracees (PTRACE_INTERRUPT) and for
-// PTRACE_ATTACH or PTRACE_TRACEME ones (SIGSTOP); see stopAndDetach.
+// PTRACE_TRACEME ones (SIGSTOP); see stepDetach.
 func (t *Tracer) InterruptDetach() error {
 	return t.do(func() error {
 		err := detachAllOf([]int{t.pid})
@@ -1340,17 +1353,7 @@ func dbg(pid int, format string, args ...any) {
 	l.Debug(fmt.Sprintf(format, args...), "pid", pid)
 }
 
-// procState returns the state letter and tracer of pid from /proc, for dbg.
+// procState describes the state of a process or thread and what traces it, for messages.
 func procState(pid int) string {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
-	if err != nil {
-		return err.Error()
-	}
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(l, "State:") || strings.HasPrefix(l, "TracerPid:") {
-			out = append(out, strings.Join(strings.Fields(l), " "))
-		}
-	}
-	return strings.Join(out, ", ")
+	return fmt.Sprintf("State: %s, TracerPid: %s", cmp.Or(statusField(pid, "State"), "unknown"), cmp.Or(statusField(pid, "TracerPid"), "unknown"))
 }

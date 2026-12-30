@@ -13,6 +13,10 @@ import (
 // instructionPointer is where the thread whose registers these are will execute next.
 func instructionPointer(r *unix.PtraceRegs) uintptr { return uintptr(r.Pc) }
 
+// HandlerReturnsInto is only needed on x86-64. Here a hook replaces a single instruction,
+// so a signal handler can go back to any other, and to that one, before or after.
+func (t *Tracer) HandlerReturnsInto(...AddrRange) (bool, error) { return false, nil }
+
 const (
 	insnSVC               = 0xd4000001 // svc #0
 	ntARMSystemCall       = 0x404      // NT_ARM_SYSTEM_CALL regset
@@ -43,6 +47,7 @@ func (t *Tracer) SettleSyscallRestart() error {
 			return nil
 		}
 
+		defer blockSignals(t.pid)()
 		if err := t.syscallStopLocked(); err != nil {
 			return err
 		}

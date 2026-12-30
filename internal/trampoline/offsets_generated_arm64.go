@@ -13,5 +13,5 @@ const (
 	TimeEntryOffset         = -1
 
 	// StateOffset is the byte offset of the state struct within Payload.
-	StateOffset = 800
+	StateOffset = 792
 )

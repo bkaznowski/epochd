@@ -21,8 +21,9 @@ const (
 	patchSpan = 8
 )
 
-// jumpReach is how far from a vDSO entry point the trampoline page may be.
-const jumpReach = uintptr(1 << 31) // JMP rel32: ±2 GB
+// jumpReach is how far from clock_gettime the trampoline page may be: a JMP rel32 reaches
+// ±2 GB, less a margin for the other entry points in the vDSO and in the page.
+const jumpReach = uintptr(1<<31 - 1<<20)
 
 // pageCode returns what the trampoline page holds.
 func pageCode() []byte { return bytes.Clone(trampoline.Payload) }
