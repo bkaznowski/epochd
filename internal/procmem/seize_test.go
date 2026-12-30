@@ -125,6 +125,7 @@ func signalWhileSeizing(t *testing.T, sig unix.Signal, pick func(tid int) bool) 
 // A signal that arrives between attaching to a thread and stopping it must have its effect,
 // whichever of the threads it was for.
 func TestSeizeDeliversASignalThatArrivesMeanwhile(t *testing.T) {
+	// It would be a mistake to let the thread enter the handler now: see waitInterrupt.
 	for _, tt := range []struct {
 		name string
 		pick func(pid, tid int) bool
@@ -137,10 +138,17 @@ func TestSeizeDeliversASignalThatArrivesMeanwhile(t *testing.T) {
 			pid := cmd.Process.Pid
 			signalWhileSeizing(t, unix.SIGUSR1, func(tid int) bool { return tt.pick(pid, tid) })
 			tr := seizeForTest(t, pid)
+			pending := 0
 			for _, tid := range allThreads(t, pid) {
 				if st := threadState(t, pid, tid); st != "t" {
 					t.Errorf("thread %d is in state %q after Seize, want t", tid, st)
 				}
+				if signalPending(tid, "SigPnd", unix.SIGUSR1) {
+					pending++
+				}
+			}
+			if pending != 1 {
+				t.Errorf("the signal is pending for %d threads after Seize, want 1", pending)
 			}
 			if err := tr.Detach(); err != nil {
 				t.Fatal(err)
@@ -150,8 +158,8 @@ func TestSeizeDeliversASignalThatArrivesMeanwhile(t *testing.T) {
 	}
 }
 
-// When the signal ends the process, Seize says that it is gone, and its parent still finds
-// out how it ended.
+// When the process is killed, Seize says that it is gone, and its parent still finds out how
+// it ended.
 func TestSeizeOfAProcessThatDiesMeanwhile(t *testing.T) {
 	cmd := exec.Command("sleep", "60")
 	if err := cmd.Start(); err != nil {
@@ -162,7 +170,13 @@ func TestSeizeOfAProcessThatDiesMeanwhile(t *testing.T) {
 	if !waitThreadStateIn(pid, "S", 5*time.Second) {
 		t.Fatal("sleep never went to sleep")
 	}
-	signalWhileSeizing(t, unix.SIGTERM, func(tid int) bool { return tid == pid })
+	testAfterSeize = func(tid int) {
+		unix.Kill(tid, unix.SIGKILL) //nolint:errcheck
+		if !waitThreadStateIn(tid, "Z", 10*time.Second) {
+			t.Error("the process did not die")
+		}
+	}
+	t.Cleanup(func() { testAfterSeize = nil })
 
 	tr := NewTracer()
 	err := tr.Seize(pid)
@@ -173,7 +187,7 @@ func TestSeizeOfAProcessThatDiesMeanwhile(t *testing.T) {
 	if !errors.Is(err, unix.ESRCH) {
 		t.Errorf("Seize = %v, want ESRCH: the process has exited", err)
 	}
-	requireSignalled(t, cmd, unix.SIGTERM)
+	requireSignalled(t, cmd, unix.SIGKILL)
 }
 
 // requireSignalled checks that cmd.Wait reports that cmd was ended by sig.

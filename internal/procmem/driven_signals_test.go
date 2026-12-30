@@ -141,27 +141,20 @@ func init() {
 	}
 }
 
-// signalMask returns the signals that a thread blocks.
-func signalMask(tid int) string {
-	b, _ := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/status")
-	for _, l := range strings.Split(string(b), "\n") {
-		if v, ok := strings.CutPrefix(l, "SigBlk:"); ok {
-			return strings.TrimSpace(v)
-		}
-	}
-	return "gone"
-}
-
 // A thread in sigsuspend blocks a signal until it waits for it. Driving the thread must
 // leave it waiting with the same masks, and let the signal through.
 func TestDrivingAThreadInSigsuspend(t *testing.T) {
 	cmd, lines := startSeizeHelper(t, "sigsuspend")
 	pid := cmd.Process.Pid
 	waiting := func() string { // the mask of the thread once it is in sigsuspend
-		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			nr := strconv.Itoa(syscall.SYS_RT_SIGSUSPEND) + " "
 			b, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/syscall")
-			if strings.HasPrefix(string(b), strconv.Itoa(syscall.SYS_RT_SIGSUSPEND)+" ") {
-				return signalMask(pid)
+			usr1Blocked, mask := signalPending(pid, "SigBlk", unix.SIGUSR1), statusField(pid, "SigBlk")
+			after, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/syscall")
+			// It leaves the call now and then, and has its other mask before the kernel is in it.
+			if strings.HasPrefix(string(b), nr) && strings.HasPrefix(string(after), nr) && !usr1Blocked {
+				return mask
 			}
 		}
 		t.Fatal("the helper never waited in sigsuspend")
