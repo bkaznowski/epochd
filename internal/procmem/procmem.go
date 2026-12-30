@@ -60,6 +60,12 @@ type Tracer struct {
 	threads []int        // the other seized threads of tgid, when Seize stopped a whole group
 	held    []heldSignal // signals pulled off threads while we manipulated them; see RequeueSignals
 	deaths  []Death      // exits seen while we manipulated threads; see TakeDeaths
+
+	// TrapWait bounds how long ContUntilTrap lets injected code run, StepWait a single
+	// PTRACE_SINGLESTEP, and InterruptGrace how long to wait for a thread to stop after it
+	// has been PTRACE_INTERRUPTed for overrunning. NewTracer sets them; only tests change
+	// them, before the first call.
+	TrapWait, StepWait, InterruptGrace time.Duration
 }
 
 // Death is the exit of a process or thread, as wait4 reported it.
@@ -78,7 +84,10 @@ type heldSignal struct {
 
 // NewTracer creates a Tracer with its pinned OS thread already running.
 func NewTracer() *Tracer {
-	t := &Tracer{ch: make(chan func()), quit: make(chan struct{})}
+	t := &Tracer{
+		ch: make(chan func()), quit: make(chan struct{}),
+		TrapWait: 10 * time.Second, StepWait: 2 * time.Second, InterruptGrace: 2 * time.Second,
+	}
 	go t.loop(nil)
 	return t
 }
@@ -592,20 +601,10 @@ func (t *Tracer) Wait() (unix.WaitStatus, error) {
 // blocking system call.
 var errStopTimeout = errors.New("procmem: thread did not stop in time")
 
-const (
-	// trapWait bounds how long ContUntilTrap lets injected code run.
-	trapWait = 10 * time.Second
-	// stepWait bounds a single PTRACE_SINGLESTEP.
-	stepWait = 2 * time.Second
-	// interruptGrace is how long to wait for a thread to stop after it has been
-	// PTRACE_INTERRUPTed for overrunning its time.
-	interruptGrace = 2 * time.Second
-)
-
 // waitStopBounded waits for tid's next wait status, giving up after d. A tracee
-// that overruns is interrupted, so that it ends up stopped rather than running
-// on with nobody watching it, and errStopTimeout is returned.
-func waitStopBounded(tid int, d time.Duration) (unix.WaitStatus, error) {
+// that overruns is interrupted and given grace to stop, so that it ends up stopped rather
+// than running on with nobody watching it, and errStopTimeout is returned.
+func waitStopBounded(tid int, d, grace time.Duration) (unix.WaitStatus, error) {
 	var ws unix.WaitStatus
 	deadline := time.Now().Add(d)
 	for {
@@ -622,8 +621,8 @@ func waitStopBounded(tid int, d time.Duration) (unix.WaitStatus, error) {
 		time.Sleep(200 * time.Microsecond)
 	}
 	unix.PtraceInterrupt(tid) //nolint:errcheck
-	grace := time.Now().Add(interruptGrace)
-	for time.Now().Before(grace) {
+	deadline = time.Now().Add(grace)
+	for time.Now().Before(deadline) {
 		if p, err := unix.Wait4(tid, &ws, unix.WNOHANG|unix.WALL, nil); err == nil && p == tid {
 			if ws.Exited() || ws.Signaled() {
 				return ws, nil // it did not overrun: it died
@@ -638,7 +637,7 @@ func waitStopBounded(tid int, d time.Duration) (unix.WaitStatus, error) {
 // waitDriven is waitStopBounded for a thread that the Tracer is driving. The kernel
 // reports an exit once, so one that is seen here is kept for TakeDeaths.
 func (t *Tracer) waitDriven(tid int, d time.Duration) (unix.WaitStatus, error) {
-	ws, err := waitStopBounded(tid, d)
+	ws, err := waitStopBounded(tid, d, t.InterruptGrace)
 	if err == nil && (ws.Exited() || ws.Signaled()) {
 		t.deaths = append(t.deaths, Death{tid, ws})
 	}
@@ -671,7 +670,7 @@ func (t *Tracer) ContUntilTrap() error {
 			if e := unix.PtraceCont(t.pid, 0); e != nil {
 				return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
 			}
-			ws, e := t.waitDriven(t.pid, trapWait)
+			ws, e := t.waitDriven(t.pid, t.TrapWait)
 			if e != nil {
 				return fmt.Errorf("procmem: waiting for tracee %d to reach the trap: %w", t.pid, e)
 			}
@@ -744,8 +743,11 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		if e := unix.PtraceSingleStep(tid); e != nil {
 			return fmt.Errorf("procmem: PTRACE_SINGLESTEP thread %d: %w", tid, e)
 		}
-		ws, e := t.waitDriven(tid, stepWait)
+		ws, e := t.waitDriven(tid, t.StepWait)
 		if e != nil {
+			if errors.Is(e, errStopTimeout) {
+				t.dropStepTrap(tid)
+			}
 			return fmt.Errorf("procmem: stepping thread %d out of the patch range: %w", tid, e)
 		}
 		switch {
@@ -764,6 +766,42 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		}
 	}
 	return fmt.Errorf("procmem: thread %d did not leave the patch range after %d steps", tid, maxStepsOutOf)
+}
+
+// dropStepTrap takes away the SIGTRAP of a step that was given up on. Interrupting the
+// thread ends the system call it was blocked in, and with that the step, so the trap is
+// pending while the thread is stopped for the interruption. Nothing in the program expects
+// it: delivered after a detach, it would kill the process.
+func (t *Tracer) dropStepTrap(tid int) {
+	for i := 0; i < maxTrapSignals && trapPending(t.tgid, tid); i++ {
+		// A pending signal is taken before the thread returns to user code, so this
+		// runs none of the program's instructions.
+		if unix.PtraceCont(tid, 0) != nil {
+			return
+		}
+		ws, err := t.waitDriven(tid, t.StepWait)
+		if err != nil || !ws.Stopped() {
+			return
+		}
+		if sig := ws.StopSignal(); int(ws)>>16 == 0 && sig != unix.SIGTRAP {
+			t.held = append(t.held, heldSignal{tid, sig})
+		}
+	}
+}
+
+// trapPending reports whether a SIGTRAP waits to be delivered to one thread.
+func trapPending(pid, tid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/status", pid, tid))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "SigPnd:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			return err == nil && mask&(1<<(uint(unix.SIGTRAP)-1)) != 0
+		}
+	}
+	return false
 }
 
 // RequeueSignals re-sends, with tgkill, every signal that ContUntilTrap or

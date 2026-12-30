@@ -51,7 +51,9 @@ jobs:
       # -race: the controller, the tracker and the agent are concurrent, and the data
       # races found in them (see git history) only show up with the detector on.
       - name: Test (root module)
-        run: go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-root.out -covermode=atomic
+        run: |
+          coverpkg=$(PRINT_COVERPKG=root bash scripts/coverage.sh x y z)
+          go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-root.out -covermode=atomic -coverpkg="$coverpkg"
 
       # Need root to reach a container's processes, so the step above skips them.
       - name: Test (a Docker container's clock)
@@ -111,7 +113,7 @@ jobs:
       - name: Test (pkg/faketime module)
         working-directory: pkg/faketime
         run: |
-          coverpkg=$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)
+          coverpkg=$(PRINT_COVERPKG=faketime bash ../../scripts/coverage.sh x y z)
           go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
 
       # A module of its own, so that faketime does not depend on a database driver. Not

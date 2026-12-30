@@ -16,6 +16,8 @@ import (
 
 const forkerEnv = "EPOCHD_FAKETIME_FORKER"
 
+const forkerShellEnv = "EPOCHD_FAKETIME_FORKER_SHELL"
+
 const forkerChildren = 8
 
 // TestFaketimeForkerHelper is the parent process for the stray-child test. It
@@ -42,6 +44,9 @@ func TestFaketimeForkerHelper(t *testing.T) {
 			runtime.LockOSThread() // the fork below happens on this thread
 			<-start
 			cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
+			if os.Getenv(forkerShellEnv) == "1" { // the clock is read by a child of the child
+				cmd = exec.Command("sh", "-c", `"$0" -test.run=TestFaketimeHelper -test.v & wait`, exe)
+			}
 			cmd.Env = append(os.Environ(), helperEnv+"=1", forkerEnv+"=0")
 			cmd.Stdout = os.Stdout
 			if err := cmd.Start(); err != nil {
@@ -153,4 +158,123 @@ func testTrackerFollowsForks(t *testing.T, mainThreadOnly bool) {
 		}
 	}
 	t.Fatalf("children did not all follow the clock to +48h within 10s (%d stale lines seen, %d fresh in a row)", stale, fresh)
+}
+
+// A frozen clock has to reach the children that the sweep finds, too: they must stand still
+// with the rest, at the time that was set.
+func TestSweepFreezesTheChildrenItFinds(t *testing.T) {
+	testSweepFreezes(t, forkerChildren, forkerCommand(t))
+}
+
+// A child that the sweep found is not attached to the tracer, so what that child starts is
+// found by the next sweep and gets its parent's clock, not the first program's.
+func TestSweepFindsTheChildrenOfAChildItFound(t *testing.T) {
+	testSweepFreezes(t, 2*forkerChildren, forkerCommand(t, forkerShellEnv+"=1")) // a shell and a helper each
+}
+
+// A child that only forked has a copy of its parent's hooks, which the sweep takes over
+// instead of adding its own.
+func TestSweepFreezesAChildThatOnlyForked(t *testing.T) {
+	bin := buildC(t, "forker", `
+#include <pthread.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+static void *forker(void *arg) {
+    if (fork() == 0) {
+        for (;;) {
+            struct timespec now; struct tm tm; char s[64];
+            clock_gettime(CLOCK_REALTIME, &now);
+            strftime(s, sizeof s, "%Y-%m-%dT%H:%M:%S", gmtime_r(&now.tv_sec, &tm));
+            printf("%s.%09ldZ\n", s, now.tv_nsec);
+            fflush(stdout);
+            usleep(50000);
+        }
+    }
+    return arg;
+}
+int main(void) {
+    pthread_t t;
+    usleep(300000); /* past the tracker's attach */
+    pthread_create(&t, 0, forker, 0);
+    for (;;) pause();
+}
+`, "-pthread")
+	testSweepFreezes(t, 1, exec.Command(bin))
+}
+
+// forkerCommand runs TestFaketimeForkerHelper, with env added to its environment.
+func forkerCommand(t *testing.T, env ...string) *exec.Cmd {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=TestFaketimeForkerHelper", "-test.v")
+	cmd.Env = append(append(os.Environ(), forkerEnv+"=1"), env...)
+	return cmd
+}
+
+// testSweepFreezes starts cmd with its clock frozen, waits until want children are
+// known, and expects every child to print exactly the frozen time, before and after it is moved.
+func testSweepFreezes(t *testing.T, want int, cmd *exec.Cmd) {
+	t.Helper()
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+
+	first := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	second := time.Date(2031, 6, 1, 12, 0, 0, 0, time.UTC)
+	cmd.Stdout = pw
+	ct, err := startTracked("StartFrozenWithTracking", cmd, first, true, true)
+	pw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, pid := range ct.PIDs() {
+			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
+		}
+		ct.Close() //nolint:errcheck
+	})
+	if !waitFor(20*time.Second, func() bool { return len(ct.Children()) >= want }) {
+		t.Fatalf("only %d/%d children were ever tracked", len(ct.Children()), want)
+	}
+	ct.mu.Lock()
+	strays := len(ct.strays)
+	ct.mu.Unlock()
+	if strays == 0 {
+		t.Skip("every child happened to fork from an attached thread; nothing to exercise")
+	}
+
+	timeout := time.AfterFunc(20*time.Second, func() { pr.Close() })
+	defer timeout.Stop()
+	sc := bufio.NewScanner(pr)
+	// Until the sweep reaches a child that has just started another program, it is on real
+	// time, so count only rounds in which every line has the right time.
+	standStillAt := func(want time.Time) {
+		t.Helper()
+		const need = 3 * forkerChildren
+		fresh, last := 0, time.Time{}
+		for fresh < need {
+			if !sc.Scan() {
+				t.Fatalf("not every child stood still at %v (%d strays); the last other time was %v", want, strays, last)
+			}
+			ts, ok := parseFaketimeTimestamp(sc.Text())
+			switch {
+			case !ok:
+			case ts.Equal(want):
+				fresh++
+			default:
+				fresh, last = 0, ts
+			}
+		}
+	}
+	standStillAt(first) // as the sweep left them
+	if err := ct.Freeze(second); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	standStillAt(second)
 }

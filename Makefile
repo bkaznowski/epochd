@@ -167,8 +167,9 @@ test-integration: check-deps
 # is in coverage-out/: coverage-summary.md, and coverage-root.out / coverage-faketime.out
 # for `go tool cover -html=...`.
 coverage:
-	go test ./... -count=1 -coverprofile=coverage-root.out -covermode=atomic
+	go test ./... -count=1 -coverprofile=coverage-root.out -covermode=atomic \
+		-coverpkg="$$(PRINT_COVERPKG=root bash scripts/coverage.sh x y z)"
 	cd pkg/faketime && go test ./... -count=1 -coverprofile=coverage-faketime.out -covermode=atomic \
-		-coverpkg="$$(PRINT_COVERPKG=1 bash ../../scripts/coverage.sh x y z)"
+		-coverpkg="$$(PRINT_COVERPKG=faketime bash ../../scripts/coverage.sh x y z)"
 	bash scripts/coverage.sh coverage-root.out pkg/faketime/coverage-faketime.out coverage-out
 	cat coverage-out/coverage-summary.md

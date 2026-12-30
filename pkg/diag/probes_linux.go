@@ -31,6 +31,10 @@ const (
 	probeSlack = 30
 )
 
+// root is put before the paths of the system files that the checks read. Tests point it at
+// files that describe another machine.
+var root = ""
+
 // Run checks this machine and returns what it found. It never returns an error:
 // a check that could not run is a Skip or a Fail in the report.
 func Run(opts Options) Report {
@@ -130,7 +134,7 @@ func checkPrivileges(r *Report) {
 }
 
 func checkYama(r *Report) {
-	v, err := os.ReadFile("/proc/sys/kernel/yama/ptrace_scope")
+	v, err := os.ReadFile(root + "/proc/sys/kernel/yama/ptrace_scope")
 	if err != nil {
 		r.add("ptrace_scope", Info, "Yama is not enabled", "")
 		return
@@ -303,12 +307,12 @@ func judge(r *Report, name string, out *bytes.Buffer, waitErr error, want time.T
 }
 
 func exists(path string) bool {
-	_, err := os.Stat(path)
+	_, err := os.Stat(root + path)
 	return err == nil
 }
 
 func readTrim(path string) string {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(root + path)
 	if err != nil {
 		return ""
 	}
