@@ -9,13 +9,13 @@ h1{height:64px;padding:18px 24px;font-size:24px;line-height:28px;font-weight:600
 .pane{margin:0 16px 14px;background:#0d0b14;border:1px solid #34304a;border-radius:12px;padding:10px 18px 14px}
 .pane i{display:block;height:24px;font-style:normal;font-size:14px;color:#8b86a5}
 .rows{position:relative;overflow:hidden}
-pre{position:absolute;font:18px/24px "JetBrains Mono",monospace;white-space:pre;tab-size:4;font-variant-ligatures:none}
+pre{position:absolute;width:100%;font:18px/24px "JetBrains Mono",monospace;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:4;font-variant-ligatures:none}
 .p{color:#a99cff}.c{color:#fff;font-weight:600}.ok{color:#63d99a}.bad{color:#ff7b8a}.dim{color:#8b86a5}.hi{color:#ffd479}
-/* The version for phones: narrow, with long lines wrapped. */
+/* The version for phones: narrow, with larger text. */
 .phone body{width:540px}
 .phone h1{padding:18px 16px 0;font-size:22px}
 .phone .pane{margin:0 8px 10px;padding:8px 12px 12px}
-.phone pre{white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;width:100%}
+.phone pre{tab-size:2}
 </style>
 <h1></h1><div id="panes"></div>
 <script>
@@ -23,7 +23,7 @@ pre{position:absolute;font:18px/24px "JetBrains Mono",monospace;white-space:pre;
 // The numbers are the rows of each pane: on a wide screen, then on a phone.
 const clips = {
   inject: {title: 'Change the clock of a program while it runs', panes: [['a running program', 13, 13], ['another terminal', 5, 9]]},
-  kubernetes: {title: 'Change the clock of pods while they run', panes: [['a service with two pods', 10, 12], ['another terminal', 12, 15]]},
+  kubernetes: {title: 'Change the clock of pods while they run', panes: [['a service with two pods', 10, 12], ['another terminal', 16, 15]]},
   scan: {title: 'Find tests that will break at a future date', panes: [['a project whose tests pass today', 26, 28]]},
   faketime: {title: 'Move time in a Go test', panes: [['a test of a real, running service', 19, 26]]},
 };

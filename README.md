@@ -115,14 +115,14 @@ privileges. Then point the CLI at the controller:
 export EPOCHD_URL=http://localhost:8080   # for example, through kubectl port-forward
 export EPOCHD_TOKEN="$(kubectl -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d)"
 
-epochd create --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
-epochd advance <id> --by=24h
-epochd delete <id>                   # back to the real clock
+epochd create --name=new-year --namespace=default --selector=app=web --time=2030-01-01T00:00:00Z
+epochd advance new-year --by=24h
+epochd delete new-year               # back to the real clock
 ```
 
 | Command | What it does |
 |---------|--------------|
-| `create --namespace --selector --time [--ttl] [--freeze]` | Fake the clock of all matching pods. `--ttl` deletes the timeshift after that long. |
+| `create --namespace --selector --time [--name] [--ttl] [--freeze]` | Fake the clock of all matching pods. `--name` says what it is for, and works in place of the ID below. `--ttl` deletes the timeshift after that long. |
 | `list`, `get <id>` | Show timeshifts and the time their processes currently see. |
 | `update <id> --time [--freeze]` | Move the clock to a new time. |
 | `advance <id> --by` | Move it forwards or, with a negative duration, back. |

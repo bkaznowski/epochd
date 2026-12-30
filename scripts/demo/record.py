@@ -39,8 +39,6 @@ def record(cmd, cwd, env, then=()):
                 p.terminate()
                 continue
             other = other.replace("PID", str(p.pid))
-            if "ID" in other:  # the timeshift that the first command created
-                other = other.replace("ID", side[0]["out"].split()[2])
             at = now()
             r = subprocess.run(["bash", "-c", other], cwd=cwd, env=env, text=True,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -70,9 +68,9 @@ def main():
                 (14, None)])]
         elif clip == "kubernetes":
             steps = [record("kubectl logs -f -l app=shop --prefix --tail=1", HERE, env, [
-                (5.2, f"epochd create --namespace=default --selector=app=shop --time={TIME}"),
+                (5.2, f"epochd create --name=new-year --namespace=default --selector=app=shop --time={TIME}"),
                 (8.6, "kubectl get pods"),
-                (13.2, "epochd delete ID"),
+                (13.2, "epochd delete new-year"),
                 (17, None)])]
         elif clip == "scan":
             repo = tmp + "/example"

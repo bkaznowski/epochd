@@ -145,7 +145,7 @@ func TestCreateTimeshift(t *testing.T) {
 	ctrl, _ := newTestController(t, pod)
 
 	target := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestCreateTimeshift(t *testing.T) {
 
 func TestCreateTimeshiftNoMatchingPods(t *testing.T) {
 	ctrl, _ := newTestController(t)
-	_, err := ctrl.createTimeshift(context.Background(), "default", "app=ghost", time.Now().Add(time.Hour), time.Hour, false)
+	_, err := ctrl.createTimeshift(context.Background(), "", "default", "app=ghost", time.Now().Add(time.Hour), time.Hour, false)
 	if err == nil {
 		t.Fatal("expected error for no matching pods")
 	}
@@ -176,12 +176,12 @@ func TestCreateTimeshiftConflictSamePod(t *testing.T) {
 	ctrl, _ := newTestController(t, pod)
 
 	target := time.Now().Add(24 * time.Hour)
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, 0, false); err != nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, 0, false); err != nil {
 		t.Fatalf("first createTimeshift: %v", err)
 	}
 
 	// Second timeshift targeting the same pod must be rejected.
-	_, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target.Add(time.Hour), 0, false)
+	_, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target.Add(time.Hour), 0, false)
 	if err == nil {
 		t.Fatal("expected conflict error, got nil")
 	}
@@ -205,12 +205,12 @@ func TestCreateTimeshiftConflictPartialOverlap(t *testing.T) {
 	target := time.Now().Add(24 * time.Hour)
 
 	// First timeshift covers web-a only.
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web-a", target, 0, false); err != nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-a", target, 0, false); err != nil {
 		t.Fatalf("first createTimeshift: %v", err)
 	}
 
 	// Second timeshift uses a broader selector that overlaps web-a â€” must conflict.
-	_, err := ctrl.createTimeshift(context.Background(), "default", "app in (web-a,web-b)", target, 0, false)
+	_, err := ctrl.createTimeshift(context.Background(), "", "default", "app in (web-a,web-b)", target, 0, false)
 	if err == nil {
 		t.Fatal("expected conflict error, got nil")
 	}
@@ -224,7 +224,7 @@ func TestCreateTimeshiftNoConflictAfterDelete(t *testing.T) {
 	ctrl, _ := newTestController(t, pod)
 
 	target := time.Now().Add(24 * time.Hour)
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, 0, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, 0, false)
 	if err != nil {
 		t.Fatalf("first createTimeshift: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestCreateTimeshiftNoConflictAfterDelete(t *testing.T) {
 	}
 
 	// After deletion, the same pod must be targetable again.
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, 0, false); err != nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, 0, false); err != nil {
 		t.Fatalf("second createTimeshift after delete: %v", err)
 	}
 }
@@ -287,7 +287,7 @@ func TestUpdateTimeshift(t *testing.T) {
 		return nil
 	}
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestDeleteTimeshift(t *testing.T) {
 		return nil
 	}
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -348,7 +348,7 @@ func TestSweepExpired(t *testing.T) {
 		return nil
 	}
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), time.Millisecond, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), time.Millisecond, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -549,7 +549,7 @@ func TestCreateTimeshiftNoTTL(t *testing.T) {
 	pod := makePod("web-1", "default", "10.0.0.1", "containerd://aabbcc112233")
 	ctrl, _ := newTestController(t, pod)
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), 0, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), 0, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -574,7 +574,7 @@ func TestSweepDoesNotExpireNoTTL(t *testing.T) {
 		return nil
 	}
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), 0, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), 0, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -642,13 +642,13 @@ func TestListTimeshifts(t *testing.T) {
 	}
 
 	target := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
-	s1, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, time.Hour, false)
+	s1, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift 1: %v", err)
 	}
 	// Ensure distinct createdAt values.
 	time.Sleep(time.Millisecond)
-	s2, err := ctrl.createTimeshift(context.Background(), "default", "app=web-2", target.Add(time.Hour), 0, false)
+	s2, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-2", target.Add(time.Hour), 0, false)
 	if err != nil {
 		t.Fatalf("createTimeshift 2: %v", err)
 	}
@@ -730,7 +730,7 @@ func TestUpdateTimeshiftReinjection(t *testing.T) {
 	pod := makePod("web-1", "default", "10.0.0.1", "containerd://aabbcc112233")
 	ctrl, pool := newTestController(t, pod)
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -771,7 +771,7 @@ func TestPodWatcherReinjection(t *testing.T) {
 	pod.Status.Phase = corev1.PodRunning
 	ctrl, pool := newTestController(t, pod)
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -816,7 +816,7 @@ func TestPodWatcherSkipsAlreadyHandled(t *testing.T) {
 	pod.Status.Phase = corev1.PodRunning
 	ctrl, pool := newTestController(t, pod)
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -942,7 +942,7 @@ func TestSweepEmitsEvent(t *testing.T) {
 	ctrl.setRecorder(fake)
 
 	target := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -986,7 +986,7 @@ func TestSweepEmitsOneEventPerPod(t *testing.T) {
 	ctrl.setRecorder(fake)
 
 	target := time.Now().Add(time.Hour)
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", target, time.Hour, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", target, time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -1146,7 +1146,7 @@ func TestControllerRestore(t *testing.T) {
 	ctx := context.Background()
 
 	target := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
-	s, err := ctrl1.createTimeshift(ctx, "default", "app=web-1", target, time.Hour, false)
+	s, err := ctrl1.createTimeshift(ctx, "", "default", "app=web-1", target, time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -1180,7 +1180,7 @@ func TestControllerRestoreAfterDelete(t *testing.T) {
 	ctrl1, _, k8s := newTestControllerWithStore(t, pod)
 	ctx := context.Background()
 
-	s, err := ctrl1.createTimeshift(ctx, "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
+	s, err := ctrl1.createTimeshift(ctx, "", "default", "app=web-1", time.Now().Add(time.Hour), time.Hour, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -1210,7 +1210,7 @@ func TestControllerRestoreGauge(t *testing.T) {
 
 	// Create two timeshifts (one per pod) so the gauge must be 2 after restore.
 	for _, sel := range []string{"app=web-1", "app=web-2"} {
-		if _, err := ctrl1.createTimeshift(ctx, "default", sel, time.Now().Add(time.Hour), 0, false); err != nil {
+		if _, err := ctrl1.createTimeshift(ctx, "", "default", sel, time.Now().Add(time.Hour), 0, false); err != nil {
 			t.Fatalf("createTimeshift: %v", err)
 		}
 	}
@@ -1605,7 +1605,7 @@ func TestResetHandlesAgentNotFound(t *testing.T) {
 	pod := makePod("web-1", "default", "10.0.0.1", "containerd://aabbcc112233")
 	ctrl, pool := newTestController(t, pod)
 
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), 0, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), 0, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -1631,7 +1631,7 @@ func TestAdvanceTimeshiftFrozen(t *testing.T) {
 	ctrl, _ := newTestController(t, pod)
 
 	frozenAt := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", frozenAt, 0, true)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", frozenAt, 0, true)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -1660,7 +1660,7 @@ func TestUpdateTimeshiftFailsWhenNoContainerAcceptsIt(t *testing.T) {
 	ctrl, pool := newTestController(t, pod)
 
 	initial := time.Now().Add(time.Hour)
-	s, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", initial, 0, false)
+	s, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", initial, 0, false)
 	if err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
@@ -1692,7 +1692,7 @@ func TestHandlePodEventNonRunning(t *testing.T) {
 	pod := makePod("web-1", "default", "10.0.0.1", "containerd://aabbcc112233")
 	ctrl, pool := newTestController(t, pod)
 
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", time.Now().Add(time.Hour), 0, false); err != nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", time.Now().Add(time.Hour), 0, false); err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
 
@@ -1720,7 +1720,7 @@ func TestHandlePodEventFrozenMode(t *testing.T) {
 	ctrl, pool := newTestController(t, pod)
 
 	frozenAt := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
-	if _, err := ctrl.createTimeshift(context.Background(), "default", "app=web-1", frozenAt, 0, true); err != nil {
+	if _, err := ctrl.createTimeshift(context.Background(), "", "default", "app=web-1", frozenAt, 0, true); err != nil {
 		t.Fatalf("createTimeshift: %v", err)
 	}
 

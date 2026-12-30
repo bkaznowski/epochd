@@ -118,9 +118,11 @@ func TestDeleteRestoresRealClock(t *testing.T) {
 	ns := startClockPod(t, "deletetest")
 
 	target := time.Now().UTC().AddDate(3, 0, 0)
-	ts, err := client.CreateTimeshift(ctx, ns, "app=deletetest", target, 10*time.Minute)
+	ts, err := client.Create(ctx, sdk.CreateOptions{
+		Name: "deletetest", Namespace: ns, LabelSelector: "app=deletetest", Time: target, TTL: 10 * time.Minute,
+	})
 	if err != nil {
-		t.Fatalf("CreateTimeshift: %v", err)
+		t.Fatalf("Create: %v", err)
 	}
 	t.Cleanup(func() { client.DeleteTimeshift(context.Background(), ts.ID) }) //nolint:errcheck
 	if err := client.WaitForActive(ctx, ts.ID); err != nil {
@@ -128,7 +130,7 @@ func TestDeleteRestoresRealClock(t *testing.T) {
 	}
 	waitYear(t, ns, "deletetest", target.Year(), 30*time.Second)
 
-	if err := client.DeleteTimeshift(ctx, ts.ID); err != nil {
+	if err := client.DeleteTimeshift(ctx, ts.Name); err != nil {
 		t.Fatalf("DeleteTimeshift: %v", err)
 	}
 	waitYear(t, ns, "deletetest", realYear(), 30*time.Second)
