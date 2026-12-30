@@ -15,7 +15,8 @@ const activeTimeout = time.Minute
 
 // WithTimeT is a test helper version of WithTime. Like it, WithTimeT waits for every
 // targeted container to confirm the fake time before it calls fn. It fails the test
-// where WithTime returns an error.
+// where WithTime returns an error, so also when some of the matching containers could
+// not be put on the fake clock.
 //
 // The timeshift is deleted when the test ends, not when fn returns, so that parallel
 // subtests started by fn still run on the fake clock. Use t.Run to fake the time for
@@ -64,8 +65,8 @@ func WithTimeT(
 		}
 	})
 
-	for _, w := range ts.Warnings {
-		t.Logf("sdk: WithTimeT: a container is not on the fake clock: %s", w)
+	if err := missedError(ts); err != nil {
+		t.Fatalf("sdk: WithTimeT: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), activeTimeout)
 	defer cancel()

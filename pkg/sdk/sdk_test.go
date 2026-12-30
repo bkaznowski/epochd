@@ -40,6 +40,9 @@ type fakeServer struct {
 	// conflictOnCreate, when true, makes POST /timeshifts return 409 Conflict.
 	conflictOnCreate bool
 
+	// createWarnings is what POST /timeshifts answers as its warnings.
+	createWarnings []string
+
 	// pods is returned by GET /resolve.
 	pods []api.ResolvedPod
 }
@@ -99,7 +102,9 @@ func (fs *fakeServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 		resp.ExpiresAt = time.Now().UTC().Add(ttl).Format(time.RFC3339)
 	}
 	fs.stored = resp
-	writeJSON(w, http.StatusCreated, fs.stored)
+	answer := *resp
+	answer.Warnings = fs.createWarnings // only in this answer, as from the controller
+	writeJSON(w, http.StatusCreated, answer)
 }
 
 func (fs *fakeServer) handleGet(w http.ResponseWriter, r *http.Request) {

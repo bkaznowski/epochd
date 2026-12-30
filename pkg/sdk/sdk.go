@@ -256,6 +256,9 @@ func (c *Client) GetTimeshift(ctx context.Context, id string) (*Timeshift, error
 
 // UpdateTimeshift moves the target clock for an existing timeshift to target
 // in advancing mode. If the timeshift was frozen, it becomes advancing.
+//
+// It returns an error only if no container took the new time. Any that kept the old
+// one are listed in the Warnings of the result.
 func (c *Client) UpdateTimeshift(ctx context.Context, id string, target time.Time) (*Timeshift, error) {
 	return c.updateTimeshift(ctx, id, target, false)
 }
@@ -263,6 +266,7 @@ func (c *Client) UpdateTimeshift(ctx context.Context, id string, target time.Tim
 // FreezeTimeshift updates the target clock to target and switches the timeshift
 // to freeze mode. Every call to clock_gettime in the targeted containers returns
 // exactly target until the next UpdateTimeshift or FreezeTimeshift call.
+// Containers that kept the old time are listed in the Warnings of the result.
 func (c *Client) FreezeTimeshift(ctx context.Context, id string, target time.Time) (*Timeshift, error) {
 	return c.updateTimeshift(ctx, id, target, true)
 }
@@ -270,6 +274,7 @@ func (c *Client) FreezeTimeshift(ctx context.Context, id string, target time.Tim
 // AdvanceTimeshift advances the timeshift's clock by d (may be negative to
 // rewind). For advancing timeshifts the offset grows by d; for frozen ones the
 // frozen point shifts by d. The mode (frozen or advancing) is preserved.
+// Containers that kept the old time are listed in the Warnings of the result.
 func (c *Client) AdvanceTimeshift(ctx context.Context, id string, d time.Duration) (*Timeshift, error) {
 	body := api.UpdateTimeshiftRequest{Duration: d.String()}
 	var resp api.TimeshiftResponse
@@ -334,7 +339,9 @@ func (c *Client) Resolve(ctx context.Context, ns, labelSelector string) ([]api.R
 //
 // WaitForActive is called automatically by WithTime and WithFrozenTime before
 // the user callback is invoked. Callers using CreateTimeshift or
-// CreateFrozenTimeshift directly can call this method to confirm injection.
+// CreateFrozenTimeshift directly can call this method to confirm injection. It does
+// not know about containers that the create could not reach: those are listed in the
+// Warnings of the Timeshift that the create returned.
 func (c *Client) WaitForActive(ctx context.Context, id string) error {
 	for {
 		st, err := c.TimeshiftStatus(ctx, id)
@@ -373,6 +380,9 @@ func (c *Client) WaitForActive(ctx context.Context, id string) error {
 // fn returns an error, panics or ends the test with t.FailNow. The timeshift id is available as ts.ID if fn needs to
 // call UpdateTimeshift mid-test.
 //
+// If some of the matching containers could not be put on the fake clock, WithTime
+// deletes the timeshift and returns an error that names them, without calling fn.
+//
 // ttl must be positive. WithTime is a scoped helper that always cleans up
 // after itself; use CreateTimeshift directly if you need a timeshift that
 // outlives a single function call.
@@ -391,7 +401,8 @@ func WithTime(
 }
 
 // WithFrozenTime creates a timeshift with the clock frozen at target, waits
-// for injection, calls fn, then deletes the timeshift.
+// for injection, calls fn, then deletes the timeshift. Like WithTime, it returns an
+// error without calling fn if it could not reach every matching container.
 // Every call to clock_gettime in the targeted containers returns exactly target
 // for the duration of the callback.
 func WithFrozenTime(
@@ -430,6 +441,9 @@ func withTimeMode(
 		}
 	}()
 
+	if err := missedError(ts); err != nil {
+		return fmt.Errorf("sdk: WithTime: %w", err)
+	}
 	if err := c.WaitForActive(ctx, ts.ID); err != nil {
 		return fmt.Errorf("sdk: WithTime: %w", err)
 	}
@@ -449,6 +463,16 @@ func withTimeMode(
 		return fmt.Errorf("sdk: WithTime delete timeshift %s: %w", ts.ID, delErr)
 	}
 	return fnErr
+}
+
+// missedError returns an error if creating ts left some of the matching containers on
+// the real clock, and nil if it reached them all. WaitForActive cannot tell: the
+// timeshift does not hold the containers it missed, so its status leaves them out.
+func missedError(ts *Timeshift) error {
+	if len(ts.Warnings) == 0 {
+		return nil
+	}
+	return fmt.Errorf("not every matching container could be put on the fake clock: %s", strings.Join(ts.Warnings, "; "))
 }
 
 // cleanup deletes a timeshift on a path where the caller's context may already
