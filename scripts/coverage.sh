@@ -9,7 +9,8 @@
 #
 #   go test ./... -coverprofile=... -coverpkg=<the packages listed in FAKETIME_COVERPKG>
 #
-# so those packages are measured too, and this script sums the counts of identical
+# and the root module's with ROOT_COVERPKG, so that code tested only from another package
+# counts too. This script sums the counts of identical
 # blocks from both profiles, drops the files listed in EXCLUDE below, and writes to
 # <out-dir>:
 #
@@ -29,7 +30,12 @@ out=${3:?output directory}
 # Packages (import paths) the pkg/faketime tests should measure, besides pkg/faketime
 # itself. CI passes this list to -coverpkg.
 FAKETIME_COVERPKG="github.com/bkaznowski/epochd/pkg/faketime,github.com/bkaznowski/epochd/internal/inject,github.com/bkaznowski/epochd/internal/procmem,github.com/bkaznowski/epochd/internal/preload,github.com/bkaznowski/epochd/internal/trampoline,github.com/bkaznowski/epochd/internal/vdso"
-if [ "${PRINT_COVERPKG:-}" = 1 ]; then echo "$FAKETIME_COVERPKG"; exit 0; fi
+# The same for the root module's tests.
+ROOT_COVERPKG="./cmd/...,./internal/...,./pkg/..."
+case ${PRINT_COVERPKG:-} in
+  root) echo "$ROOT_COVERPKG"; exit 0 ;;
+  faketime) echo "$FAKETIME_COVERPKG"; exit 0 ;;
+esac
 
 # Files that are not worth measuring. Each entry is a path substring matched against
 # the file name in the profile; say why next to it.
