@@ -1,0 +1,38 @@
+[
+ {
+  "cmd": "grep -A 11 ^func trial_test.go",
+  "events": [
+   [
+    0.003,
+    "func TestTrialExpires(t *testing.T) {\n\ts := faketime.NewTestSession(t, time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC))\n\tshop := startShop(t, s) // a real, running service\n\n\tshop.startTrial(t, \"ann\") // 14 days\n\tshop.expect(t, \"ann\", \"active\")\n\n\ts.Advance(15 * 24 * time.Hour)\n\tshop.expect(t, \"ann\", \"expired\")\n}\n"
+   ]
+  ],
+  "side": []
+ },
+ {
+  "cmd": "go test -v -count=1",
+  "events": [
+   [
+    0.384,
+    "=== RUN   TestTrialExpires\n"
+   ],
+   [
+    0.768,
+    "    trial_test.go:17: the shop says it is 1 January 2030, and ann's trial is active\n"
+   ],
+   [
+    0.769,
+    "    trial_test.go:20: the shop says it is 16 January 2030, and ann's trial is expired\n"
+   ],
+   [
+    0.772,
+    "--- PASS: TestTrialExpires (0.39s)\nPASS\n"
+   ],
+   [
+    0.773,
+    "ok  \tgithub.com/bkaznowski/epochd/pkg/faketime/examples/trial\t0.392s\n"
+   ]
+  ],
+  "side": []
+ }
+]

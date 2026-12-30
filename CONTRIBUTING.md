@@ -110,7 +110,7 @@ epochd/
 ├── deploy/               # Kubernetes manifests
 ├── e2e/                  # End-to-end tests, on a kind cluster
 ├── examples/             # Kubernetes example; local ones are in pkg/faketime/examples
-├── scripts/              # make check, release builds, the GitHub Action
+├── scripts/              # make check, release builds, the GitHub Action, the demo clips
 ├── docs/                 # The public site (*.html) and longer guides (*.md)
 ├── test/                 # Test target and a ptrace diagnostic (see DEBUGGING.md)
 └── Dockerfile.*          # One per image

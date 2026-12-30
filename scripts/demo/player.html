@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<!-- Draws a recording as a terminal at a given moment. render.js takes the pictures. -->
+<style>
+*{box-sizing:border-box;margin:0}
+body{width:1040px;background:#15131f;color:#e8e6f3;font-family:Inter,system-ui,sans-serif;overflow:hidden}
+h1{height:64px;padding:18px 24px;font-size:24px;line-height:28px;font-weight:600}
+#panes{display:flow-root;padding-bottom:2px}
+.pane{margin:0 16px 14px;background:#0d0b14;border:1px solid #34304a;border-radius:12px;padding:10px 18px 14px}
+.pane i{display:block;height:24px;font-style:normal;font-size:14px;color:#8b86a5}
+.rows{position:relative;overflow:hidden}
+pre{position:absolute;font:18px/24px "JetBrains Mono",monospace;white-space:pre;tab-size:4;font-variant-ligatures:none}
+.p{color:#a99cff}.c{color:#fff;font-weight:600}.ok{color:#63d99a}.bad{color:#ff7b8a}.dim{color:#8b86a5}.hi{color:#ffd479}
+</style>
+<h1></h1><div id="panes"></div>
+<script>
+// Two panes show a running program and the commands run beside it; one shows commands in turn.
+const clips = {
+  inject: {title: 'Change the clock of a program while it runs', panes: [['a running program', 13], ['another terminal', 5]]},
+  kubernetes: {title: 'Change the clock of pods while they run', panes: [['a service with two pods', 10], ['another terminal', 12]]},
+  scan: {title: 'Find tests that will break at a future date', panes: [['a project whose tests pass today', 26]]},
+  faketime: {title: 'Move time in a Go test', panes: [['a test of a real, running service', 19]]},
+};
+const CPS = 38;      // typing speed
+const PAUSE = 0.55;  // longer waits for output are shortened, except beside a running program
+const HOLD = 6;      // how long to show the result
+
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+function colour(line) {
+  const h = esc(line);
+  if (/2030  \d\d:|Fails from|fails at/.test(line)) return `<span class=hi>${h}</span>`;
+  if (/^(ok |--- PASS|PASS)/.test(line)) return h.replace(/^(ok|--- PASS|PASS)/, '<span class=ok>$1</span>');
+  if (/FAIL|Failed/.test(line)) return `<span class=bad>${h}</span>`;
+  if (/^=== RUN/.test(line)) return `<span class=dim>${h}</span>`;
+  return h.replace(/\b(active|expired|16? January 2030)\b/g, '<span class=hi>$1</span>')
+    .replace(/(\/\/.*)$/, '<span class=dim>$1</span>');
+}
+const colourAll = s => s.replace(/\n+$/, '').split('\n').map(colour).join('\n');
+const printed = (events, t) => colourAll(events.filter(e => e[0] <= t).map(e => e[1]).join(''));
+const typed = (cmd, n) => `<span class=p>$</span> <span class=c>${esc(cmd.slice(0, Math.max(n, 0)))}</span>${n < cmd.length ? '▋' : ''}`;
+
+let clip, steps, plan;
+function load(name, recording) {
+  clip = clips[name];
+  steps = recording;
+  document.querySelector('h1').textContent = clip.title;
+  if (clip.panes.length === 2) return steps[0].events.at(-1)[0] + 2;
+  let t = 0.4;
+  plan = steps.map((s, i) => {
+    const typing = t, run = typing + s.cmd.length / CPS + 0.4;
+    let last = 0, sum = 0;
+    const events = s.events.map(([at, text]) => { sum += Math.min(at - last, PAUSE); last = at; return [sum, text]; });
+    t = run + sum + (i < steps.length - 1 ? 4 : HOLD);
+    return {cmd: s.cmd, typing, run, events};
+  });
+  return t;
+}
+function draw(t) {
+  let text;
+  if (clip.panes.length === 2) {
+    const {cmd, events, side} = steps[0];
+    let h = '';
+    for (const x of side) {
+      if (t >= x.done) { h += typed(x.cmd, x.cmd.length) + '\n' + colourAll(x.out) + '\n'; continue; }
+      h += typed(x.cmd, Math.floor((t - x.at + 0.25) * CPS + x.cmd.length));
+      break;
+    }
+    if (t >= side.at(-1).done) h += typed(' ', 0);
+    text = [typed(cmd, cmd.length) + '\n' + printed(events, t), h];
+  } else {
+    text = [plan.filter((s, i) => i === 0 || t >= plan[i].typing - 1).map(s =>
+      typed(s.cmd, Math.floor((t - s.typing) * CPS)) + (t >= s.run ? '\n' + printed(s.events, t - s.run) : '')).join('\n\n')];
+  }
+  document.getElementById('panes').innerHTML = clip.panes.map(([name, rows], i) =>
+    `<div class=pane><i>${name}</i><div class=rows style="height:${rows * 24}px"><pre style="${text[i].split('\n').length > rows ? 'bottom' : 'top'}:0">${text[i]}</pre></div></div>`).join('');
+}
+</script>

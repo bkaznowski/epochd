@@ -13,6 +13,7 @@ Linux on x86-64 or arm64, but no root and no cluster.
 | Tests in parallel | [`parallel`](../pkg/faketime/examples/parallel) | Running tests that move the clock at the same time, on one shared session or with a pool of them (experimental) |
 | A service and its database | [`postgres`](../pkg/faketime/examples/postgres) | Keeping a service and PostgreSQL on one fake clock: start with `preload_test.go`, or `vdso_test.go` to do it without `LD_PRELOAD`. Needs PostgreSQL installed |
 | Database tests in parallel | [`postgres/parallel`](../pkg/faketime/examples/postgres/parallel) | The same, with tests that need different dates running at the same time (experimental) |
+| Free trial | [`trial`](../pkg/faketime/examples/trial) | The shortest one: a 14-day trial of a small HTTP service, moved 15 days. It is the test in the README's demo |
 | Token expiry | [`tokenexpiry`](../pkg/faketime/examples/tokenexpiry) | Expiring a token, and why a monotonic deadline does not expire |
 
 ```bash
