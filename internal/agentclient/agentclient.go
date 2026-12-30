@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -184,7 +185,7 @@ func (p *Pool) Close() {
 }
 
 func (p *Pool) clientFor(nodeIP string) (agentpb.AgentServiceClient, error) {
-	addr := nodeIP + ":" + p.port
+	addr := net.JoinHostPort(nodeIP, p.port) // brackets an IPv6 address
 	p.mu.Lock()
 	conn, ok := p.conns[addr]
 	if !ok {
