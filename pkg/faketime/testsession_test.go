@@ -98,6 +98,27 @@ func TestNewTestSessionCleansUp(t *testing.T) {
 	}
 }
 
+// The session keeps no list of the children of a program that it does not track.
+func TestNewTestSessionStopsChildrenItDoesNotTrack(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	for name, opt := range map[string]SessionOption{
+		"preload": WithMode(ModePreloadEnv),
+		"vdso":    WithTrackingFilter(func(string) bool { return false }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			var child, grandchild int
+			t.Run("test", func(t *testing.T) {
+				s := NewTestSession(t, time.Now().Add(24*time.Hour), opt)
+				lines := startReading(t, s, exec.Command("sh", "-c",
+					"sh -c 'trap \"\" TERM; echo $$; sleep 300 >/dev/null & echo $!; while :; do wait; done' & wait"))
+				child, grandchild = readPID(t, lines), readPID(t, lines)
+			})
+			requireGone(t, "the child", child)
+			requireGone(t, "the grandchild", grandchild)
+		})
+	}
+}
+
 func TestNewTestSessionLetsAProgramShutDown(t *testing.T) {
 	needTool(t, "sh", "sleep")
 	var lines *bufio.Scanner
