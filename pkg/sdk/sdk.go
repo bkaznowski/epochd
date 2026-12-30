@@ -82,14 +82,15 @@ type Timeshift struct {
 	Name          string // empty when none was given
 	Namespace     string
 	LabelSelector string
-	Time          time.Time
+	Time          time.Time // to the nanosecond when Frozen, otherwise to the second
 	Frozen        bool      // true when the clock does not advance past Time
 	CreatedAt     time.Time // on the real clock
 	ExpiresAt     time.Time // zero value when no TTL was set
 	AppliedTo     []string  // "pod/container", sorted
 
-	// Warnings lists containers an update did not reach ("pod/container: reason").
-	// It is set only when some containers took the change and others did not.
+	// Warnings lists containers that creating or updating the timeshift did not reach
+	// ("pod/container: reason"). It is set only in the answer to that call, and only
+	// when some containers took the change and others did not.
 	Warnings []string
 }
 
@@ -192,7 +193,7 @@ func (c *Client) Create(ctx context.Context, o CreateOptions) (*Timeshift, error
 		Name:          o.Name,
 		Namespace:     o.Namespace,
 		LabelSelector: o.LabelSelector,
-		Time:          o.Time.UTC().Format(time.RFC3339),
+		Time:          o.Time.UTC().Format(time.RFC3339Nano),
 		Freeze:        o.Freeze,
 	}
 	if o.TTL > 0 {
@@ -278,7 +279,7 @@ func (c *Client) AdvanceTimeshift(ctx context.Context, id string, d time.Duratio
 
 func (c *Client) updateTimeshift(ctx context.Context, id string, target time.Time, freeze bool) (*Timeshift, error) {
 	body := api.UpdateTimeshiftRequest{
-		Time:   target.UTC().Format(time.RFC3339),
+		Time:   target.UTC().Format(time.RFC3339Nano),
 		Freeze: freeze,
 	}
 	var resp api.TimeshiftResponse
@@ -367,7 +368,7 @@ func (c *Client) WaitForActive(ctx context.Context, id string) error {
 
 // WithTime creates a timeshift, waits for every targeted container to confirm
 // injection via WaitForActive, calls fn, then deletes the timeshift — even if
-// fn returns an error. The timeshift id is available as ts.ID if fn needs to
+// fn returns an error, panics or ends the test with t.FailNow. The timeshift id is available as ts.ID if fn needs to
 // call UpdateTimeshift mid-test.
 //
 // ttl must be positive. WithTime is a scoped helper that always cleans up
@@ -419,12 +420,20 @@ func withTimeMode(
 		return fmt.Errorf("sdk: WithTime create: %w", err)
 	}
 
+	// Also when fn panics or calls t.FailNow, which never return here.
+	returned := false
+	defer func() {
+		if !returned {
+			c.cleanup(ctx, ts.ID)
+		}
+	}()
+
 	if err := c.WaitForActive(ctx, ts.ID); err != nil {
-		c.cleanup(ctx, ts.ID)
 		return fmt.Errorf("sdk: WithTime: %w", err)
 	}
 
 	fnErr := fn(ctx, ts)
+	returned = true
 
 	// The caller's context may be spent by now (a test deadline that fn ran into,
 	// say); the delete must still go out, or the containers stay on a fake clock

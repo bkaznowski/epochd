@@ -42,13 +42,13 @@ type TimeshiftResponse struct {
 	Name          string   `json:"name,omitempty"` // absent when none was given
 	Namespace     string   `json:"namespace"`
 	LabelSelector string   `json:"labelSelector"`
-	Time          string   `json:"time"`                // RFC3339
+	Time          string   `json:"time"`                // RFC3339, with a fraction only when Frozen
 	Frozen        bool     `json:"frozen,omitempty"`    // true when clock is frozen at Time
 	CreatedAt     string   `json:"createdAt"`           // RFC3339, on the real clock
 	ExpiresAt     string   `json:"expiresAt,omitempty"` // RFC3339; absent when no TTL was set
 	AppliedTo     []string `json:"appliedTo"`           // "pod-name/container-name", sorted
 
-	// Warnings lists containers an update did not reach, as
+	// Warnings lists containers that a create or update did not reach, as
 	// "pod-name/container-name: reason". It is set only when some containers took
 	// the change and others did not; if none did, the request fails instead.
 	Warnings []string `json:"warnings,omitempty"`

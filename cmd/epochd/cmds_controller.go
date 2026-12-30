@@ -100,7 +100,7 @@ func printTimeshift(prefix string, ts *sdk.Timeshift) {
 	if ts.LabelSelector != "" {
 		fmt.Fprintf(stdout, "  selector:   %s\n", ts.LabelSelector)
 	}
-	fmt.Fprintf(stdout, "  time:       %s\n", ts.Time.Format(time.RFC3339))
+	fmt.Fprintf(stdout, "  time:       %s\n", ts.Time.Format(time.RFC3339Nano))
 	if ts.Frozen {
 		fmt.Fprintf(stdout, "  frozen:     yes\n")
 	}
@@ -115,6 +115,9 @@ func printTimeshift(prefix string, ts *sdk.Timeshift) {
 		applied = "-"
 	}
 	fmt.Fprintf(stdout, "  applied to: %s\n", applied)
+	for _, w := range ts.Warnings {
+		fmt.Fprintf(stderr, "warning: not applied to %s\n", w)
+	}
 }
 
 // ---------------------------------------------------------------------------

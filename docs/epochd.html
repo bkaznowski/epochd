@@ -73,7 +73,7 @@ export EPOCHD_TOKEN=&quot;$(kubectl -n epochd get secret epochd-auth -o jsonpath
             // Assert on what happens in the new month.
         })
 }</code></pre>
-<p><code>WithTimeT</code> waits until every container has the fake time, runs your function, then deletes the timeshift. It skips the test when <code>EPOCHD_URL</code> is not set. The last-but-one argument is a time limit, after which the controller removes the timeshift even if the test process died.</p>
+<p><code>WithTimeT</code> waits until the containers have the fake time and runs your function. It deletes the timeshift when the test ends, so to use it twice in one test, put each in a <code>t.Run</code>. It skips the test when <code>EPOCHD_URL</code> is not set. The last-but-one argument is a time limit, after which the controller removes the timeshift even if the test process died.</p>
 
 <h2 id="sdk">Go SDK</h2>
 <p>The package is <code>github.com/bkaznowski/epochd/pkg/sdk</code>.</p>
