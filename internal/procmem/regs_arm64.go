@@ -43,6 +43,7 @@ func (t *Tracer) SettleSyscallRestart() error {
 			return nil
 		}
 
+		defer blockSignals(t.pid)()
 		if err := t.syscallStopLocked(); err != nil {
 			return err
 		}

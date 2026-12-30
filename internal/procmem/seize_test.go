@@ -22,7 +22,19 @@ const seizeHelperEnv = "EPOCHD_SEIZE_HELPER"
 // The helpers run here, before the tests, because this is the program's first thread.
 func init() {
 	switch os.Getenv(seizeHelperEnv) {
+	case "signals":
+		usr1 := make(chan os.Signal, 1)
+		signal.Notify(usr1, unix.SIGUSR1)
+		for range 3 { // threads that are asleep in the kernel
+			go func() { unix.Poll(nil, -1) }() //nolint:errcheck
+		}
+		time.Sleep(50 * time.Millisecond)
+		os.Stdout.WriteString("ready\n") //nolint:errcheck
+		<-usr1
+		os.Stdout.WriteString("got SIGUSR1\n") //nolint:errcheck
+		select {}
 	case "first thread exits":
+		os.Stdout.WriteString("ready\n") //nolint:errcheck
 		go func() {
 			for {
 				time.Sleep(10 * time.Millisecond)
@@ -30,6 +42,7 @@ func init() {
 		}()
 		syscall.Syscall(syscall.SYS_EXIT, 0, 0, 0) //nolint:errcheck
 	case "vfork":
+		os.Stdout.WriteString("ready\n") //nolint:errcheck
 		// The child has memory of its own (no CLONE_VM), so all that it shares with a
 		// real vfork is that the parent cannot be stopped until it is gone.
 		pid, _, _ := syscall.RawSyscall(syscall.SYS_CLONE, unix.CLONE_VFORK|uintptr(unix.SIGCHLD), 0, 0)
@@ -43,20 +56,45 @@ func init() {
 	}
 }
 
-// startSeizeHelper starts one of the helpers above.
-func startSeizeHelper(t *testing.T, name string) *exec.Cmd {
+// startSeizeHelper starts one of the helpers, and returns once it is ready. What it prints
+// after that comes from lines.
+func startSeizeHelper(t *testing.T, name string) (cmd *exec.Cmd, lines <-chan string) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(exe)
+	cmd = exec.Command(exe)
 	cmd.Env = append(os.Environ(), seizeHelperEnv+"="+name)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
-	return cmd
+	printed := make(chan string, 10)
+	go func() {
+		for sc := bufio.NewScanner(out); sc.Scan(); {
+			printed <- sc.Text()
+		}
+	}()
+	requireLine(t, printed, "ready")
+	return cmd, printed
+}
+
+// requireLine checks what a helper prints next.
+func requireLine(t *testing.T, lines <-chan string, want string) {
+	t.Helper()
+	select {
+	case l := <-lines:
+		if l != want {
+			t.Errorf("the helper printed %q, want %q", l, want)
+		}
+	case <-time.After(20 * time.Second):
+		t.Errorf("the helper never printed %q", want)
+	}
 }
 
 // signalWhileSeizing makes the next Seize send sig to a thread between attaching to it and
@@ -95,28 +133,8 @@ func TestSeizeDeliversASignalThatArrivesMeanwhile(t *testing.T) {
 		{"another thread", func(pid, tid int) bool { return tid != pid }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			// Blocks until its input ends, on several threads, and says when it is asked to.
-			cmd := exec.Command(os.Args[0], "-test.run=^TestSeizeHelperSignals$")
-			cmd.Env = append(os.Environ(), seizeHelperEnv+"=signals")
-			out, err := cmd.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
-			lines := make(chan string, 10)
-			go func() {
-				for sc := bufio.NewScanner(out); sc.Scan(); {
-					lines <- sc.Text()
-				}
-			}()
-			if l := <-lines; l != "ready" {
-				t.Fatalf("the helper printed %q", l)
-			}
+			cmd, lines := startSeizeHelper(t, "signals")
 			pid := cmd.Process.Pid
-
 			signalWhileSeizing(t, unix.SIGUSR1, func(tid int) bool { return tt.pick(pid, tid) })
 			tr := seizeForTest(t, pid)
 			for _, tid := range allThreads(t, pid) {
@@ -127,32 +145,9 @@ func TestSeizeDeliversASignalThatArrivesMeanwhile(t *testing.T) {
 			if err := tr.Detach(); err != nil {
 				t.Fatal(err)
 			}
-			select {
-			case l := <-lines:
-				if l != "got SIGUSR1" {
-					t.Errorf("the helper printed %q", l)
-				}
-			case <-time.After(10 * time.Second):
-				t.Error("the signal is gone")
-			}
+			requireLine(t, lines, "got SIGUSR1")
 		})
 	}
-}
-
-func TestSeizeHelperSignals(t *testing.T) {
-	if os.Getenv(seizeHelperEnv) != "signals" {
-		t.Skip()
-	}
-	usr1 := make(chan os.Signal, 1)
-	signal.Notify(usr1, unix.SIGUSR1)
-	for range 3 { // threads that are asleep in the kernel
-		go func() { unix.Poll(nil, -1) }() //nolint:errcheck
-	}
-	time.Sleep(50 * time.Millisecond)
-	os.Stdout.WriteString("ready\n") //nolint:errcheck
-	<-usr1
-	os.Stdout.WriteString("got SIGUSR1\n") //nolint:errcheck
-	select {}
 }
 
 // When the signal ends the process, Seize says that it is gone, and its parent still finds
@@ -212,7 +207,7 @@ func TestSeizeOfAZombieIsNoSuchProcess(t *testing.T) {
 
 // But a process whose first thread has exited looks the same, and is not gone.
 func TestSeizeOfAProcessWithoutItsFirstThread(t *testing.T) {
-	cmd := startSeizeHelper(t, "first thread exits")
+	cmd, _ := startSeizeHelper(t, "first thread exits")
 	pid := cmd.Process.Pid
 	if !waitThreadStateIn(pid, "Z", 10*time.Second) {
 		t.Skip("the first thread did not exit")
@@ -252,7 +247,7 @@ func TestLeaveExitWhileDriving(t *testing.T) {
 // A thread that cannot be stopped must not keep the caller waiting, and the others
 // stopped, for as long as that lasts.
 func TestSeizeGivesUpOnAThreadThatCannotStop(t *testing.T) {
-	cmd := startSeizeHelper(t, "vfork")
+	cmd, _ := startSeizeHelper(t, "vfork")
 	pid := cmd.Process.Pid
 	stuck := 0
 	for deadline := time.Now().Add(10 * time.Second); stuck == 0; time.Sleep(5 * time.Millisecond) {

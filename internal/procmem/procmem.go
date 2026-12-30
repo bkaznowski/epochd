@@ -776,19 +776,56 @@ func (t *Tracer) TakeDeaths() []Death {
 	return deaths
 }
 
+// blockSignals keeps signals away from a stopped thread while the Tracer drives it, and
+// returns what puts its signal mask back. A signal that arrives meanwhile stays pending in
+// the kernel, and is delivered afterwards with everything that came with it: who sent it,
+// how, and the value of sigqueue. Holding it and sending it again would lose that, which
+// glibc looks at in setuid, pthread_cancel and timers, for one.
+//
+// SIGTRAP and the faults are left as they are: they are how driven code reports back, and
+// the kernel ends a process that blocks a fault of its own. SIGSTOP cannot be blocked, so
+// callers still have to hold what arrives (see heldSignal). They also do if this fails, as
+// it can under an emulated kernel.
+//
+// For a thread that waits with a mask of its own (ppoll, sigsuspend) the kernel gives the
+// mask it has outside of that call. Putting that back is right: the call starts again when
+// the thread goes on, and sets its own once more.
+func blockSignals(tid int) (restore func()) {
+	const left = 1<<(uint(unix.SIGTRAP)-1) | 1<<(uint(unix.SIGSEGV)-1) | 1<<(uint(unix.SIGBUS)-1) |
+		1<<(uint(unix.SIGILL)-1) | 1<<(uint(unix.SIGFPE)-1)
+	var mask uint64
+	if ptraceSigmask(unix.PTRACE_GETSIGMASK, tid, &mask) != nil {
+		return func() {}
+	}
+	blocked := mask | ^uint64(left)
+	if ptraceSigmask(unix.PTRACE_SETSIGMASK, tid, &blocked) != nil {
+		return func() {}
+	}
+	return func() { ptraceSigmask(unix.PTRACE_SETSIGMASK, tid, &mask) } //nolint:errcheck // it fails if the thread is gone
+}
+
+func ptraceSigmask(request, tid int, mask *uint64) error {
+	_, _, e := unix.Syscall6(unix.SYS_PTRACE, uintptr(request), uintptr(tid), unsafe.Sizeof(*mask), uintptr(unsafe.Pointer(mask)), 0, 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
 // maxTrapSignals bounds how many unrelated signals ContUntilTrap will absorb
 // while waiting for the SIGTRAP it is after, so a tracee stuck re-raising a
 // fault cannot spin it forever.
 const maxTrapSignals = 64
 
 // ContUntilTrap resumes the primary tracee and waits for it to stop on a
-// SIGTRAP, the way an int3 the caller planted reports itself. Any other signal
-// that arrives first (the Go runtime's SIGURG preemption, SIGCHLD, a timer) is
-// suppressed so the tracee can reach the trap, and held to be re-sent by
-// RequeueSignals or Detach so it is not lost. Faults that would only repeat
+// SIGTRAP, the way an int3 the caller planted reports itself. Other signals (the
+// Go runtime's SIGURG preemption, SIGCHLD, a timer) stay pending until then. One
+// that arrives all the same is suppressed so the tracee can reach the trap, and
+// held to be re-sent by RequeueSignals or Detach so it is not lost. Faults that would only repeat
 // (SIGSEGV, SIGBUS, SIGILL, SIGFPE) and the tracee dying are errors.
 func (t *Tracer) ContUntilTrap() error {
 	return t.do(func() error {
+		defer blockSignals(t.pid)()
 		for i := 0; i < maxTrapSignals; i++ {
 			if e := unix.PtraceCont(t.pid, 0); e != nil {
 				return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
@@ -839,7 +876,7 @@ const maxStepsOutOf = 256
 // inside one of ranges until it is outside them all. Call it before rewriting
 // code those threads might be in the middle of: a thread resumed with its
 // instruction pointer inside bytes that changed under it would decode garbage.
-// Signals that surface during the steps are held (see RequeueSignals).
+// Signals wait, as for ContUntilTrap.
 func (t *Tracer) StepOutOf(ranges ...AddrRange) error {
 	return t.do(func() error {
 		for _, tid := range t.stoppedLocked() {
@@ -862,6 +899,9 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		}
 		if !inAny(ranges, instructionPointer(&regs)) {
 			return nil
+		}
+		if i == 0 {
+			defer blockSignals(tid)()
 		}
 		if e := unix.PtraceSingleStep(tid); e != nil {
 			return fmt.Errorf("procmem: PTRACE_SINGLESTEP thread %d: %w", tid, e)
