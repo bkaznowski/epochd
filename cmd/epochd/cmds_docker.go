@@ -3,12 +3,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +29,9 @@ const (
 	maxWatchAttempts = 3
 )
 
+// lookupPIDs lists the processes of a container; tests replace it.
+var lookupPIDs = k8sresolve.LookupPIDs
+
 func cmdDocker(args []string) error {
 	if len(args) == 0 {
 		return errors.New("docker: set or reset is required\n" + dockerUsage)
@@ -39,24 +45,18 @@ func cmdDocker(args []string) error {
 	return fmt.Errorf("docker: unknown command %q\n%s", args[0], dockerUsage)
 }
 
-// parseWithName parses args for a command that takes one name, before or after the
-// flags.
-func parseWithName(fs *flag.FlagSet, args []string) (string, error) {
+// parseContainer parses args for a command that takes one container, before, between or
+// after the flags.
+func parseContainer(fs *flag.FlagSet, args []string) (string, error) {
 	fs.SetOutput(stderr)
-	name := ""
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		name, args = args[0], args[1:]
-	}
-	if err := fs.Parse(args); err != nil {
+	names, err := parseMixed(fs, args)
+	if err != nil {
 		return "", err
 	}
-	if name == "" && fs.NArg() == 1 {
-		return fs.Arg(0), nil
-	}
-	if name == "" || fs.NArg() > 0 {
+	if len(names) != 1 {
 		return "", errors.New("one container is required\n" + dockerUsage)
 	}
-	return name, nil
+	return names[0], nil
 }
 
 func cmdDockerSet(args []string) error {
@@ -65,7 +65,7 @@ func cmdDockerSet(args []string) error {
 	freeze := fs.Bool("freeze", false, "freeze clock at --time (clock does not advance)")
 	watch := fs.Bool("watch", false, "keep running and fake processes the container starts later; Ctrl-C puts the clock back")
 	debug := fs.Bool("debug", false, debugUsage)
-	name, err := parseWithName(fs, args)
+	name, err := parseContainer(fs, args)
 	if err != nil {
 		return fmt.Errorf("docker set: %w", err)
 	}
@@ -80,7 +80,11 @@ func cmdDockerSet(args []string) error {
 		enableTrace()
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ends := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // as it is under nohup, to outlive the terminal
+		ends = append(ends, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), ends...)
 	defer stop()
 	api, found, err := findContainers(ctx, name)
 	if err != nil {
@@ -119,7 +123,7 @@ func cmdDockerSet(args []string) error {
 func cmdDockerReset(args []string) error {
 	fs := flag.NewFlagSet("docker reset", flag.ContinueOnError)
 	debug := fs.Bool("debug", false, debugUsage)
-	name, err := parseWithName(fs, args)
+	name, err := parseContainer(fs, args)
 	if err != nil {
 		return fmt.Errorf("docker reset: %w", err)
 	}
@@ -171,7 +175,7 @@ func findContainers(ctx context.Context, name string) (*dockerAPI, []container, 
 		return nil, nil, err
 	}
 	for _, c := range found {
-		if _, err := k8sresolve.LookupPIDs(c.ID); err != nil {
+		if _, err := lookupPIDs(c.ID); err != nil {
 			return nil, nil, fmt.Errorf("%s is running, but its processes cannot be seen from here. "+
 				"Docker may be running in a virtual machine, as Docker Desktop does, or epochd in a container without --pid=host", c.Name)
 		}
@@ -204,19 +208,40 @@ func newContainerFake(c container, clock func() time.Time, freeze bool) *contain
 	return &containerFake{c: c, clock: clock, freeze: freeze, procs: map[int]*inject.Handle{}, failures: map[int]int{}}
 }
 
-// exited reports whether err only says that a process went away.
+// exited reports whether err only says that a process went away. One that has exited is
+// still listed until its parent asks for its status, which in a container may be never,
+// and has no memory left to change.
 func exited(pid int, err error) bool {
 	if errors.Is(err, syscall.ESRCH) {
 		return true
 	}
-	_, statErr := os.Stat(fmt.Sprintf("/proc/%d", pid))
-	return errors.Is(statErr, os.ErrNotExist)
+	// The first thread can exit before the others, so it alone does not tell.
+	threads, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid)) // the pattern is valid
+	for _, stat := range threads {
+		if b, err := os.ReadFile(stat); err == nil && !exiting(b) {
+			return false
+		}
+	}
+	return true
+}
+
+// exiting reports whether a thread is exiting or has exited, from its /proc stat file.
+func exiting(stat []byte) bool {
+	// "tid (name) state ppid pgrp session tty tpgid flags ...": the name may hold spaces
+	// and parentheses.
+	fields := strings.Fields(string(stat[bytes.LastIndexByte(stat, ')')+1:]))
+	if len(fields) < 7 {
+		return false
+	}
+	flags, err := strconv.ParseUint(fields[6], 10, 64)
+	const pfExiting = 0x4 // PF_EXITING in the kernel's sched.h; set before the memory goes
+	return err == nil && flags&pfExiting != 0
 }
 
 // sync fakes the clock of every process of the container that is not faked yet,
 // including one that has replaced its program with exec. It returns how many it faked.
 func (f *containerFake) sync() (faked int, err error) {
-	pids, err := k8sresolve.LookupPIDs(f.c.ID)
+	pids, err := lookupPIDs(f.c.ID)
 	if err != nil {
 		return 0, err
 	}
@@ -265,7 +290,7 @@ func (f *containerFake) sync() (faked int, err error) {
 func (f *containerFake) reset() (n int, err error) {
 	// Twice, for a process forked from a faked one during the first pass.
 	for range 2 {
-		pids, err := k8sresolve.LookupPIDs(f.c.ID)
+		pids, err := lookupPIDs(f.c.ID)
 		if err != nil {
 			return n, nil // the container has stopped
 		}
@@ -313,7 +338,7 @@ func watchContainers(ctx context.Context, api *dockerAPI, fakes []*containerFake
 			if err == nil {
 				continue
 			}
-			if _, lookup := k8sresolve.LookupPIDs(f.c.ID); lookup == nil {
+			if _, lookup := lookupPIDs(f.c.ID); lookup == nil {
 				fmt.Fprintf(stderr, "epochd: %s: %v\n", f.c.Name, err)
 				continue
 			}

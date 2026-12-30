@@ -31,6 +31,8 @@ func TestInjectAndResetValidateTheirArguments(t *testing.T) {
 		{"inject without a time", cmdInject, []string{"--pid", "1"}, "--time is required"},
 		{"inject with a bad time", cmdInject, []string{"--pid", "1", "--time", "yesterday"}, "--time"},
 		{"inject with an unknown flag", cmdInject, []string{"--nope"}, ""},
+		{"inject with a stray word", cmdInject, []string{"--pid", "999999", "--time", "2030-01-01T00:00:00Z", "extra", "--freeze"}, `unexpected argument "extra"`},
+		{"reset with a stray word", cmdReset, []string{"--pid", "999999", "extra"}, `unexpected argument "extra"`},
 		{"reset without a pid", cmdReset, nil, "--pid is required"},
 		{"reset with an unknown flag", cmdReset, []string{"--nope"}, ""},
 	} {
