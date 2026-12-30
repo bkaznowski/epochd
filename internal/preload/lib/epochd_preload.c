@@ -1,7 +1,7 @@
 /* internal/preload/lib/epochd_preload.c
  *
  * LD_PRELOAD implementation of epochd's fake wall clock: interposes libc's
- * clock_gettime, gettimeofday and time. It is the preload counterpart of the
+ * clock_gettime, gettimeofday, time and timespec_get. It is the preload counterpart of the
  * vDSO trampoline (internal/trampoline) and implements the same semantics:
  *
  *   - only CLOCK_REALTIME and CLOCK_REALTIME_COARSE are affected; monotonic
@@ -59,6 +59,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -69,6 +70,7 @@
 #include <sys/mman.h>
 #include <sys/select.h> /* struct timeval; deliberately not <sys/time.h> */
 #include <sys/timerfd.h>
+#include <threads.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -204,7 +206,7 @@ static void normalise(int64_t *sec, int64_t *frac, int64_t per_sec)
     }
 }
 
-int clock_gettime(clockid_t clk, struct timespec *ts)
+static int fake_clock_gettime(clockid_t clk, struct timespec *ts)
 {
     resolve();
     Snapshot s;
@@ -226,6 +228,11 @@ int clock_gettime(clockid_t clk, struct timespec *ts)
         ts->tv_nsec = nsec;
     }
     return rc;
+}
+
+int clock_gettime(clockid_t clk, struct timespec *ts)
+{
+    return fake_clock_gettime(clk, ts);
 }
 
 int gettimeofday(struct timeval *tv, void *tz)
@@ -284,6 +291,18 @@ time_t time(time_t *out)
     return sec;
 }
 
+/* C11's way to read the clock. The libc's own does not go through the
+ * clock_gettime above, so without this it would read real time. */
+int timespec_get(struct timespec *ts, int base)
+{
+    if (base == TIME_UTC)
+        return fake_clock_gettime(CLOCK_REALTIME, ts) == 0 ? base : 0;
+    static int (*real)(struct timespec *, int);
+    if (!real)
+        *(void **)&real = dlsym(RTLD_NEXT, "timespec_get");
+    return real ? real(ts, base) : 0;
+}
+
 /* ---- absolute deadlines ------------------------------------------------------
  *
  * None of this may reference libpthread or librt directly: the library is linked
@@ -306,7 +325,7 @@ static int is_wall_clock(clockid_t clk)
 /* Translate an absolute CLOCK_REALTIME deadline given on the fake clock into the
  * real clock's terms. Returns in itself (untranslated) when there is nothing to
  * do or the value is not one the libc would accept anyway, so that it reports
- * its own error. */
+ * its own error. 128 bits, because programs use the largest time_t for "never". */
 static const struct timespec *xl(const struct timespec *in, struct timespec *buf)
 {
     if (!in || in->tv_nsec < 0 || in->tv_nsec >= 1000000000L)
@@ -316,20 +335,38 @@ static const struct timespec *xl(const struct timespec *in, struct timespec *buf
         return in;
     resolve();
 
-    int64_t sec = in->tv_sec, nsec = in->tv_nsec;
+    __int128 sec = in->tv_sec;
+    int64_t nsec = in->tv_nsec;
     if (s.mask & MASK_FROZEN) {
         /* The fake clock never gets there; wait as long as was asked, really. */
         struct timespec now;
         if (real_clock_gettime(CLOCK_REALTIME, &now) != 0)
             return in;
-        sec  += now.tv_sec - s.sec;
-        nsec += now.tv_nsec - s.nsec;
-    } else {
-        sec  -= s.sec;
-        nsec -= s.nsec;
+        sec  += now.tv_sec;
+        nsec += now.tv_nsec;
     }
-    normalise(&sec, &nsec, 1000000000);
-    buf->tv_sec  = sec;
+    sec  -= s.sec;
+    nsec -= s.nsec;
+    /* A sum of two parts minus a third: at most one step off either way. */
+    if (nsec >= 1000000000) {
+        nsec -= 1000000000;
+        sec++;
+    } else if (nsec < 0) {
+        nsec += 1000000000;
+        sec--;
+    }
+
+    if (sec > INT64_MAX) {
+        sec = INT64_MAX; /* never */
+    } else if (sec < 0 || (sec == 0 && nsec == 0)) {
+        /* Before 1970 by the real clock, which the kernel refuses. The deadline
+         * has passed, so give it one that has. Not zero: that disarms a timer. */
+        if (in->tv_sec < 0)
+            return in;
+        sec  = 0;
+        nsec = 1;
+    }
+    buf->tv_sec  = (time_t)sec;
     buf->tv_nsec = nsec;
     return buf;
 }
@@ -420,7 +457,9 @@ int pthread_rwlock_clockwrlock(pthread_rwlock_t *l, clockid_t clk, const struct 
 /* dlsym(RTLD_NEXT, name) is NOT always the version a program is linked to: glibc
  * on x86-64 has two pthread_cond_timedwait, and an unversioned lookup returns the
  * old GLIBC_2.2.5 one, which ignores the clock a condition variable was created
- * with (a monotonic one then times out at once). Ask for the current version
+ * with (a monotonic one then times out at once). It has two of each timer_* function
+ * as well, and the old ones number their timers in a way that the new ones, which
+ * the program calls directly, do not understand. Ask for the current version
  * explicitly. dlvsym is fetched at run time rather than linked, so the library
  * still loads where it does not exist; musl has one version and ignores the
  * argument, and other architectures simply do not have this version, in which
@@ -460,6 +499,52 @@ int pthread_timedjoin_np(pthread_t t, void **ret, const struct timespec *abs)
     struct timespec b;
     if (!real) return ENOSYS;
     return real(t, ret, xl(abs, &b));
+}
+
+int pthread_clockjoin_np(pthread_t t, void **ret, clockid_t clk, const struct timespec *abs)
+{
+    static int (*real)(pthread_t, void **, clockid_t, const struct timespec *);
+    NEXT(real, "pthread_clockjoin_np");
+    struct timespec b;
+    if (!real) return ENOSYS;
+    return real(t, ret, clk, is_wall_clock(clk) ? xl(abs, &b) : abs);
+}
+
+/* The C11 waits. The libc's own do not go through the pthread functions above. */
+int cnd_timedwait(cnd_t *c, mtx_t *m, const struct timespec *abs)
+{
+    static int (*real)(cnd_t *, mtx_t *, const struct timespec *);
+    NEXT(real, "cnd_timedwait");
+    struct timespec b;
+    if (!real) return thrd_error;
+    return real(c, m, xl(abs, &b));
+}
+
+int mtx_timedlock(mtx_t *m, const struct timespec *abs)
+{
+    static int (*real)(mtx_t *, const struct timespec *);
+    NEXT(real, "mtx_timedlock");
+    struct timespec b;
+    if (!real) return thrd_error;
+    return real(m, xl(abs, &b));
+}
+
+ssize_t mq_timedreceive(mqd_t q, char *msg, size_t len, unsigned *prio, const struct timespec *abs)
+{
+    static ssize_t (*real)(mqd_t, char *, size_t, unsigned *, const struct timespec *);
+    NEXT(real, "mq_timedreceive");
+    struct timespec b;
+    if (!real) { errno = ENOSYS; return -1; }
+    return real(q, msg, len, prio, xl(abs, &b));
+}
+
+int mq_timedsend(mqd_t q, const char *msg, size_t len, unsigned prio, const struct timespec *abs)
+{
+    static int (*real)(mqd_t, const char *, size_t, unsigned, const struct timespec *);
+    NEXT(real, "mq_timedsend");
+    struct timespec b;
+    if (!real) { errno = ENOSYS; return -1; }
+    return real(q, msg, len, prio, xl(abs, &b));
 }
 
 int clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct timespec *rem)
@@ -541,7 +626,8 @@ int timerfd_settime(int fd, int flags, const struct itimerspec *nw, struct itime
 int timer_create(clockid_t clk, struct sigevent *sev, timer_t *id)
 {
     static int (*real)(clockid_t, struct sigevent *, timer_t *);
-    NEXT(real, "timer_create");
+    if (!real)
+        *(void **)&real = next_versioned("timer_create", "GLIBC_2.3.3");
     if (!real) { errno = ENOSYS; return -1; }
     int rc = real(clk, sev, id);
     if (rc == 0 && id && timers_lock()) {
@@ -556,7 +642,8 @@ int timer_create(clockid_t clk, struct sigevent *sev, timer_t *id)
 int timer_settime(timer_t id, int flags, const struct itimerspec *nw, struct itimerspec *old)
 {
     static int (*real)(timer_t, int, const struct itimerspec *, struct itimerspec *);
-    NEXT(real, "timer_settime");
+    if (!real)
+        *(void **)&real = next_versioned("timer_settime", "GLIBC_2.3.3");
     struct itimerspec b;
     if (!real) { errno = ENOSYS; return -1; }
     if (flags & TIMER_ABSTIME) {
