@@ -4,6 +4,8 @@ package diag
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +46,44 @@ func TestPreloadDirectoryChecks(t *testing.T) {
 	checkPreloadDir(&r, "/proc/does/not/exist")
 	if c, _ := r.Find("preload directory"); c.Status != Fail || c.Hint == "" {
 		t.Errorf("an unusable directory should fail with a hint: %+v", c)
+	}
+}
+
+// Preload mode creates the directory it is given, so one that does not exist is no failure.
+func TestPreloadDirectoryThatDoesNotExistYet(t *testing.T) {
+	base := t.TempDir()
+	missing := filepath.Join(base, "not", "yet")
+	var r Report
+	checkPreloadDir(&r, missing)
+	if c, _ := r.Find("preload directory"); c.Status != OK || !strings.Contains(c.Detail, missing) {
+		t.Errorf("a directory that can be created should be fine: %+v", c)
+	}
+	if left, _ := os.ReadDir(base); len(left) != 0 {
+		t.Errorf("the check left %v behind", left)
+	}
+
+	// Nothing can be created there: below a file, and at the end of a broken link.
+	file, link := filepath.Join(base, "file"), filepath.Join(base, "link")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("nowhere/at/all", link); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(file, "x"), link, filepath.Join(base, "a b")} {
+		r = Report{}
+		checkPreloadDir(&r, dir)
+		if c, _ := r.Find("preload directory"); c.Status != Fail || c.Hint == "" {
+			t.Errorf("%s should fail with a hint: %+v", dir, c)
+		}
+	}
+
+	// $TMPDIR is not created.
+	t.Setenv("TMPDIR", missing)
+	r = Report{}
+	checkPreloadDir(&r, "")
+	if c, _ := r.Find("preload directory"); c.Status != Fail {
+		t.Errorf("a TMPDIR that does not exist should fail: %+v", c)
 	}
 }
 
