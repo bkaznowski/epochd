@@ -68,6 +68,7 @@ func startStack() (_ *stack, err error) {
 // only on a socket in dir, so copies cannot clash.
 func (s *stack) startDatabase() error {
 	s.database = s.postgres("postgres", "-D", "data", "-k", s.dir, "-c", "listen_addresses=", "-c", "fsync=off")
+	s.database.SysProcAttr = withDeathSignal(s.database.SysProcAttr, syscall.SIGQUIT)
 	if err := s.session.StartMode(s.database, faketime.ModePreload); err != nil {
 		return fmt.Errorf("starting postgres: %w", err)
 	}
@@ -85,6 +86,7 @@ func (s *stack) startService() error {
 	s.service = exec.Command(serviceBin)
 	s.service.Env = append(os.Environ(), "DATABASE=host="+s.dir+" user=postgres sslmode=disable")
 	s.service.Stderr = os.Stderr
+	s.service.SysProcAttr = withDeathSignal(nil, syscall.SIGKILL)
 	out, err := s.service.StdoutPipe()
 	if err != nil {
 		return err
@@ -98,6 +100,16 @@ func (s *stack) startService() error {
 	}
 	s.url = "http://" + strings.TrimSpace(addr)
 	return nil
+}
+
+// withDeathSignal has Linux send sig to a program when the tests end. A panic or a timeout
+// ends them without stop.
+func withDeathSignal(attr *syscall.SysProcAttr, sig syscall.Signal) *syscall.SysProcAttr {
+	if attr == nil {
+		attr = &syscall.SysProcAttr{}
+	}
+	attr.Pdeathsig = sig
+	return attr
 }
 
 func (s *stack) stop() error {

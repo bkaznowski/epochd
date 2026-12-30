@@ -189,6 +189,135 @@ func TestDateIsKeptIfTheClockRanPastIt(t *testing.T) {
 	}
 }
 
+// letRun has the clock run on by d, without waiting for it.
+func letRun(c *Clock, d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setAt = c.setAt.Add(-d)
+}
+
+// limitWork lets only n tests work at once, as Run does.
+func limitWork(t *testing.T, n int) {
+	turns = make(chan struct{}, n)
+	t.Cleanup(func() { turns = nil })
+}
+
+// The same, with an Advance waiting for an earlier time, which does not need the clock back.
+func TestDateIsKeptBehindALateAdvance(t *testing.T) {
+	c, r := newClock(t)
+	busy, adv, want := c.Join(t), c.Join(t), start.Add(2*time.Minute)
+	advanced, got := make(chan time.Time, 1), make(chan time.Time, 1)
+	go func() { adv.Advance(time.Minute); advanced <- adv.Now(); adv.Leave() }()
+	untilWaiting(t, c, 1)
+	go func() { m := c.JoinAt(t, want); got <- m.Now(); m.Leave() }()
+	untilWaiting(t, c, 2)
+	letRun(c, time.Hour)
+	busy.Leave()
+	if at := <-got; at.Before(want) || at.Sub(want) > time.Minute {
+		t.Errorf("asked for %s, got %s", want, at)
+	}
+	if at := <-advanced; at.Before(start.Add(time.Minute)) {
+		t.Errorf("advanced by a minute from %s, and got %s", start, at)
+	}
+	if len(r.set) != 2 {
+		t.Errorf("clock set to %v, want it to go back once", r.set)
+	}
+}
+
+// The clock also runs while a test that could start queues for its turn.
+func TestDateIsKeptWhileQueueingForATurn(t *testing.T) {
+	limitWork(t, 1)
+	c, r := newClock(t)
+	gate, want := c.add(t, false), start.Add(day)
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			m := c.JoinAt(t, want)
+			if at := m.Now(); at.Before(want) || at.Sub(want) > time.Minute {
+				t.Errorf("asked for %s, got %s", want, at)
+			}
+			letRun(c, time.Hour) // the test's work
+			m.Advance(day)
+			m.Leave()
+		})
+	}
+	untilWaiting(t, c, 3)
+	gate.Leave()
+	wg.Wait()
+	// All three get their date before the clock goes on to the day after it.
+	for i, at := range r.set[1:4] {
+		if !at.Equal(want) {
+			t.Errorf("move %d was to %s, want %s", i+1, at, want)
+		}
+	}
+}
+
+// Sharing the clock with a slightly later date must leave time to queue for a turn.
+func TestShortQueueDoesNotTurnTheClockBack(t *testing.T) {
+	limitWork(t, 1)
+	for range 20 {
+		c, r := newClock(t)
+		gate := c.add(t, false)
+		var wg sync.WaitGroup
+		for i := range 4 {
+			wg.Go(func() {
+				m := c.JoinAt(t, start.Add(day+time.Duration(i%2)*time.Minute))
+				letRun(c, time.Second)
+				m.Leave()
+			})
+		}
+		untilWaiting(t, c, 4)
+		gate.Leave()
+		wg.Wait()
+		for i := 1; i < len(r.set); i++ {
+			if r.set[i].Before(r.set[i-1]) {
+				t.Fatalf("the clock went back: %v", r.set)
+			}
+		}
+	}
+}
+
+// Tests that are late ask again, and must not do so for ever: here every one that has to
+// queue is late, also behind the tests of another clock.
+func TestNoSlackStillEnds(t *testing.T) {
+	limitWork(t, 2)
+	a, _ := newClock(t, WithSlack(0))
+	b, _ := newClock(t, WithSlack(0))
+	var wg sync.WaitGroup
+	for i := range 60 {
+		wg.Go(func() {
+			c := []*Clock{a, b}[i%2]
+			m := c.JoinAt(t, start.Add(time.Duration(i%7)*day))
+			for range 3 {
+				m.Advance(day)
+				m.SetTime(start.Add(time.Duration(i%5) * day))
+			}
+			m.Leave()
+		})
+	}
+	wg.Wait()
+}
+
+func TestUseAfterLeaveFails(t *testing.T) {
+	limitWork(t, 1)
+	c, _ := newClock(t)
+	other, f := c.add(t, false), &fakeTB{}
+	m := c.Join(f)
+	m.Leave()
+	done := make(chan struct{})
+	go func() { m.Advance(day); m.SetTime(start); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("waits for ever")
+	}
+	if n := strings.Count(f.text(), "has left the clock"); n != 2 {
+		t.Errorf("want a failure for each call, got %q", f.text())
+	}
+	other.takeTurn() // m must not have kept one
+	other.Leave()
+}
+
 func TestAdvanceDoesNotGoBack(t *testing.T) {
 	c, _ := newClock(t)
 	f := &fakeTB{}
