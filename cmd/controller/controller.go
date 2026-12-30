@@ -79,9 +79,8 @@ type timeshift struct {
 	// container and left the timeshift in place to be retried.
 	resetFailures int
 
-	// warnings lists containers the update that produced this snapshot did not
-	// reach. It exists only on snapshots returned by updateTimeshift and is never
-	// stored.
+	// warnings lists containers the create or update that produced this snapshot did
+	// not reach. It exists only on snapshots returned by those two and is never stored.
 	warnings []string
 
 	// op serialises the operations that talk to agents on behalf of this
@@ -131,12 +130,18 @@ func (s *timeshift) appliedTo() []string {
 }
 
 func (s *timeshift) toResponse() api.TimeshiftResponse {
+	// A running clock has moved on by the time anyone reads this, so whole seconds do.
+	// A frozen one stands at exactly this time.
+	layout := time.RFC3339
+	if s.frozen {
+		layout = time.RFC3339Nano
+	}
 	r := api.TimeshiftResponse{
 		ID:            s.id,
 		Name:          s.name,
 		Namespace:     s.namespace,
 		LabelSelector: s.labelSelector,
-		Time:          s.effectiveTime().UTC().Format(time.RFC3339),
+		Time:          s.effectiveTime().UTC().Format(layout),
 		Frozen:        s.frozen,
 		CreatedAt:     s.createdAt.UTC().Format(time.RFC3339),
 		AppliedTo:     s.appliedTo(),
@@ -302,8 +307,9 @@ func runningContainers(pods []corev1.Pod) []injectTask {
 // injectContainers injects target into each task's container, in parallel, and
 // returns the resulting handles in task order. Per-container errors are logged
 // but not fatal so that one bad container does not abort the rest.
-func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, target time.Time, freeze bool) []containerHandle {
+func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, target time.Time, freeze bool) (handles []containerHandle, warnings []string) {
 	results := make([]*containerHandle, len(tasks))
+	failures := make([]string, len(tasks))
 	c.parallel(len(tasks), func(i int) {
 		t := tasks[i]
 		nodeIP := t.pod.Status.HostIP
@@ -314,6 +320,7 @@ func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, t
 				"container", t.status.Name,
 				"err", err)
 			c.met.injectTotal.WithLabelValues("error").Inc()
+			failures[i] = fmt.Sprintf("%s/%s: %v", t.pod.Name, t.status.Name, err)
 			return
 		}
 		c.met.injectTotal.WithLabelValues("success").Inc()
@@ -325,13 +332,14 @@ func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, t
 			agentHandle: hid,
 		}
 	})
-	var out []containerHandle
-	for _, h := range results {
+	for i, h := range results {
 		if h != nil {
-			out = append(out, *h)
+			handles = append(handles, *h)
+		} else {
+			warnings = append(warnings, failures[i])
 		}
 	}
-	return out
+	return handles, warnings
 }
 
 // createTimeshift lists pods matching ns+labelSel, injects target into each running
@@ -356,7 +364,7 @@ func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel str
 	}
 	defer release()
 
-	handles := c.injectContainers(ctx, runningContainers(pods.Items), target, freeze)
+	handles, warnings := c.injectContainers(ctx, runningContainers(pods.Items), target, freeze)
 	if err := ctx.Err(); err != nil {
 		// The caller gave up part-way. Nothing records these injections, so undo them.
 		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -391,6 +399,7 @@ func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel str
 	c.timeshifts[s.id] = s
 	snapshot := s.clone()
 	c.mu.Unlock()
+	snapshot.warnings = warnings
 
 	c.met.timeshiftsActive.Inc()
 	c.persist(ctx)

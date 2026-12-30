@@ -137,7 +137,7 @@ client := sdk.NewClient(url).WithToken(token)
 
 sdk.WithTimeT(t, client, "default", "app=web", target, 10*time.Minute,
     func(t *testing.T, ts *sdk.Timeshift) {
-        // The matching pods see the fake time here. It is removed when this returns.
+        // The matching pods see the fake time here. It is removed when the test ends.
     })
 ```
 

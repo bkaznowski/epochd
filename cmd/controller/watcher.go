@@ -204,7 +204,7 @@ func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod
 	if len(tasks) == 0 {
 		return
 	}
-	newHandles := c.injectContainers(ctx, tasks, target, frozen)
+	newHandles, _ := c.injectContainers(ctx, tasks, target, frozen)
 	if len(newHandles) == 0 {
 		return
 	}
