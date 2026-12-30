@@ -23,6 +23,8 @@ spec:
       # fight over it on any cluster that runs it.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      # The agent never calls the Kubernetes API, so it gets no credentials for it.
+      automountServiceAccountToken: false
 
       # Give the agent 15 s to finish draining handles before the kubelet
       # force-kills the pod. The drain itself takes <1 ms (one process_vm_writev
@@ -38,8 +40,7 @@ spec:
           # IfNotPresent a node that already has an image never pulls an update.
           image: ghcr.io/bkaznowski/epochd-agent:latest
           imagePullPolicy: IfNotPresent
-          # The agent is privileged and can change the clock of any process on the
-          # node, so it refuses to start without credentials. The token comes from
+          # The agent can change the clock of any process on the node, so it refuses to start without credentials. The token comes from
           # the epochd-auth Secret (see deploy/README.md); add --tls-cert-file and
           # --tls-key-file (and --tls-client-ca-file for mutual TLS) so the token is
           # not sent in the clear.

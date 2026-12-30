@@ -3,9 +3,9 @@
 // Command agent is the node-level gRPC daemon that performs vDSO clock
 // injection on behalf of the epochd controller.
 //
-// It runs as a privileged DaemonSet pod with hostPID: true and CAP_SYS_PTRACE,
-// which allows it to attach to any process on the node. That is exactly why its
-// API is not open: it requires a bearer token (--auth-token-file) and/or
+// It runs as a DaemonSet pod with hostPID: true and CAP_SYS_PTRACE, and no other
+// privilege. That allows it to attach to any process on the node, which is exactly
+// why its API is not open: it requires a bearer token (--auth-token-file) and/or
 // mutual TLS (--tls-client-ca-file), and refuses to start with neither unless
 // told --allow-unauthenticated.
 //
