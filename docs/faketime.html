@@ -84,6 +84,7 @@ func TestMain(m *testing.M) {
     defer session.Close()
 
     service := exec.Command(&quot;./myservice&quot;)
+    service.SysProcAttr = &amp;syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL} // see below
     if err := session.Start(service); err != nil {
         panic(err) // unlike log.Fatal, this still runs the defers
     }
@@ -91,6 +92,7 @@ func TestMain(m *testing.M) {
 
     m.Run() // do not call os.Exit, which would skip the cleanup
 }</code></pre>
+<p><code>Pdeathsig</code> is for a test that panics, or a run that takes longer than <code>go test -timeout</code>. That ends the tests at once, without the cleanup. With <code>Pdeathsig</code>, Linux then kills the service. Without it, the service keeps running, and <code>go test</code> may wait for it. It works in every mode, but not for processes that the service starts itself. In <a href="#modes">preload mode</a>, do not start the service from a goroutine that calls <code>runtime.LockOSThread()</code> and then ends: that kills the service too.</p>
 <p>Each test finds the clock where the last one left it, so start with <code>session.SetTime</code>. For tests that run at the same time, see <a href="#parallel">Tests in parallel</a>.</p>
 
 <h2 id="skew">Clocks that disagree</h2>
@@ -111,13 +113,18 @@ checker.Start(checkerCmd)
 <div class="table"><table><thead><tr><th></th><th><code>sharedclock</code></th><th><code>stackpool</code></th></tr></thead><tbody><tr><td>How</td><td>All tests use one session, and take turns with its clock</td><td>Each running test borrows a session of its own, with its own copy of your programs</td></tr><tr><td>Choose it when</td><td>You want to run your service and database only once</td><td>You can run several copies</td></tr><tr><td>Data</td><td>Shared: give each test its own users</td><td>One test at a time</td></tr><tr><td>Fastest when</td><td>Many tests use the same dates, or make the same jumps</td><td>There are more copies</td></tr></tbody></table></div>
 
 <h3 id="one-session">One session for all tests</h3>
-<p>Start your programs in a <code>Session</code> once, in <code>TestMain</code>, and share its clock:</p>
+<p>Start your programs in a <code>Session</code> once, in <code>TestMain</code>, <a href="#session">as above</a>, and share its clock:</p>
 <pre><code class="go">import "github.com/bkaznowski/epochd/pkg/faketime/experimental/sharedclock"
 
+var clock *sharedclock.Clock
+
 func TestMain(m *testing.M) {
-    clock, err = sharedclock.New(session)
-    // ...
-    os.Exit(sharedclock.Run(m)) // instead of m.Run()
+    // ... start the session and the service, and defer their cleanup
+    var err error
+    if clock, err = sharedclock.New(session); err != nil {
+        panic(err)
+    }
+    sharedclock.Run(m) // instead of m.Run(), and also without os.Exit
 }</code></pre>
 <p>Each test calls <code>clock.Parallel(t)</code> in place of <code>t.Parallel()</code>, and then moves the clock when it likes:</p>
 <pre><code class="go">func TestTrialOverNewYear(t *testing.T) {
@@ -132,12 +139,14 @@ func TestMain(m *testing.M) {
 }</code></pre>
 <ul>
 <li><strong>All tests start at the same time</strong>, however many there are. Only a few work at once: one for each CPU, or as many as <code>go test -parallel</code> or the environment variable <code>EPOCHD_MAX_WORKERS</code> says. The flag wins if you set both. Tests that wait for the clock do not count. If yours mostly wait for something else, such as a slow service, a higher <code>-parallel</code> is faster.</li>
-<li><strong>The clock is yours between calls.</strong> Once <code>Parallel</code>, <code>SetTime</code> or <code>Advance</code> returns, no other test can move it until you ask for another time. Tests that want the same time, to within a minute, have it together.</li>
+<li><strong>The clock is yours between calls.</strong> Once <code>Parallel</code>, <code>SetTime</code> or <code>Advance</code> returns, no other test can move it until you ask for another time. Tests that want the same time, to within half a minute, have it together.</li>
 <li><strong>Dates can be in any order.</strong> The clock goes to the earliest date asked for, and on from there. It goes back only when no test is waiting for a later one, so what your test created does not expire early because of another test.</li>
+<li><strong>Your test starts at most a minute after its date.</strong> The clock keeps running while tests work. If it runs further than that past a date while a test waits to start, it goes back to the date for that test. To allow more than a minute, use <code>sharedclock.WithSlack</code>. After <code>Parallel</code> or <code>Advance</code> it does not go back, so a test that waits for others to finish can find a later time.</li>
 <li><strong>If the date does not matter</strong>, leave out <code>SetTime</code>. If all tests do, the clock never goes back. That is safer: some programs, such as Kafka, can stop working when it does.</li>
 <li><strong>Keep other parallel tests in another package.</strong> With <code>sharedclock.Run</code>, those that call <code>t.Parallel()</code> themselves have no limit.</li>
 <li><strong>A test that is not parallel cannot move the clock</strong> while others wait to start. It fails after 30 seconds and says so.</li>
-<li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and <code>clock.Join(t)</code> after it.</li>
+<li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and <code>c = clock.Join(t)</code> after it.</li>
+<li><strong>Use one clock in a test.</strong> Tests that use two shared clocks can end up waiting for each other for ever.</li>
 </ul>
 <p>The <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/parallel/session_test.go">complete example</a> runs such tests on one service and one PostgreSQL database.</p>
 
