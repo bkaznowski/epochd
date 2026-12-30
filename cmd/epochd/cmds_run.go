@@ -229,6 +229,9 @@ func cmdRun(args []string) error {
 	// ESRCH depending on Go scheduler behavior.
 	var tr *procmem.Tracer
 
+	// When the clock was at target. Taken after the start, it would put every program
+	// the command goes on to exec behind the command by the time that took.
+	injectedAt := time.Now()
 	if *track {
 		_, tr, err = inject.StartFollowingAll(cmd, target, *freeze)
 	} else {
@@ -269,7 +272,7 @@ func cmdRun(args []string) error {
 		// and end the run there.
 		var known bool
 		var watchErr error
-		ws, known, watchErr = runWatchLoop(tr, pid, target, time.Now(), *freeze, info)
+		ws, known, watchErr = runWatchLoop(tr, pid, target, injectedAt, *freeze, info)
 		cmd.Process.Release() //nolint:errcheck // the tracer has already reaped it
 		if watchErr != nil {
 			fmt.Fprintf(stderr, "epochd: watch: %v\n", watchErr)
@@ -501,7 +504,7 @@ func runWatchLoop(
 				fmt.Fprintf(info, "epochd: exec: re-injected pid %d\n", tid)
 			}
 
-		case ws.StopSignal() != syscall.SIGTRAP:
+		case event == 0:
 			sig = int(ws.StopSignal()) // a real signal: pass it on
 		}
 		tr.ContPID(tid, sig) //nolint:errcheck // it may have been killed meanwhile
