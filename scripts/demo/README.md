@@ -41,3 +41,9 @@ the `default` namespace:
 kubectl create deployment shop --image=python:3-alpine --replicas=2 -- \
   python3 -c "$(cat scripts/demo/clock.py)"
 ```
+
+## The link preview
+
+`docs/preview.png` is the picture that sites show beside a link to epochd. To change it, edit
+`preview.html` and run `node scripts/demo/preview.js`. GitHub has its own copy, which a person
+uploads under **Settings → General → Social preview**.
