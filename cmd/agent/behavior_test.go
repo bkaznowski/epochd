@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -41,10 +43,14 @@ type fakeHook struct {
 	uninstalled  bool
 	uninstallErr error
 	verifyErr    error
+	onSet        func() // called after each change of the clock, if set
 }
 
 func (h *fakeHook) Pid() int { return h.pid }
 func (h *fakeHook) record(t time.Time, frozen bool) error {
+	if h.onSet != nil {
+		defer h.onSet() // after the unlock below
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.setErr != nil {
@@ -72,6 +78,12 @@ func (h *fakeHook) Verify() error {
 }
 func (h *fakeHook) StateAddr() uintptr { return 0x1000 + uintptr(h.pid) }
 
+func (h *fakeHook) isUninstalled() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.uninstalled
+}
+
 func (h *fakeHook) lastTime() (time.Time, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -83,7 +95,9 @@ type fakeInjector struct {
 	containers map[string][]int
 	hooks      map[int]*fakeHook // the hook currently installed in each process
 	injectErr  map[int]error
-	injections []int // every pid inject() was called for, in order
+	injections []int         // every pid inject() was called for, in order
+	listings   int           // how often the node's processes were listed
+	onInject   func(pid int) // called once pid is hooked, if set
 }
 
 func newFakeInjector() *fakeInjector {
@@ -97,14 +111,36 @@ func newFakeInjector() *fakeInjector {
 func (f *fakeInjector) pids(id string) ([]int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	pids, ok := f.containers[id]
+	f.listings++
+	return lookupIn(f.containers, id)
+}
+
+func lookupIn(containers map[string][]int, id string) ([]int, error) {
+	pids, ok := containers[id]
 	if !ok {
 		return nil, fmt.Errorf("no such container %q", id)
 	}
-	return append([]int(nil), pids...), nil
+	return slices.Clone(pids), nil
+}
+
+func (f *fakeInjector) scan() (func(string) ([]int, error), error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listings++
+	seen := maps.Clone(f.containers)
+	return func(id string) ([]int, error) { return lookupIn(seen, id) }, nil
+}
+
+func (f *fakeInjector) holds(id string, pid int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Contains(f.containers[id], pid)
 }
 
 func (f *fakeInjector) inject(pid int, target time.Time, freeze bool) (hook, error) {
+	if f.onInject != nil {
+		defer f.onInject(pid) // after the unlock below
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.injections = append(f.injections, pid)
@@ -119,7 +155,7 @@ func (f *fakeInjector) inject(pid int, target time.Time, freeze bool) (hook, err
 func (f *fakeInjector) adopt(pid int) (hook, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if h, ok := f.hooks[pid]; ok {
+	if h, ok := f.hooks[pid]; ok && !h.isUninstalled() {
 		return h, nil
 	}
 	return nil, inject.ErrNotInjected
@@ -129,6 +165,25 @@ func (f *fakeInjector) setContainer(id string, pids ...int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.containers[id] = pids
+}
+
+// removeContainer is what is left when every process of the container has exited.
+func (f *fakeInjector) removeContainer(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.containers, id)
+}
+
+// fork makes child a fork of a hooked process: it has its own copy of the hooks, and of
+// the time they show now.
+func (f *fakeInjector) fork(id string, parent, child int) *fakeHook {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	at, frozen := f.hooks[parent].lastTime()
+	h := &fakeHook{pid: child, last: at, frozen: frozen}
+	f.hooks[child] = h
+	f.containers[id] = append(slices.Clone(f.containers[id]), child)
+	return h
 }
 
 func (f *fakeInjector) hook(pid int) *fakeHook {

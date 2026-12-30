@@ -17,6 +17,18 @@ func (realInjector) pids(containerID string) ([]int, error) {
 	return k8sresolve.LookupPIDs(containerID)
 }
 
+func (realInjector) scan() (func(string) ([]int, error), error) {
+	procs, err := k8sresolve.Scan()
+	if err != nil {
+		return nil, err
+	}
+	return procs.PIDs, nil
+}
+
+func (realInjector) holds(containerID string, pid int) bool {
+	return k8sresolve.Contains(containerID, pid)
+}
+
 func (realInjector) inject(pid int, target time.Time, freeze bool) (hook, error) {
 	var (
 		h   *inject.Handle

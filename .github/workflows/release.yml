@@ -49,6 +49,12 @@ env:
   # ${{ inputs.version }} into a script would let a crafted value run as shell.
   VERSION: ${{ inputs.version }}
 
+# Naming the shell turns pipefail on. Without it, a command that fails at the start of a
+# pipe counts as one that found nothing, and the release goes on.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   release:
     name: Release
@@ -224,13 +230,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          previous() {
-            gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$1" --paginate \
-              --jq '.[].ref | sub("^refs/tags/"; "")' \
-              | grep -E "^$1[0-9]+\.[0-9]+\.[0-9]+$" | grep -vxF "$2" | sort -V | tail -n 1 || true
+          previous() { # what the tags of its kind start with, the tag to release
+            local tags
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$1" --paginate \
+              --jq '.[].ref | sub("^refs/tags/"; "")') || return 1
+            # The last one before this tag, in the order of their versions. When finishing
+            # an older release there are later ones, and a first release has none before it.
+            { grep -E "^$1[0-9]+\.[0-9]+\.[0-9]+$" <<<"$tags" || true; echo "$2"; } | sort -uV \
+              | awk -v tag="$2" '$0 == tag { seen = 1 } !seen { prev = $0 } END { print prev }'
           }
-          echo "root=$(previous v "$VERSION")" >> "$GITHUB_OUTPUT"
-          echo "faketime=$(previous pkg/faketime/v "pkg/faketime/$VERSION")" >> "$GITHUB_OUTPUT"
+          root=$(previous v "$VERSION")
+          faketime=$(previous pkg/faketime/v "pkg/faketime/$VERSION")
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+          echo "faketime=$faketime" >> "$GITHUB_OUTPUT"
 
       # Built from the manifests as they are in the released tag, in a dry run too,
       # so a manifest the script cannot pin fails before anything is published.
@@ -351,6 +363,7 @@ jobs:
           # Last, once the files are there, and not when finishing an older release.
           newest=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --paginate \
                      --jq '.[].ref | sub("^refs/tags/"; "")' | sort -V | tail -n 1)
+          [ -n "$newest" ] || { echo "::error::cannot tell which release is the newest; run this again"; exit 1; }
           if [ "$newest" = "$VERSION" ]; then
             image="ghcr.io/$OWNER/epochd-cli"
             docker buildx imagetools create --tag "$image:latest" "$image:$VERSION"

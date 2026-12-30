@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -300,6 +302,34 @@ func TestAgentIsNotPrivileged(t *testing.T) {
 	}
 }
 
+// The agent does not talk to the Kubernetes API, so a token for it could only be stolen.
+func TestAgentGetsNoAPIToken(t *testing.T) {
+	spec := daemonSet(t).Spec.Template.Spec
+	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
+		t.Error("the agent's pod is given a Kubernetes API token; set automountServiceAccountToken: false")
+	}
+	// The controller does need one.
+	if a := controllerDeployment(t).Spec.Template.Spec.AutomountServiceAccountToken; a != nil && !*a {
+		t.Error("the controller's pod gets no Kubernetes API token")
+	}
+}
+
+// Kubernetes refuses to start a pod that must not run as root from an image that names
+// no user, or names it other than by number.
+func TestControllerDoesNotRunAsRoot(t *testing.T) {
+	sc := controllerDeployment(t).Spec.Template.Spec.SecurityContext
+	if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+		t.Error("runAsNonRoot must be true")
+	}
+	b, err := os.ReadFile("../Dockerfile.controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^USER [1-9][0-9]*(:[0-9]+)?$`).Match(b) {
+		t.Error("Dockerfile.controller has no USER with a number other than 0")
+	}
+}
+
 // The release attaches this file, and the install instructions apply it.
 func TestReleaseInstallManifestPinsTheImages(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
@@ -324,6 +354,61 @@ func TestReleaseInstallManifestPinsTheImages(t *testing.T) {
 	}
 	if strings.Index(s, "kind: Namespace") > strings.Index(s, "kind: ServiceAccount") {
 		t.Error("the Namespace must come before what goes in it")
+	}
+}
+
+// Without its RBAC or its agent, an install manifest must not be made at all.
+func TestInstallManifestFailsWithoutOneOfItsFiles(t *testing.T) {
+	files := []string{"rbac.yaml", "daemonset.yaml", "controller-deployment.yaml"}
+	for _, missing := range files {
+		dir := t.TempDir()
+		for _, f := range files {
+			if f == missing {
+				continue
+			}
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, f), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, err := exec.Command("bash", "../scripts/install-manifest.sh", "v1.2.3", dir).Output()
+		if err == nil || len(out) != 0 {
+			t.Errorf("without %s: err = %v and %d bytes of manifest, want an error and none", missing, err, len(out))
+		}
+	}
+}
+
+func TestCoverageNeedsBothProfiles(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	root := write("root.out", "mode: atomic\ngithub.com/bkaznowski/epochd/pkg/api/api.go:1.1,2.2 1 1\n")
+	faketime := write("faketime.out", "mode: atomic\ngithub.com/bkaznowski/epochd/pkg/faketime/clock.go:1.1,2.2 1 0\n")
+	empty := write("empty.out", "")
+	coverage := func(a, b string) (string, error) {
+		cmd := exec.Command("bash", "../scripts/coverage.sh", a, b, filepath.Join(dir, "out"))
+		cmd.Env = append(os.Environ(), "PRINT_COVERPKG=")
+		out, err := cmd.Output()
+		return strings.TrimSpace(string(out)), err
+	}
+	if got, err := coverage(root, faketime); err != nil || got != "50.0" {
+		t.Errorf("coverage of both = %q, %v, want 50.0", got, err)
+	}
+	for _, bad := range []string{filepath.Join(dir, "absent.out"), empty} {
+		if got, err := coverage(root, bad); err == nil {
+			t.Errorf("without the faketime profile it reported %q, want an error", got)
+		}
+		if got, err := coverage(bad, faketime); err == nil {
+			t.Errorf("without the root profile it reported %q, want an error", got)
+		}
 	}
 }
 
