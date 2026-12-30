@@ -152,7 +152,9 @@ func IsNotFound(err error) bool {
 
 // IsConflict reports whether err is a 409 response from the controller,
 // meaning an active timeshift already targets one or more containers in the
-// request, or already has the requested name. Delete or update it first.
+// request, or already has the requested name. Delete or update it first. An update
+// gets it too if the timeshift is being removed, but some containers could not be
+// reset yet: delete it again.
 func IsConflict(err error) bool {
 	var ae *APIError
 	if ok := isAPIError(err, &ae); ok {

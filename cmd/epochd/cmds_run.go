@@ -7,11 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
-	"sync"
 	"syscall"
 	"time"
 
@@ -37,55 +37,130 @@ func enableTrace() {
 
 // withDoctorHint points at epochd doctor when err looks like ptrace being refused.
 func withDoctorHint(err error) error {
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+	notExecutable := execFailed(err, syscall.EACCES)
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) && !notExecutable {
 		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here; run epochd doctor to see why)", err)
 	}
 	return err
 }
 
-// forwardedSignals are relayed to the command run starts. Without this the
-// signal would stop epochd and leave the command running: `docker stop`
-// sends SIGTERM to PID 1, and epochd is PID 1 when it is a container's entry
-// point.
-var forwardedSignals = []os.Signal{syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2}
+const (
+	statusCannotRun = 126
+	statusNotFound  = 127
+)
 
-// forwardSignals starts relaying signals to the command once it is running, and
-// returns a function that stops. Call it before starting the command so that a
-// signal arriving in between is held, not lost.
-//
-// SIGINT is relayed only when stdin is not a terminal. From a terminal, Ctrl-C
-// already reaches the command (it is in the same foreground process group), and
-// relaying it too would deliver it twice, which many programs read as "force
-// quit". Without a terminal nothing else delivers it.
-func forwardSignals() (start func(p *os.Process), stop func()) {
-	sigs := []os.Signal{}
-	sigs = append(sigs, forwardedSignals...)
-	if fi, err := os.Stdin.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
-		sigs = append(sigs, os.Interrupt)
+// startError describes a failure to start the command. cause is where to look for the
+// reason; err is what to say.
+func startError(cause, err error) error {
+	switch {
+	case errors.Is(cause, exec.ErrNotFound), execFailed(cause, syscall.ENOENT):
+		return commandError{err, statusNotFound}
+	case execFailed(cause, syscall.EACCES), execFailed(cause, syscall.ENOEXEC):
+		return commandError{err, statusCannotRun}
 	}
-	ch := make(chan os.Signal, 16)
-	signal.Notify(ch, sigs...)
-	done := make(chan struct{})
-	start = func(p *os.Process) {
-		go func() {
-			for {
-				select {
-				case sig := <-ch:
+	return err
+}
+
+// execFailed reports whether err is the kernel refusing, with errno, to run a program.
+func execFailed(err error, errno syscall.Errno) bool {
+	var start *fs.PathError
+	return errors.As(err, &start) && start.Op == "fork/exec" && errors.Is(start.Err, errno)
+}
+
+// signalRelay passes the signals sent to epochd on to the command run starts. Without
+// it the signal would stop epochd and leave the command running: `docker stop` sends
+// SIGTERM to PID 1, and epochd is PID 1 when it is a container's entry point.
+type signalRelay struct {
+	ch          chan os.Signal
+	done        chan struct{}
+	interrupted chan struct{} // closed once Ctrl-C has been pressed
+}
+
+// catchSignals starts holding signals. Call it before starting the command, so that
+// one arriving in between is not lost.
+func catchSignals() *signalRelay {
+	r := &signalRelay{ch: make(chan os.Signal, 16), done: make(chan struct{}), interrupted: make(chan struct{})}
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2} {
+		// The command inherits what is ignored, by nohup for one, but not once it is
+		// caught here.
+		if !signal.Ignored(sig) {
+			signal.Notify(r.ch, sig)
+		}
+	}
+	return r
+}
+
+// start relays signals to p from now on.
+func (r *signalRelay) start(p *os.Process) {
+	go func() {
+		seen := false
+		for {
+			select {
+			case sig := <-r.ch:
+				if !sentByTerminal(sig) {
 					p.Signal(sig) //nolint:errcheck // the command may already have exited
-				case <-done:
-					return
+				} else if sig == syscall.SIGINT && !seen {
+					seen = true
+					close(r.interrupted)
 				}
+			case <-r.done:
+				return
 			}
-		}()
+		}
+	}()
+}
+
+// stop ends the relay. It must be called once.
+func (r *signalRelay) stop() {
+	signal.Stop(r.ch)
+	close(r.done)
+}
+
+// exit ends epochd with code, which stands for ws, the way the command ended.
+//
+// If Ctrl-C ended the command, it has to end epochd too, and not just give its status:
+// that is how a shell tells that it should stop the script or loop epochd runs in.
+func (r *signalRelay) exit(code int, ws unix.WaitStatus) {
+	if ws.Signaled() && ws.Signal() == syscall.SIGINT {
+		select {
+		case <-r.interrupted:
+			signal.Reset(syscall.SIGINT)
+			syscall.Kill(os.Getpid(), syscall.SIGINT) //nolint:errcheck // exit below
+			time.Sleep(100 * time.Millisecond)        // PID 1 survives it
+		case <-time.After(100 * time.Millisecond): // it may be on its way still
+		}
 	}
-	var once sync.Once
-	stop = func() {
-		once.Do(func() {
-			signal.Stop(ch)
-			close(done)
-		})
+	exitFunc(code)
+}
+
+// sentByTerminal reports whether the command has had sig already. Ctrl-C and Ctrl-\ go
+// to every process in the terminal's foreground group, which is epochd's own and so the
+// command's. Relaying them would deliver them twice, which many programs read as "force
+// quit".
+//
+// A signal sent with kill looks the same from here, and is dropped as well while epochd
+// is in the foreground. As PID 1 it is more likely that `docker stop` sent SIGQUIT, which
+// some images ask for, than that somebody pressed Ctrl-\.
+func sentByTerminal(sig os.Signal) bool {
+	switch sig {
+	case syscall.SIGINT:
+		return inForeground()
+	case syscall.SIGQUIT:
+		return os.Getpid() != 1 && inForeground()
 	}
-	return start, stop
+	return false
+}
+
+// inForeground reports whether epochd's process group is the one that the keys of its
+// terminal reach. Standard input does not tell: it may be redirected.
+func inForeground() bool {
+	tty, err := unix.Open("/dev/tty", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false // no terminal
+	}
+	defer unix.Close(tty) //nolint:errcheck
+	group, err := unix.IoctlGetInt(tty, unix.TIOCGPGRP)
+	return err == nil && group == unix.Getpgrp()
 }
 
 func cmdRun(args []string) error {
@@ -144,8 +219,8 @@ func cmdRun(args []string) error {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 
-	startForwarding, stopForwarding := forwardSignals()
-	defer stopForwarding()
+	signals := catchSignals()
+	defer signals.stop()
 
 	// cmd.Start() is not called here: the inject.*FollowChild* functions
 	// below start cmd themselves, on the Tracer's own pinned OS thread. The
@@ -154,6 +229,9 @@ func cmdRun(args []string) error {
 	// ESRCH depending on Go scheduler behavior.
 	var tr *procmem.Tracer
 
+	// When the clock was at target. Taken after the start, it would put every program
+	// the command goes on to exec behind the command by the time that took.
+	injectedAt := time.Now()
 	if *track {
 		_, tr, err = inject.StartFollowingAll(cmd, target, *freeze)
 	} else {
@@ -168,10 +246,10 @@ func cmdRun(args []string) error {
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-		return fmt.Errorf("run: inject: %v", withDoctorHint(err))
+		return startError(err, fmt.Errorf("run: inject: %v", withDoctorHint(err)))
 	}
 	pid := cmd.Process.Pid
-	startForwarding(cmd.Process)
+	signals.start(cmd.Process)
 
 	mode := "advancing"
 	if *freeze {
@@ -186,14 +264,15 @@ func cmdRun(args []string) error {
 	}
 
 	exitCode := 0
+	var ws unix.WaitStatus
 	if *track {
 		// The tracer, not cmd.Wait, learns how the command ended. A tracee's ptrace
 		// stops are reported to every thread of this process that waits for it, and
 		// cmd.Wait would take the first one (the command's first fork) for its exit
-		// and end the run there. injectedAt records the moment of injection, so that
-		// re-injections after exec() use the correct effective fake time rather than
-		// the original snapshot.
-		ws, known, watchErr := runWatchLoop(tr, pid, target, time.Now(), *freeze, info)
+		// and end the run there.
+		var known bool
+		var watchErr error
+		ws, known, watchErr = runWatchLoop(tr, pid, target, injectedAt, *freeze, info)
 		cmd.Process.Release() //nolint:errcheck // the tracer has already reaped it
 		if watchErr != nil {
 			fmt.Fprintf(stderr, "epochd: watch: %v\n", watchErr)
@@ -207,13 +286,12 @@ func cmdRun(args []string) error {
 		if !ok {
 			return fmt.Errorf("run: wait: %v", waitErr)
 		}
-		exitCode = code
+		exitCode, ws = code, statusOf(cmd)
 	}
 
 	note.done(exitCode == 0)
 	if exitCode != 0 {
-		stopForwarding()
-		exitFunc(exitCode)
+		signals.exit(exitCode, ws)
 	}
 	return nil
 }
@@ -248,6 +326,12 @@ func exitCodeFor(waitErr error) (code int, ok bool) {
 	return code, true
 }
 
+// statusOf returns how cmd, which has been waited for, ended.
+func statusOf(cmd *exec.Cmd) unix.WaitStatus {
+	ws, _ := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	return unix.WaitStatus(ws)
+}
+
 // runPreload is run's --mode=preload path: instead of ptracing the command and
 // patching its vDSO, it starts the command with the epochd preload library in
 // its environment. No tracer is involved, so --track has nothing to do: every
@@ -260,8 +344,8 @@ func runPreload(cmdArgs []string, target time.Time, freeze bool, info io.Writer)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	startForwarding, stopForwarding := forwardSignals()
-	defer stopForwarding()
+	signals := catchSignals()
+	defer signals.stop()
 
 	var h *preload.Handle
 	var err error
@@ -274,10 +358,10 @@ func runPreload(cmdArgs []string, target time.Time, freeze bool, info io.Writer)
 		if errors.Is(err, preload.ErrNotInterposable) {
 			return fmt.Errorf("run: %v\nrun: use --mode=%s for this binary", err, modeVDSO)
 		}
-		return fmt.Errorf("run: preload: %v", err)
+		return startError(err, fmt.Errorf("run: preload: %v", err))
 	}
 
-	startForwarding(cmd.Process)
+	signals.start(cmd.Process)
 
 	clockMode := "advancing"
 	if freeze {
@@ -304,8 +388,7 @@ func runPreload(cmdArgs []string, target time.Time, freeze bool, info io.Writer)
 	h.Close() //nolint:errcheck
 
 	if exitCode != 0 {
-		stopForwarding()
-		exitFunc(exitCode)
+		signals.exit(exitCode, statusOf(cmd))
 	}
 	return nil
 }
@@ -421,7 +504,7 @@ func runWatchLoop(
 				fmt.Fprintf(info, "epochd: exec: re-injected pid %d\n", tid)
 			}
 
-		case ws.StopSignal() != syscall.SIGTRAP:
+		case event == 0:
 			sig = int(ws.StopSignal()) // a real signal: pass it on
 		}
 		tr.ContPID(tid, sig) //nolint:errcheck // it may have been killed meanwhile

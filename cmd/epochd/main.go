@@ -4,14 +4,14 @@
 //
 // Usage:
 //
-//	epochd [--url=EPOCHD_URL] <command> [flags] [args]
+//	epochd <command> [flags] [args]
 //
-// Controller subcommands:
+// Controller subcommands, which also take --url=EPOCHD_URL:
 //
 //	create   --namespace=NS --selector=SEL --time=RFC3339 [--name=NAME] [--ttl=DURATION] [--freeze]
 //	list
 //	get      <id|name>
-//	update   <id|name> --time=RFC3339
+//	update   <id|name> --time=RFC3339 [--freeze]
 //	advance  <id|name> --by=DURATION
 //	delete   <id|name>
 //	status   <id|name>
@@ -31,6 +31,8 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -47,10 +49,24 @@ var (
 var exitFunc = os.Exit
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(stderr, "epochd: "+err.Error())
-		os.Exit(1)
+	err := run(os.Args[1:])
+	if err == nil || errors.Is(err, flag.ErrHelp) { // -h has printed the help
+		return
 	}
+	fmt.Fprintln(stderr, "epochd: "+err.Error())
+	status := 1
+	var start commandError
+	if errors.As(err, &start) {
+		status = start.status
+	}
+	os.Exit(status)
+}
+
+// commandError is a failure to start the command run was given, with the status a shell
+// gives for it, so that a script can tell it from the command itself failing.
+type commandError struct {
+	error
+	status int
 }
 
 func run(args []string) error {
@@ -103,7 +119,7 @@ Controller subcommands (require --url flag or EPOCHD_URL environment variable):
   create   --namespace=NS --selector=SEL --time=RFC3339 [--name=NAME] [--ttl=DURATION] [--freeze]
   list
   get      <id|name>
-  update   <id|name> --time=RFC3339
+  update   <id|name> --time=RFC3339 [--freeze]
   advance  <id|name> --by=DURATION
   delete   <id|name>
   status   <id|name>

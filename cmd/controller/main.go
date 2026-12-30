@@ -18,8 +18,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -102,8 +102,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	context.AfterFunc(ctx, stop) // a second signal ends the process without waiting
 
-	ctrl.restore(ctx)
+	if err := ctrl.restoreWithRetry(ctx, 10, 3*time.Second); err != nil {
+		// Kubernetes starts us again. Going on would overwrite the saved state.
+		logger.Error("read the saved timeshifts", "configmap", storeConfigMapName, "err", err)
+		os.Exit(1)
+	}
 	ctrl.startSweeper(ctx, *sweepInterval)
 	ctrl.startPodWatcher(ctx)
 
@@ -119,21 +124,38 @@ func main() {
 		IdleTimeout:       2 * time.Minute,
 	}
 
-	go func() {
-		<-ctx.Done()
-		logger.Info("shutting down")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Warn("shutdown error", "err", err)
-		}
-	}()
-
 	logger.Info("listening", "addr", *listen)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveUntil(ctx, srv, srv.ListenAndServe, ctrl.waitBackground, logger); err != nil {
 		logger.Error("serve", "err", err)
 		os.Exit(1)
 	}
+}
+
+// drainTimeout is how long a shutdown waits for work in progress. It is longer than
+// a call to an agent may take, and shorter than the 30 seconds that Kubernetes gives
+// a pod to stop.
+const drainTimeout = 25 * time.Second
+
+// serveUntil runs srv with listen until ctx ends, then waits for the requests in progress
+// and for background. A create cut off part-way would leave containers on a fake
+// clock with nothing recording them.
+func serveUntil(ctx context.Context, srv *http.Server, listen func() error, background func(context.Context), logger *slog.Logger) error {
+	served := make(chan error, 1)
+	go func() { served <- listen() }()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+	logger.Info("shutting down")
+	drainCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	// This makes listen return at once, so it says nothing about being done.
+	if err := srv.Shutdown(drainCtx); err != nil {
+		logger.Warn("stopping before every request has finished", "err", err)
+	}
+	background(drainCtx)
+	return nil
 }
 
 func buildK8sClient(kubeconfigPath string) (kubernetes.Interface, error) {

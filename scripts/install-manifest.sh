@@ -11,7 +11,8 @@ dir=${2:-$(dirname "$0")/../deploy}
 out=$(
   for f in rbac.yaml daemonset.yaml controller-deployment.yaml; do
     echo "---"
-    sed -E "s#(image: ghcr\.io/bkaznowski/epochd-(agent|controller)):latest\$#\1:${version}#" "$dir/$f"
+    # set -e does not reach inside $(...), so a missing file has to be noticed here.
+    sed -E "s#(image: ghcr\.io/bkaznowski/epochd-(agent|controller)):latest\$#\1:${version}#" "$dir/$f" || exit 1
   done
 )
 

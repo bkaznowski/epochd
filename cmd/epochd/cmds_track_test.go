@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -196,4 +197,95 @@ func TestRunTrackDoesNotFreezeNewbornPrograms(t *testing.T) {
 		}
 	}
 	t.Errorf("%d of %d programs ran; the rest were left stopped", len(ran), runs*each)
+}
+
+// execClock notes how far its clock is ahead of the real one, execs itself, and notes it
+// again. A raw system call reads the real clock, as only the vDSO is faked.
+const execClock = `package main
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+func realNow() int64 {
+	var ts syscall.Timespec
+	syscall.RawSyscall(syscall.SYS_CLOCK_GETTIME, 0, uintptr(unsafe.Pointer(&ts)), 0)
+	return ts.Nano()
+}
+
+func main() {
+	ahead, best := int64(0), int64(math.MaxInt64)
+	for range 1000 { // keep the reading that was interrupted least
+		before := realNow()
+		fake := time.Now().UnixNano()
+		after := realNow()
+		if after-before < best {
+			ahead, best = fake-before, after-before
+		}
+	}
+	f, err := os.OpenFile(os.Args[1], os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Fprintln(f, ahead)
+	f.Close()
+	if len(os.Args) == 2 {
+		panic(syscall.Exec(os.Args[0], append(os.Args, "again"), nil))
+	}
+}
+`
+
+// A program that the command execs must read the same clock as the command. It was behind
+// by the time the command took to start, so that time went backwards.
+func TestRunTrackKeepsTheClockAcrossExec(t *testing.T) {
+	requireTool(t, "go")
+	dir := t.TempDir()
+	src, program := filepath.Join(dir, "main.go"), filepath.Join(dir, "execclock")
+	if err := os.WriteFile(src, []byte(execClock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := exec.Command("go", "build", "-o", program, src).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, b)
+	}
+	// The clocks can always be a little apart, if epochd loses the CPU at the wrong
+	// moment. Starting the command takes over half a millisecond every time.
+	const enough = 300 * time.Microsecond
+	var behind []time.Duration
+	for i := range 20 {
+		out := filepath.Join(dir, strconv.Itoa(i))
+		runTracked(t, program, out)
+		b, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := strings.Fields(string(b))
+		if len(f) != 2 {
+			t.Fatalf("the program noted %q, want two numbers", b)
+		}
+		first, _ := strconv.ParseInt(f[0], 10, 64)
+		second, _ := strconv.ParseInt(f[1], 10, 64)
+		behind = append(behind, time.Duration(first-second))
+		if behind[i].Abs() < enough {
+			return
+		}
+	}
+	t.Errorf("after exec, the clock was behind by %v; want about nothing at least once", behind)
+}
+
+// SIGTRAP is also what ptrace reports events with, but one the command gets is its own.
+func TestRunTrackPassesOnSIGTRAP(t *testing.T) {
+	requireTool(t, "sh")
+	captureStderr(t)
+	code := captureExit(t)
+	if err := run([]string{"run", "--track", "--time=2030-01-01T00:00:00Z", "--", "sh", "-c", "kill -TRAP $$; exit 3"}); err != nil {
+		t.Fatal(err)
+	}
+	if want := 128 + int(syscall.SIGTRAP); *code != want {
+		t.Errorf("exit status %d, want %d: the command should have been killed", *code, want)
+	}
 }
