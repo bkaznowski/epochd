@@ -78,6 +78,26 @@ func TestContUntilTrapGivesUpOnCodeThatNeverTraps(t *testing.T) {
 	requireReleased(t, pid)
 }
 
+// Stepping a thread over a system call that blocks must end the same way. The trap of the
+// abandoned step used to be delivered after the detach, which killed the process.
+func TestStepOutOfGivesUpOnABlockingSystemCall(t *testing.T) {
+	pid := startSleep(t)
+	tr := seizeForTest(t, pid)
+
+	// The whole address space, so that there is no way out of the range.
+	err := tr.StepOutOf(AddrRange{0, ^uintptr(0)})
+	if !errors.Is(err, errStopTimeout) {
+		t.Fatalf("StepOutOf = %v, want errStopTimeout", err)
+	}
+	if st := threadState(t, pid, pid); st != "t" {
+		t.Errorf("the thread is in state %q after the timeout, want t (stopped by us)", st)
+	}
+	if err := tr.Detach(); err != nil {
+		t.Fatalf("Detach: %v", err)
+	}
+	requireReleased(t, pid)
+}
+
 // A process that is killed while its thread is driven is reported as dead, not as slow, and
 // its exit is kept for the caller: the kernel reports it only once.
 func TestContUntilTrapReportsADeath(t *testing.T) {

@@ -745,6 +745,9 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		}
 		ws, e := t.waitDriven(tid, t.StepWait)
 		if e != nil {
+			if errors.Is(e, errStopTimeout) {
+				t.dropStepTrap(tid)
+			}
 			return fmt.Errorf("procmem: stepping thread %d out of the patch range: %w", tid, e)
 		}
 		switch {
@@ -763,6 +766,42 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		}
 	}
 	return fmt.Errorf("procmem: thread %d did not leave the patch range after %d steps", tid, maxStepsOutOf)
+}
+
+// dropStepTrap takes away the SIGTRAP of a step that was given up on. Interrupting the
+// thread ends the system call it was blocked in, and with that the step, so the trap is
+// pending while the thread is stopped for the interruption. Nothing in the program expects
+// it: delivered after a detach, it would kill the process.
+func (t *Tracer) dropStepTrap(tid int) {
+	for i := 0; i < maxTrapSignals && trapPending(t.tgid, tid); i++ {
+		// A pending signal is taken before the thread returns to user code, so this
+		// runs none of the program's instructions.
+		if unix.PtraceCont(tid, 0) != nil {
+			return
+		}
+		ws, err := t.waitDriven(tid, t.StepWait)
+		if err != nil || !ws.Stopped() {
+			return
+		}
+		if sig := ws.StopSignal(); int(ws)>>16 == 0 && sig != unix.SIGTRAP {
+			t.held = append(t.held, heldSignal{tid, sig})
+		}
+	}
+}
+
+// trapPending reports whether a SIGTRAP waits to be delivered to one thread.
+func trapPending(pid, tid int) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/status", pid, tid))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if v, ok := strings.CutPrefix(line, "SigPnd:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			return err == nil && mask&(1<<(uint(unix.SIGTRAP)-1)) != 0
+		}
+	}
+	return false
 }
 
 // RequeueSignals re-sends, with tgkill, every signal that ContUntilTrap or
