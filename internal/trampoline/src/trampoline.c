@@ -71,7 +71,6 @@
 #define MASK_FROZEN  2u
 
 #define NS_PER_SEC 1000000000LL
-#define US_PER_SEC 1000000LL
 
 struct timespec {
     int64_t tv_sec;
@@ -207,14 +206,14 @@ static inline __attribute__((always_inline)) struct snap read_state(void)
 
 /* One correction step is enough: the Go layer keeps offset_nsec in
  * (-1e9, 1e9), so adding it to a normalised fraction overshoots by at most
- * one unit. */
-static inline void normalize(int64_t *sec, int64_t *frac, int64_t unit)
+ * one second. */
+static inline void normalize(int64_t *sec, int64_t *nsec)
 {
-    if (*frac >= unit) {
-        *frac -= unit;
+    if (*nsec >= NS_PER_SEC) {
+        *nsec -= NS_PER_SEC;
         *sec += 1;
-    } else if (*frac < 0) {
-        *frac += unit;
+    } else if (*nsec < 0) {
+        *nsec += NS_PER_SEC;
         *sec -= 1;
     }
 }
@@ -248,7 +247,7 @@ int clock_gettime_entry(int clk_id, struct timespec *tp)
         return (int)rc;
     int64_t sec  = tp->tv_sec + st.sec;
     int64_t nsec = tp->tv_nsec + st.nsec;
-    normalize(&sec, &nsec, NS_PER_SEC);
+    normalize(&sec, &nsec);
     tp->tv_sec  = sec;
     tp->tv_nsec = nsec;
     return 0;
@@ -260,8 +259,13 @@ int clock_gettime_entry(int clk_id, struct timespec *tp)
  * just microseconds instead of nanoseconds. This is PostgreSQL's
  * GetCurrentTimestamp() and glibc/bash's own wall-clock reads (e.g. bash's
  * $EPOCHREALTIME) -- neither of which goes through clock_gettime's vDSO entry
- * at all, hence hooking it separately. tz is passed through untouched to the
- * real syscall.
+ * at all, hence hooking it separately.
+ *
+ * The real time comes from clock_gettime, and is cut down to microseconds only
+ * after the offset is added. Cutting down each on its own would put this clock
+ * up to a microsecond ahead of clock_gettime's, or two behind.
+ *
+ * Only the kernel knows what belongs in tz, so it is asked for that in every mode.
  */
 __attribute__((section(".tramp_text.gettimeofday"), used))
 int gettimeofday_entry(struct timeval *tv, void *tz)
@@ -270,23 +274,22 @@ int gettimeofday_entry(struct timeval *tv, void *tz)
     if (!(st.mask & MASK_ENABLED))
         return (int)raw_syscall2(SYS_gettimeofday, (long)tv, (long)tz);
 
-    if (st.mask & MASK_FROZEN) {
-        if (tv) {
-            tv->tv_sec  = st.sec;
-            tv->tv_usec = st.nsec / 1000;
+    if (tv) {
+        int64_t sec  = st.sec;
+        int64_t nsec = st.nsec;
+        if (!(st.mask & MASK_FROZEN)) {
+            /* Into tv itself, so that a bad pointer is an error as usual. */
+            long rc = raw_syscall2(SYS_clock_gettime, CLOCK_REALTIME, (long)tv);
+            if (rc)
+                return (int)rc;
+            sec  += tv->tv_sec;
+            nsec += tv->tv_usec; /* nanoseconds, from clock_gettime */
+            normalize(&sec, &nsec);
         }
-        return 0;
+        tv->tv_sec  = sec;
+        tv->tv_usec = nsec / 1000;
     }
-
-    long rc = raw_syscall2(SYS_gettimeofday, (long)tv, (long)tz);
-    if (rc || !tv)
-        return (int)rc;
-    int64_t sec  = tv->tv_sec + st.sec;
-    int64_t usec = tv->tv_usec + st.nsec / 1000; /* truncates toward zero */
-    normalize(&sec, &usec, US_PER_SEC);
-    tv->tv_sec  = sec;
-    tv->tv_usec = usec;
-    return 0;
+    return tz ? (int)raw_syscall2(SYS_gettimeofday, 0, (long)tz) : 0;
 }
 
 #if defined(__x86_64__)
@@ -319,7 +322,7 @@ long time_entry(long *tloc)
             return raw_syscall1(SYS_time, (long)tloc);
         int64_t sec  = ts.tv_sec + st.sec;
         int64_t nsec = ts.tv_nsec + st.nsec;
-        normalize(&sec, &nsec, NS_PER_SEC); /* only the carry into sec matters */
+        normalize(&sec, &nsec); /* only the carry into sec matters */
         result = sec;
     }
     if (tloc)

@@ -10,8 +10,8 @@ package trampoline
 const (
 	ClockGettimeEntryOffset = 0
 	GettimeofdayEntryOffset = 416
-	TimeEntryOffset         = 928
+	TimeEntryOffset         = 864
 
 	// StateOffset is the byte offset of the state struct within Payload.
-	StateOffset = 1312
+	StateOffset = 1248
 )
