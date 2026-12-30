@@ -41,6 +41,8 @@
 <pre><code class="sh">epochd run --time=2030-12-31T23:59:55Z --track -- sh -c &#x27;date -u; sleep 10; date -u&#x27;
 epochd run --time=2030-01-01T00:00:00Z --freeze -- date -u</code></pre>
 <div class="table"><table><thead><tr><th>Flag</th><th>Does</th></tr></thead><tbody><tr><td><code>--time</code></td><td>The time to fake, in RFC 3339</td></tr><tr><td><code>--freeze</code></td><td>Pin the clock there</td></tr><tr><td><code>--track</code></td><td>Fake the processes the command starts too</td></tr><tr><td><code>--mode</code></td><td><code>vdso</code> (default) or <code>preload</code>. See <a href="faketime.html#modes">modes</a>.</td></tr></tbody></table></div>
+<p><code>epochd run</code> ends with the exit status of your command, or 128 plus the signal number if a signal ended it. It is 127 if the command was not found, and 126 if it cannot be run. Ctrl-C goes to your command, and <code>epochd</code> waits for it to finish.</p>
+<p>With <code>--track</code>, a program that is paused with <code>SIGSTOP</code> does not stay paused. If your test does that, leave out <code>--track</code> or use <code>--mode=preload</code>.</p>
 
 <h2 id="scan">Find time bombs</h2>
 <p>Some tests pass today and fail on 29 February, or a year from now when a test certificate expires. <code>scan</code> runs a command at a set of awkward dates and reports where it fails. No root and no cluster needed. Linux only.</p>
@@ -64,7 +66,7 @@ epochd scan --junitxml=scan.xml -- go test ./...</code></pre>
 <li>For the rest, it looks for the day the failure starts, by halving the days in between: about 15 more runs for a date ten years away. With <code>go test</code>, those runs skip the packages that did not fail. If the result changes back and forth, it finds one of the changes, not always the first. <code>--quick</code> leaves out all these extra runs.</li>
 <li>The report ends with a list of the time bombs, soonest first. With <code>go test</code>, it names each test and the first line of its message. If several tests in a package fail from different days, it finds the first of those days, and lists the other tests by the date they were seen to fail at.</li>
 <li>Tests that call real services over HTTPS will fail at distant dates, because those services’ certificates look expired.</li>
-<li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason.</li>
+<li>With <code>go test</code>, only the test programs see the fake date. The <code>go</code> tool stays on real time: on a fake one it would reuse cached passes and delete much of your build cache. Other commands get a temporary Go cache for the same reason. If a script sets its own <code>GOCACHE</code>, add <code>-count=1</code> to its <code>go test</code>: <code>scan</code> stops with an error if it sees a reused result.</li>
 </ul>
 
 <h3 id="formats">Output for other programs</h3>
@@ -132,7 +134,7 @@ sudo epochd reset --pid=1234</code></pre>
 <p>Works on a container that is already running, with no change to its image. Give a container name or ID, or the name of a Compose service. Needs <code>root</code>, and Docker on the same Linux machine.</p>
 <pre><code class="sh">sudo epochd docker set my-postgres --time=2030-01-01T00:00:00Z
 sudo epochd docker reset my-postgres</code></pre>
-<p>This covers the processes running at that moment. Programs started afterwards, by <code>docker exec</code> or a shell script, read real time. To cover those too, add <code>--watch</code>. It keeps running, checks twice a second, follows the container through a restart, and puts the clock back when you press Ctrl-C. A program that finishes between two checks is still missed.</p>
+<p>This covers the processes running at that moment. Programs started afterwards, by <code>docker exec</code> or a shell script, read real time. To cover those too, add <code>--watch</code>. It keeps running, checks twice a second, follows the container through a restart, and puts the clock back when you press Ctrl-C or close the terminal. A program that finishes between two checks is still missed.</p>
 <aside class="note"><strong>Without root, or inside a virtual machine</strong><p>The command can also run in a helper container that shares the host’s process list:</p></aside>
 <pre><code class="sh">docker run --rm --pid=host --cap-add SYS_PTRACE \
   -v /var/run/docker.sock:/var/run/docker.sock \

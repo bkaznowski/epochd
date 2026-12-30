@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -39,6 +40,8 @@ var bin string // the service, built by TestMain
 func startStack() (*stack, error) {
 	s := &stack{session: faketime.NewSession(start), service: exec.Command(bin)}
 	s.service.Stderr = os.Stderr
+	// A panic or a timeout ends the tests without stop. Linux kills the service then.
+	s.service.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	out, err := s.service.StdoutPipe()
 	if err != nil {
 		return nil, err

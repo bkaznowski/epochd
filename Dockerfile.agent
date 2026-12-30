@@ -2,6 +2,8 @@
 # target, so a multi-platform build needs no emulation.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 ARG TARGETARCH
+# go build asks git for the version that the binary logs when it starts.
+RUN apk add --no-cache git
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

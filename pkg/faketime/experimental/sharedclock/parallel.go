@@ -29,7 +29,8 @@ var (
 //
 // It lets go test start every parallel test at once, and has the clocks limit how many work
 // at the same time. That is what -parallel says, or else the environment variable
-// EPOCHD_MAX_WORKERS, or else one for each CPU.
+// EPOCHD_MAX_WORKERS, or else one for each CPU. It panics if that variable is not a number
+// of at least 1.
 //
 // Parallel tests in the same package that do not use a clock have no limit then. If there
 // are many, keep them in another package.
@@ -52,8 +53,9 @@ func run(m interface{ Run() int }) int {
 	if env := os.Getenv(maxWorkersEnv); env != "" && !chosen {
 		n, err := strconv.Atoi(env)
 		if err != nil || n < 1 {
-			fmt.Fprintf(os.Stderr, "sharedclock: %s is %q, but must be a whole number of at least 1\n", maxWorkersEnv, env)
-			return 2
+			// Not a return value: TestMain may ignore it, and the run would pass without
+			// tests. A panic also runs the cleanup that TestMain has deferred.
+			panic(fmt.Sprintf("sharedclock: %s is %q, but must be a whole number of at least 1", maxWorkersEnv, env))
 		}
 		limit = n
 	}
@@ -72,7 +74,8 @@ func run(m interface{ Run() int }) int {
 
 // Parallel calls t.Parallel and joins the clock, for a test that can start at any time. It
 // needs Run. The clock does not move until every test that go test starts together with this
-// one is waiting for it, so they all begin at the same time.
+// one is waiting for it, so they all begin at the same time. It does keep running while they
+// work, so those that queue for a worker see it that much later.
 //
 // Do not use it for a test whose subtests use the clock: it would hold up its own subtests.
 // While tests wait in Parallel, one that is not parallel cannot move the clock.
@@ -91,11 +94,23 @@ func (c *Clock) Parallel(t *testing.T) *Test {
 }
 
 // takeTurn waits until few enough tests are at work. The clock does not move meanwhile, as
-// this test is not waiting for it.
+// this test is not waiting for it, but it runs on.
 func (t *Test) takeTurn() {
 	if turns != nil && !t.working {
 		turns <- struct{}{}
 		t.working = true
+	}
+}
+
+// takeFreeTurn is takeTurn for a test that waits for the clock, if it does not have to queue.
+func (t *Test) takeFreeTurn() {
+	if turns == nil {
+		return
+	}
+	select {
+	case turns <- struct{}{}:
+		t.working = true
+	default:
 	}
 }
 

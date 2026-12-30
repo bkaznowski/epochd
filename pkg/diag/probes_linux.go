@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,6 +35,9 @@ const (
 // root is put before the paths of the system files that the checks read. Tests point it at
 // files that describe another machine.
 var root = ""
+
+// geteuid is os.Geteuid, except in tests.
+var geteuid = os.Geteuid
 
 // Run checks this machine and returns what it found. It never returns an error:
 // a check that could not run is a Skip or a Fail in the report.
@@ -120,16 +124,15 @@ func checkContainer(r *Report) {
 func checkPrivileges(r *Report) {
 	eff := capEff()
 	has := eff&(1<<capSysPtrace) != 0
-	who := "uid " + strconv.Itoa(os.Geteuid())
+	who := "uid " + strconv.Itoa(geteuid())
 	switch {
 	case has:
 		r.add("privileges", OK, who+", CAP_SYS_PTRACE held", "")
-	case os.Geteuid() == 0:
+	case geteuid() == 0:
 		r.add("privileges", Warn, who+", but CAP_SYS_PTRACE is dropped",
 			"a container usually drops it: add CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE; securityContext.capabilities.add in Kubernetes). Without it only your own children can be traced")
 	default:
-		r.add("privileges", Info, who+", no CAP_SYS_PTRACE",
-			"enough to fake the clock of a process you start; attaching to another process needs CAP_SYS_PTRACE or root")
+		r.add("privileges", Info, who+", no CAP_SYS_PTRACE (enough to fake the clock of a process you start; attaching to another process needs CAP_SYS_PTRACE or root)", "")
 	}
 }
 
@@ -191,13 +194,25 @@ func checkSecurityModules(r *Report) {
 }
 
 func checkPreloadDir(r *Report, dir string) {
-	if dir == "" {
-		dir = os.TempDir()
+	const name = "preload directory"
+	const hint = "preload mode extracts its library here; point faketime.WithPreloadDir (or TMPDIR) at a writable directory"
+	given := dir != ""
+	dir, err := preload.ExtractDir(dir)
+	if err != nil {
+		r.add(name, Fail, err.Error(), hint)
+		return
 	}
-	name := "preload directory"
+	detail := dir + " is writable and allows executables"
+	if given {
+		// Preload mode creates the directory, so what matters is where it would be.
+		if at := nearestExisting(dir); at != dir {
+			detail = dir + " does not exist yet; it can be created, as " + at + " is writable and allows executables"
+			dir = at
+		}
+	}
 	f, err := os.CreateTemp(dir, "epochd-diag-*")
 	if err != nil {
-		r.add(name, Fail, dir+": "+err.Error(), "preload mode extracts its library here; point faketime.WithPreloadDir (or TMPDIR) at a writable directory")
+		r.add(name, Fail, dir+": "+err.Error(), hint)
 		return
 	}
 	f.Close()
@@ -207,7 +222,18 @@ func checkPreloadDir(r *Report, dir string) {
 		r.add(name, Fail, dir+" is mounted noexec", "the loader cannot map the library from a noexec mount; use faketime.WithPreloadDir with a directory on an exec mount")
 		return
 	}
-	r.add(name, OK, dir+" is writable and allows executables", "")
+	r.add(name, OK, detail, "")
+}
+
+// nearestExisting returns path, or the closest directory above it that exists. A
+// symbolic link that leads nowhere counts as existing: no directory can be made there.
+func nearestExisting(path string) string {
+	for {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) || path == filepath.Dir(path) {
+			return path
+		}
+		path = filepath.Dir(path)
+	}
 }
 
 func checkFileLimit(r *Report) {

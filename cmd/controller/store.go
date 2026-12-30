@@ -49,6 +49,7 @@ type storedTimeshift struct {
 	TTL           time.Duration  `json:"ttl"`
 	ExpiresAt     time.Time      `json:"expiresAt"`
 	CreatedAt     time.Time      `json:"createdAt"`
+	Ending        bool           `json:"ending,omitempty"` // a delete or expiry has begun
 	Handles       []storedHandle `json:"handles"`
 }
 
@@ -78,6 +79,7 @@ func (s *store) encode(timeshifts map[string]*timeshift) ([]byte, error) {
 			TTL:           ts.ttl,
 			ExpiresAt:     ts.expiresAt,
 			CreatedAt:     ts.createdAt,
+			Ending:        ts.ending,
 			Handles:       handles,
 		})
 	}
@@ -161,6 +163,7 @@ func (s *store) load(ctx context.Context) (map[string]*timeshift, error) {
 		ts.ttl = st.TTL
 		ts.expiresAt = st.ExpiresAt
 		ts.createdAt = st.CreatedAt
+		ts.ending = st.Ending
 		ts.handles = handles
 		result[ts.id] = ts
 	}

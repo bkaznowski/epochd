@@ -47,27 +47,120 @@ type scanChecked struct {
 type scanLeftOut struct{ place, test, reason string }
 
 // logLine matches a line that a test logged, such as "    a_test.go:12: message".
-var logLine = regexp.MustCompile(`^\s+(\S+\.go:\d+: .*)$`)
+var logLine = regexp.MustCompile(`^\s+(\S+\.go:\d+: )(.*)$`)
+
+// runningTest matches the line with which go test -v says which test the next lines are from.
+var runningTest = regexp.MustCompile(`^=== (?:RUN|NAME|CONT|PAUSE) +(\S*)$`)
+
+// anyFailed matches the line for a failed test or subtest.
+var anyFailed = regexp.MustCompile(`^(\s*)--- FAIL: (\S+) \(`)
+
+// errorMarks removes the characters with which the testing package marks its own lines, and
+// errors, for go test -json.
+var errorMarks = strings.NewReplacer("\x16", "", "\x0e", "", "\x0f", "")
 
 // failedIn returns the tests that failed, given what the test binaries printed.
+//
+// What a test logged comes after the line that says it failed, together with that of its
+// subtests. With -v, it comes before, as the test runs.
 func failedIn(outputs map[string]string, dirs []string) []scanFailed {
 	var tests []scanFailed
 	for _, d := range dirs {
-		current := -1 // the test that the following lines are about
+		first := len(tests)
+		running := map[string][]string{} // what each test or subtest logged before it ended
+		failed := map[string][]string{}  // what is known of each failed test, with its subtests
+		name, ended := "", false         // the test that the next lines are from
 		for _, l := range strings.Split(outputs[d], "\n") {
-			if m := failedTest.FindStringSubmatch(l); m != nil {
-				tests = append(tests, scanFailed{dir: d, name: m[1]})
-				current = len(tests) - 1
-			} else if current >= 0 && tests[current].why == "" && strings.HasPrefix(l, "panic: ") {
-				tests[current].why = shorten(l, 200)
-			} else if l != "" && l[0] != ' ' && l[0] != '\t' {
-				current = -1
-			} else if m := logLine.FindStringSubmatch(l); m != nil && current >= 0 && tests[current].why == "" {
-				tests[current].why = shorten(m[1], 200)
+			l = errorMarks.Replace(l)
+			if m := runningTest.FindStringSubmatch(l); m != nil {
+				name, ended = m[1], false
+				continue
 			}
+			if m := anyFailed.FindStringSubmatch(l); m != nil {
+				test, _, sub := strings.Cut(m[2], "/")
+				// Otherwise the test has logged the output of another go test.
+				if m[1] == "" || sub && ended && test == name {
+					failed[test] = append(failed[test], running[m[2]]...)
+					delete(running, m[2])
+					if !sub {
+						tests = append(tests, scanFailed{dir: d, name: test})
+					}
+					name, ended = test, true
+					continue
+				}
+			}
+			switch {
+			case name == "":
+			case !ended:
+				running[name] = append(running[name], l)
+			case l != "" && l[0] != ' ' && l[0] != '\t' && !strings.HasPrefix(l, "panic: "):
+				name = "" // the binary's own output
+			default:
+				failed[name] = append(failed[name], l)
+			}
+		}
+		for i := first; i < len(tests); i++ {
+			tests[i].why = shorten(firstMessage(failed[tests[i].name]), 200)
 		}
 	}
 	return tests
+}
+
+// firstMessage returns the first line that a test logged, or its panic.
+func firstMessage(lines []string) string {
+	place := ""
+	for i, l := range lines {
+		if strings.HasPrefix(l, "panic: ") {
+			return l
+		}
+		m := logLine.FindStringSubmatch(l)
+		if m == nil {
+			continue
+		}
+		text := m[2]
+		if strings.TrimSpace(text) == "" {
+			text = textBelow(lines[i+1:])
+		}
+		if text != "" {
+			return m[1] + text
+		}
+		if place == "" {
+			place = strings.TrimSpace(m[1])
+		}
+	}
+	return place
+}
+
+// textBelow returns what to show of a message that starts with an empty line. Those of
+// testify do. They have several fields, of which Error says what is wrong.
+func textBelow(lines []string) string {
+	first := ""
+	for i, l := range lines {
+		if logLine.MatchString(l) || anyFailed.MatchString(l) || strings.HasPrefix(l, "panic: ") {
+			break
+		}
+		text := strings.TrimSpace(l)
+		if e, ok := strings.CutPrefix(text, "Error:"); ok {
+			// The field goes on in lines that have spaces in place of its name.
+			parts := []string{strings.TrimSpace(e)}
+			for _, l := range lines[i+1:] {
+				name, more, ok := strings.Cut(strings.TrimLeft(l, " "), "\t")
+				if ok && name == "" {
+					name, more, ok = strings.Cut(more, "\t")
+				}
+				more = strings.TrimSpace(more)
+				if !ok || strings.TrimSpace(name) != "" || more == "" {
+					break
+				}
+				parts = append(parts, more)
+			}
+			return strings.TrimSpace(strings.Join(parts, " "))
+		}
+		if first == "" && !strings.HasPrefix(text, "Error Trace:") {
+			first = text
+		}
+	}
+	return first
 }
 
 func shorten(s string, most int) string {

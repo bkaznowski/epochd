@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -132,6 +134,101 @@ panic: boom
 FAIL
 `, "/b": "--- FAIL: TestOther (0.00s)\n"}, []string{"/a"})
 	want := []scanFailed{{"/a", "TestOne", "a_test.go:3: first"}, {"/a", "TestTwo", "panic: boom"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestFailedInFindsTheMessage(t *testing.T) {
+	const testify = "    a_test.go:4: \n" +
+		"        \tError Trace:\t/x/a_test.go:4\n" +
+		"        \tError:      \tNot equal: \n" +
+		"        \t            \texpected: 1\n" +
+		"        \t            \tactual  : 2\n" +
+		"        \t            \t\n" +
+		"        \t            \tDiff:\n" +
+		"        \tTest:       \tTestOne\n"
+	const failed = "--- FAIL: TestOne (0.00s)\n"
+	for name, c := range map[string]struct{ output, want string }{
+		"testify":                   {failed + testify, "a_test.go:4: Not equal: expected: 1 actual  : 2"},
+		"starts with an empty line": {failed + "    a_test.go:4: \n        got 1\n        want 2\n", "a_test.go:4: got 1"},
+		"empty":                     {failed + "    a_test.go:4: \n", "a_test.go:4:"},
+		"empty, then another":       {failed + "    a_test.go:4: \n    a_test.go:5: why\n", "a_test.go:5: why"},
+		"-v":                        {"=== RUN   TestOne\n" + testify + failed + "=== RUN   TestTwo\n    a_test.go:9: no\n", "a_test.go:4: Not equal: expected: 1 actual  : 2"},
+		"-v with a subtest": {"=== RUN   TestOne\n=== RUN   TestOne/good\n    a_test.go:4: fine\n=== RUN   TestOne/bad\nprinted\n    a_test.go:5: why\n" +
+			failed + "    --- PASS: TestOne/good (0.00s)\n    --- FAIL: TestOne/bad (0.00s)\n", "a_test.go:5: why"},
+		"-v in parallel": {"=== RUN   TestOne\n=== PAUSE TestOne\n=== RUN   TestTwo\n=== PAUSE TestTwo\n=== CONT  TestTwo\n    a_test.go:9: no\n" +
+			"=== NAME  TestOne\n    a_test.go:4: why\n=== NAME  TestTwo\n    a_test.go:9: no\n" + failed, "a_test.go:4: why"},
+		"-v with a panic": {"=== RUN   TestOne\n" + failed + "panic: boom\n", "panic: boom"},
+		// What gotestsum runs.
+		"-json": {"\x16=== RUN   TestOne\n\x16=== RUN   TestOne/good\n    a_test.go:4: fine\n\x16--- PASS: TestOne/good (0.00s)\n" +
+			"\x16=== NAME  TestOne\n\x16=== RUN   TestOne/bad\n\x0f    a_test.go:5: why\x0e\n\x16--- FAIL: TestOne/bad (0.00s)\n" +
+			"\x16=== NAME  TestOne\n\x16" + failed + "\x16=== NAME  \n", "a_test.go:5: why"},
+		"the output of another go test": {failed + "    a_test.go:4: it printed:\n        --- FAIL: TestInner (0.00s)\n            b_test.go:1: inner\n", "a_test.go:4: it printed:"},
+	} {
+		got := failedIn(map[string]string{"/a": c.output}, []string{"/a"})
+		if want := []scanFailed{{"/a", "TestOne", c.want}}; !slices.Equal(got, want) {
+			t.Errorf("%s: got %q, want %q", name, got, want)
+		}
+	}
+}
+
+// bombsIn runs a scan with --json and returns each time bomb as "directory test day".
+func bombsIn(t *testing.T, args ...string) []string {
+	t.Helper()
+	oldErr := stderr
+	var log bytes.Buffer
+	stderr = &log
+	defer func() { stderr = oldErr }()
+	report, _, err := runScan(t, append([]string{"--json"}, args...)...)
+	var r scanJSON
+	if err == nil {
+		err = json.Unmarshal([]byte(report), &r)
+	}
+	if err != nil {
+		t.Fatalf("%v\n%s", err, report)
+	}
+	t.Logf("%s", log.String())
+	var got []string
+	for _, b := range r.TimeBombs {
+		got = append(got, filepath.Base(b.Package)+" "+b.Test+" "+b.Fails.Format(time.DateOnly))
+	}
+	return got
+}
+
+// A package that is known to fail from some day is not looked at again when a later date
+// has another one to look for.
+func TestScanReportsEachTimeBombOnce(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	from := func(day int) string {
+		return fmt.Sprintf(`if !time.Now().Before(time.Date(2030, 1, %d, 0, 0, 0, 0, time.UTC)) { t.Fatal("boom") }`, day)
+	}
+	dir := goModule(t, map[string]string{
+		"a": from(2) + "\n}\n\nfunc TestLate(t *testing.T) {\n" + from(14),
+		"b": from(6),
+		"c": from(10),
+	})
+	got := bombsIn(t, "--at=2030-01-01", "--at=2030-01-04", "--at=2030-01-12", "--at=2030-01-15", "--", "go", "-C", dir, "test", "./...")
+	want := []string{"a Test 2030-01-02", "b Test 2030-01-06", "c Test 2030-01-10", "a TestLate 2030-01-15"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestScanNamesTheTestsIfTheDayIsNotFound(t *testing.T) {
+	t.Setenv("TZ", "UTC")
+	t.Setenv("RUNS", filepath.Join(t.TempDir(), "runs"))
+	dir := goModule(t, map[string]string{
+		"past": `if now.Year() < 2021 { t.Fatal("past") }`,
+		// Fails at the date and once more, to confirm it, and then no longer.
+		"unsteady": `if now.Year() < 2030 { return }
+	f, _ := os.OpenFile(os.Getenv("RUNS"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("x")
+	f.Close()
+	if b, _ := os.ReadFile(os.Getenv("RUNS")); len(b) <= 2 { t.Fatal("unsteady") }`,
+	})
+	got := bombsIn(t, "--at=2020-01-01", "--at=2029-12-30", "--at=2030-01-02", "--", "go", "-C", dir, "test", "./...")
+	want := []string{"past Test 2020-01-01", "unsteady Test 2030-01-02"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}

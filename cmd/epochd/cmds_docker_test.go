@@ -10,12 +10,15 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeDocker serves the given answers, by request path, as a Docker daemon would.
@@ -307,5 +310,155 @@ func TestDockerWatchFollowsARestart(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("the watch did not end")
+	}
+}
+
+// zombie returns the pid of a process that has exited, but is listed until the test ends.
+func zombie(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Wait() }) //nolint:errcheck
+	// Wait for the exit without collecting the status.
+	if err := unix.Waitid(unix.P_PID, cmd.Process.Pid, nil, unix.WEXITED|unix.WNOWAIT, nil); err != nil {
+		t.Fatal(err)
+	}
+	return cmd.Process.Pid
+}
+
+// containerOf makes a running container called web appear to hold the given processes.
+func containerOf(t *testing.T, pids ...int) {
+	t.Helper()
+	fakeDocker(t, map[string]string{"/containers/web/json": `{"Id":"aaa","Name":"/web","State":{"Pid":11}}`})
+	old := lookupPIDs
+	lookupPIDs = func(string) ([]int, error) { return pids, nil }
+	t.Cleanup(func() { lookupPIDs = old })
+}
+
+func startSleeper(t *testing.T) int {
+	t.Helper()
+	requireTool(t, "sleep")
+	cmd := exec.Command("sleep", "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	return cmd.Process.Pid
+}
+
+func needRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+}
+
+// Many containers have a first process that never collects the status of others. Those stay
+// listed for good, and any process can be for a moment.
+func TestDockerPassesOverProcessesThatHaveExited(t *testing.T) {
+	needRoot(t)
+	sleeper := startSleeper(t)
+	containerOf(t, zombie(t), sleeper)
+	out := captureStdout(t)
+	if err := run([]string{"docker", "set", "web", "--time=2040-06-01T00:00:00Z"}); err != nil {
+		t.Errorf("set: %v", err)
+	}
+	if !strings.Contains(out.String(), "1 process)") {
+		t.Errorf("set printed %q, want it to count 1 process", out)
+	}
+	if err := run([]string{"docker", "reset", "web"}); err != nil {
+		t.Errorf("reset: %v", err)
+	}
+	if !strings.Contains(out.String(), "reset to real time (1 process)") {
+		t.Errorf("reset printed %q, want it to count 1 process", out)
+	}
+}
+
+// The first thread of a process can end before the others. Such a process still runs, so
+// that it cannot be faked must be said.
+func TestExitedSeesTheOtherThreads(t *testing.T) {
+	if !exited(zombie(t), syscall.EPERM) {
+		t.Error("a process that has exited is taken for a running one")
+	}
+	requireTool(t, "go")
+	dir := t.TempDir()
+	src, program := filepath.Join(dir, "main.go"), filepath.Join(dir, "leaderless")
+	if err := os.WriteFile(src, []byte(`package main
+
+import ("runtime"; "syscall"; "time")
+
+func init() { runtime.LockOSThread() } // main runs on the first thread
+
+func main() {
+	go time.Sleep(5 * time.Minute)
+	time.Sleep(10 * time.Millisecond) // other threads exist
+	syscall.RawSyscall(syscall.SYS_EXIT, 0, 0, 0)
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", program, src).CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	cmd := exec.Command(program)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("the first thread never ended: %s, %v", b, err)
+		}
+		if exiting(b) {
+			break
+		}
+	}
+	if exited(cmd.Process.Pid, syscall.EPERM) {
+		t.Error("a process whose first thread has ended is taken to have exited")
+	}
+}
+
+// Closing the terminal must put the clock back, as Ctrl-C does.
+func TestDockerWatchEndsWhenTheTerminalCloses(t *testing.T) {
+	needRoot(t)
+	// Go would end the test itself if nobody caught the signal.
+	caught := make(chan os.Signal, 1)
+	signal.Notify(caught, syscall.SIGHUP)
+	defer signal.Stop(caught)
+
+	containerOf(t, startSleeper(t))
+	await := awaitStdout(t)
+	done := make(chan error, 1)
+	go func() { done <- run([]string{"docker", "set", "web", "--time=2040-06-01T00:00:00Z", "--watch"}) }()
+	await("watching for new processes")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the watch did not end")
+	}
+	await("web: clock reset to real time (1 process)")
+}
+
+func TestDockerTakesTheContainerBetweenFlags(t *testing.T) {
+	needRoot(t)
+	sleeper := startSleeper(t)
+	containerOf(t, sleeper)
+	captureStdout(t)
+	for _, args := range [][]string{
+		{"docker", "set", "--freeze", "web", "--time=2040-06-01T00:00:00Z"},
+		{"docker", "reset", "--debug=false", "web"},
+	} {
+		if err := run(args); err != nil {
+			t.Errorf("%v: %v", args, err)
+		}
 	}
 }

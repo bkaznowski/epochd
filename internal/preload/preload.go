@@ -13,11 +13,12 @@
 //
 // Trade-offs against the vDSO path:
 //
-//   - The library interposes libc's clock_gettime, gettimeofday and time, so it
-//     cannot affect statically linked binaries or Go binaries (the Go runtime
+//   - The library interposes libc's clock_gettime, gettimeofday, time and
+//     timespec_get, so it cannot affect statically linked binaries or Go binaries (the Go runtime
 //     reads the vDSO directly), and it is bypassed by raw syscalls. Start
 //     refuses such binaries with ErrNotInterposable rather than silently
-//     leaving them on real time.
+//     leaving them on real time. It does start a setuid program, for which the
+//     loader may ignore the library: see CheckInterposable.
 //   - It only covers descendants that keep the environment. A child started
 //     with a scrubbed environment (env -i, some sudo configurations) runs on
 //     real time.
@@ -37,8 +38,6 @@
 package preload
 
 import (
-	"bufio"
-	"bytes"
 	"debug/buildinfo"
 	"debug/elf"
 	"encoding/binary"
@@ -47,7 +46,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -111,6 +109,10 @@ func NewFrozen(target time.Time) (*Handle, error) {
 // executable), or a security product treats a library under /tmp as suspicious.
 // Setting TMPDIR instead would work for this process but is inherited by every
 // child, which then also puts its own temporary files there.
+//
+// A relative dir is relative to this process's working directory, whatever that of
+// the programs is. A path with a space or a colon in it is an error: LD_PRELOAD is a
+// list separated by those, so the loader cannot be given it.
 func NewIn(dir string, target time.Time) (*Handle, error) {
 	return newHandle(dir, func(h *Handle) error { return h.SetTime(target) })
 }
@@ -120,13 +122,34 @@ func NewFrozenIn(dir string, target time.Time) (*Handle, error) {
 	return newHandle(dir, func(h *Handle) error { return h.Freeze(target) })
 }
 
+// ExtractDir returns the absolute path of the directory that NewIn(dir, ...) extracts
+// into, or an error if the loader could not be given a library in it. It creates nothing.
+func ExtractDir(dir string) (string, error) {
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	// glibc splits at a space or a colon, musl at any white space or a colon.
+	if strings.ContainsAny(abs, ": \t\n\v\f\r") {
+		return "", fmt.Errorf("the library cannot be loaded from %q: LD_PRELOAD cannot name a path with a space or a colon in it; choose another directory", abs)
+	}
+	return abs, nil
+}
+
 func newHandle(parent string, init func(*Handle) error) (h *Handle, err error) {
+	base, err := ExtractDir(parent)
+	if err != nil {
+		return nil, fmt.Errorf("preload: %w", err)
+	}
 	if parent != "" {
-		if err := os.MkdirAll(parent, 0o755); err != nil {
+		if err := os.MkdirAll(base, 0o755); err != nil {
 			return nil, fmt.Errorf("preload: %w", err)
 		}
 	}
-	dir, err := os.MkdirTemp(parent, "epochd-preload-*")
+	dir, err := os.MkdirTemp(base, "epochd-preload-*")
 	if err != nil {
 		return nil, fmt.Errorf("preload: %w", err)
 	}
@@ -228,49 +251,6 @@ func (h *Handle) Attached() int {
 	return int(atomic.LoadUint32((*uint32)(unsafe.Pointer(&h.mem[offAttached]))))
 }
 
-// InUse reports whether any other process on the machine still has this clock's
-// library or state mapped, that is, whether a process started through the
-// Handle (or one of its descendants) is still running with it. Closing a Handle
-// that is in use removes the library out from under children that exec later.
-//
-// It reads /proc/*/maps, so it sees only processes this user may inspect; one
-// it cannot read is treated as not using the clock.
-func (h *Handle) InUse() bool {
-	marker := []byte(h.dir + string(filepath.Separator))
-	self := os.Getpid()
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid == self {
-			continue
-		}
-		if mapsMention(filepath.Join("/proc", e.Name(), "maps"), marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// mapsMention reports whether the maps file at path has a line containing marker.
-func mapsMention(path string, marker []byte) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for sc.Scan() {
-		if bytes.Contains(sc.Bytes(), marker) {
-			return true
-		}
-	}
-	return false
-}
-
 // Env returns base (os.Environ() when nil) with LD_PRELOAD and EPOCHD_STATE_FILE
 // set for this clock. An existing LD_PRELOAD is kept after ours, except for any
 // epochd preload library already in it: two copies would stack (the second reads
@@ -343,11 +323,10 @@ func stripLibrary(v string) string {
 // when cmd's binary cannot be affected by LD_PRELOAD. Call it for as many
 // commands as should share the clock. The caller still owns cmd (Wait, etc.).
 func (h *Handle) Start(cmd *exec.Cmd) error {
-	if err := CheckInterposable(cmd.Path); err != nil {
+	if err := CheckInterposable(CommandPath(cmd)); err != nil {
 		return err
 	}
-	cmd.Env = h.Env(cmd.Env)
-	return cmd.Start()
+	return h.StartUnchecked(cmd)
 }
 
 // StartUnchecked is Start without the check of cmd's own binary: it only puts
@@ -357,8 +336,28 @@ func (h *Handle) Start(cmd *exec.Cmd) error {
 // would refuse. Nothing is promised about the launcher; whether anything loaded
 // the library is what Attached reports once the command has run.
 func (h *Handle) StartUnchecked(cmd *exec.Cmd) error {
-	cmd.Env = h.Env(cmd.Env)
+	base := cmd.Env
+	if base == nil {
+		base = cmd.Environ() // unlike os.Environ, it has the PWD that goes with cmd.Dir
+	}
+	cmd.Env = h.Env(base)
 	return cmd.Start()
+}
+
+// CommandPath returns the path of the file that cmd will run, for Classify and the
+// checks: a relative cmd.Path is relative to cmd.Dir, not to this process's working
+// directory.
+func CommandPath(cmd *exec.Cmd) string {
+	if filepath.IsAbs(cmd.Path) || cmd.Path == "" {
+		return cmd.Path
+	}
+	dir := cmd.Dir
+	if dir == "" {
+		dir = "."
+	}
+	// Not filepath.Join, which would drop "x/.." although x may be a symbolic link,
+	// and a leading "./", without which the name would be looked up on $PATH.
+	return dir + "/" + cmd.Path
 }
 
 // Close unmaps the state and removes the temporary directory. Call it only
@@ -464,9 +463,7 @@ func Classify(path string) Kind {
 // classify returns the Kind and, for every Kind except KindDynamic, an error that
 // wraps ErrNotInterposable and says why.
 func classify(path string) (Kind, error) {
-	if resolved, err := exec.LookPath(path); err == nil {
-		path = resolved
-	}
+	path = lookPath(path)
 	fi, err := os.Stat(path)
 	if err != nil {
 		return KindUnknown, fmt.Errorf("%w: %v", ErrNotInterposable, err)
@@ -477,6 +474,19 @@ func classify(path string) (Kind, error) {
 	if sz, err := unix.Getxattr(path, "security.capability", nil); err == nil && sz > 0 {
 		return KindSecureExec, fmt.Errorf("%w: %s has file capabilities, so the loader ignores LD_PRELOAD for it", ErrNotInterposable, path)
 	}
+	return classifyContent(path)
+}
+
+func lookPath(path string) string {
+	if resolved, err := exec.LookPath(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
+// classifyContent is the part of classify that depends only on what is in the file. A
+// file that it cannot read is a KindScript.
+func classifyContent(path string) (Kind, error) {
 	if _, err := buildinfo.ReadFile(path); err == nil {
 		return KindGo, fmt.Errorf("%w: %s is a Go binary, whose runtime reads the vDSO directly", ErrNotInterposable, path)
 	}
@@ -515,27 +525,15 @@ func CheckStrict(path string) error {
 // returning an error wrapping ErrNotInterposable when it cannot: Go binaries
 // read the vDSO directly and static binaries load no dynamic loader.
 //
-// Anything it cannot classify (a shell script, say) passes. It inspects only
-// the binary itself, not what that binary goes on to execute.
+// Anything it cannot classify (a shell script, say) passes. So does a setuid or
+// setgid file, or one with file capabilities, if its content is right: the loader
+// ignores LD_PRELOAD only if running it changes the user or the privileges, which for
+// root it often does not. Attached reports whether the library was loaded. It inspects
+// only the binary itself, not what that binary goes on to execute.
 func CheckInterposable(path string) error {
-	if resolved, err := exec.LookPath(path); err == nil {
-		path = resolved
+	kind, err := classifyContent(lookPath(path))
+	if kind == KindScript {
+		return nil
 	}
-	if _, err := buildinfo.ReadFile(path); err == nil {
-		return fmt.Errorf("%w: %s is a Go binary, whose runtime reads the vDSO directly", ErrNotInterposable, path)
-	}
-	f, err := elf.Open(path)
-	if err != nil {
-		return nil // not an ELF file (script, ...): cannot tell, let it run
-	}
-	defer f.Close()
-	if f.Class != elf.ELFCLASS64 || f.Machine != nativeMachine {
-		return fmt.Errorf("%w: %s is a %v %v binary, and the preload library is for %s", ErrNotInterposable, path, f.Class, f.Machine, nativeName)
-	}
-	for _, p := range f.Progs {
-		if p.Type == elf.PT_INTERP {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: %s is statically linked", ErrNotInterposable, path)
+	return err
 }

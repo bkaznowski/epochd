@@ -37,6 +37,13 @@ case ${PRINT_COVERPKG:-} in
   faketime) echo "$FAKETIME_COVERPKG"; exit 0 ;;
 esac
 
+for profile in "$root_profile" "$faketime_profile"; do
+  if [ ! -s "$profile" ]; then
+    echo "coverage.sh: no coverage profile in $profile" >&2
+    exit 1
+  fi
+done
+
 # Files that are not worth measuring. Each entry is a path substring matched against
 # the file name in the profile; say why next to it.
 EXCLUDE=(
