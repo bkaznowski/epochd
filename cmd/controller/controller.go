@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bkaznowski/epochd/pkg/api"
@@ -55,6 +56,35 @@ type containerHandle struct {
 	agentHandle string // opaque ID returned by the agent's Inject RPC
 }
 
+// clock is the time a timeshift gives its containers.
+type clock struct {
+	// For advancing mode: fake_time = time.Now() + offset.
+	// For frozen mode: fake_time = frozenAt (constant).
+	offset   time.Duration
+	frozenAt time.Time
+	frozen   bool
+}
+
+// newClock returns a clock that shows target now. Each agent works out its offset
+// when it is called, so take the clock once, before the first call, and send every
+// agent the effectiveTime of that moment: otherwise a slow agent puts the others,
+// and what the registry says, out of step.
+func newClock(target time.Time, freeze bool) clock {
+	if freeze {
+		return clock{frozen: true, frozenAt: target}
+	}
+	return clock{offset: time.Until(target)}
+}
+
+// effectiveTime returns the fake time the targeted processes currently see.
+// For advancing clocks this grows in real time; for frozen ones it is constant.
+func (k clock) effectiveTime() time.Time {
+	if k.frozen {
+		return k.frozenAt
+	}
+	return time.Now().Add(k.offset)
+}
+
 // timeshift is one active time-timeshift entry in the registry.
 //
 // The registry owns the only mutable copy: callers outside the controller
@@ -65,8 +95,7 @@ type timeshift struct {
 	name          string // optional, unique among the registered timeshifts; never changes
 	namespace     string
 	labelSelector string
-	// For advancing mode: fake_time = time.Now() + offset.
-	// For frozen mode: fake_time = frozenAt (constant).
+	// The clock its containers are on: see the type clock.
 	offset    time.Duration
 	frozenAt  time.Time
 	frozen    bool
@@ -74,6 +103,17 @@ type timeshift struct {
 	expiresAt time.Time
 	createdAt time.Time
 	handles   []containerHandle
+
+	// ending is set once a delete or expiry has begun to reset the containers. If
+	// some cannot be reset the timeshift stays, but only to retry those: no other
+	// container may be put on its clock again.
+	ending bool
+
+	// lost holds, by pod and container, the injections whose outcome is unknown
+	// because the agent's reply never came. They are undone when the timeshift ends,
+	// unless the pod watcher has injected the container since. Not stored: after a
+	// restart the watcher looks at every pod again.
+	lost map[string]containerHandle
 
 	// resetFailures counts sweeps (or deletes) that could not reset every
 	// container and left the timeshift in place to be retried.
@@ -103,13 +143,37 @@ func (s *timeshift) clone() *timeshift {
 	return &cp
 }
 
-// effectiveTime returns the fake time the targeted processes currently see.
-// For advancing timeshifts this grows in real time; for frozen ones it is constant.
-func (s *timeshift) effectiveTime() time.Time {
-	if s.frozen {
-		return s.frozenAt
+func (s *timeshift) clock() clock {
+	return clock{offset: s.offset, frozenAt: s.frozenAt, frozen: s.frozen}
+}
+
+func (s *timeshift) setClock(k clock) {
+	s.offset, s.frozenAt, s.frozen = k.offset, k.frozenAt, k.frozen
+}
+
+func (s *timeshift) effectiveTime() time.Time { return s.clock().effectiveTime() }
+
+// expired reports whether the timeshift's TTL has passed.
+func (s *timeshift) expired(now time.Time) bool {
+	return !s.expiresAt.IsZero() && now.After(s.expiresAt)
+}
+
+// over reports whether the timeshift must not take on any more containers: it is
+// being removed, or is due to be. The caller must hold c.mu.
+func (s *timeshift) over() bool { return s.ending || s.expired(time.Now()) }
+
+// recordInjections updates lost after an attempt to inject containers. The caller
+// must hold c.mu.
+func (s *timeshift) recordInjections(handles, lost []containerHandle) {
+	for _, h := range handles {
+		delete(s.lost, h.pod+"/"+h.container)
 	}
-	return time.Now().Add(s.offset)
+	for _, h := range lost {
+		if s.lost == nil {
+			s.lost = make(map[string]containerHandle)
+		}
+		s.lost[h.pod+"/"+h.container] = h
+	}
 }
 
 // describe names the timeshift for people: its name, if it has one, and its short ID.
@@ -169,6 +233,10 @@ type controller struct {
 	// concurrent persists can reach the ConfigMap out of order, and a stale
 	// snapshot overwrites a newer one.
 	persistMu sync.Mutex
+	// unsaved is set when a persist failed, for the sweeper to try again.
+	unsaved atomic.Bool
+	// background counts the sweeper and the pod workers.
+	background sync.WaitGroup
 	// concurrency bounds simultaneous agent calls within one request (0 = default).
 	concurrency int
 	met         *metrics
@@ -226,7 +294,8 @@ func (c *controller) parallel(n int, fn func(i int)) {
 
 // persist snapshots the current registry and writes it to the backing store.
 // Encoding happens under a read lock (µs); the ConfigMap write happens outside.
-// Errors are logged but not fatal — in-memory state is always authoritative.
+// Errors are logged but not fatal — in-memory state is always authoritative — and
+// the sweeper tries again.
 //
 // The write is detached from ctx: the change is already made in memory, and a
 // client that hangs up must not leave the store behind it.
@@ -245,34 +314,61 @@ func (c *controller) persist(ctx context.Context) {
 	data, err := c.store.encode(c.timeshifts)
 	c.mu.RUnlock()
 	if err != nil {
+		c.unsaved.Store(true)
 		c.log.Error("persist: encode", "err", err)
 		return
 	}
 	if err := c.store.flush(ctx, data); err != nil {
+		c.unsaved.Store(true)
 		c.log.Error("persist", "err", err)
+		return
 	}
+	c.unsaved.Store(false)
 }
 
 // restore loads the timeshift registry from the backing store and resets the
 // Prometheus active gauge to match. A missing ConfigMap (first run) or a nil
-// store are both treated as no-ops. Load failures are logged but not fatal.
-func (c *controller) restore(ctx context.Context) {
+// store are both treated as no-ops.
+//
+// If the state cannot be read the controller must not carry on without it: the
+// next persist would overwrite it, and the containers it lists would stay on a fake
+// clock that nothing tracks.
+func (c *controller) restore(ctx context.Context) error {
 	if c.store == nil {
-		return
+		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	timeshifts, err := c.store.load(ctx)
 	if err != nil {
-		c.log.Warn("restore: starting with empty state", "err", err)
-		return
+		return err
 	}
 	if len(timeshifts) == 0 {
-		return
+		return nil
 	}
 	c.mu.Lock()
 	c.timeshifts = timeshifts
 	c.mu.Unlock()
 	c.met.timeshiftsActive.Set(float64(len(timeshifts)))
 	c.log.Info("restored timeshifts from store", "count", len(timeshifts))
+	return nil
+}
+
+// restoreWithRetry calls restore until it succeeds, up to tries times, so that a
+// short API server outage at startup does not stop the controller.
+func (c *controller) restoreWithRetry(ctx context.Context, tries int, wait time.Duration) error {
+	for i := 1; ; i++ {
+		err := c.restore(ctx)
+		if err == nil || i >= tries {
+			return err
+		}
+		c.log.Warn("could not read the saved timeshifts; will retry", "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 // shortID returns the first 8 characters of an id for logs, or all of it if it
@@ -304,42 +400,77 @@ func runningContainers(pods []corev1.Pod) []injectTask {
 	return out
 }
 
-// injectContainers injects target into each task's container, in parallel, and
+// injectContainers puts each task's container on the clock, in parallel, and
 // returns the resulting handles in task order. Per-container errors are logged
-// but not fatal so that one bad container does not abort the rest.
-func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, target time.Time, freeze bool) (handles []containerHandle, warnings []string) {
-	results := make([]*containerHandle, len(tasks))
-	failures := make([]string, len(tasks))
+// but not fatal so that one bad container does not abort the rest. lost lists the
+// containers among the failures that may have been injected all the same.
+func (c *controller) injectContainers(ctx context.Context, tasks []injectTask, clk clock) (handles, lost []containerHandle, warnings []string) {
+	results := make([]containerHandle, len(tasks))
+	errs := make([]error, len(tasks))
 	c.parallel(len(tasks), func(i int) {
 		t := tasks[i]
-		nodeIP := t.pod.Status.HostIP
-		hid, err := c.agents.Inject(ctx, nodeIP, t.status.ContainerID, target, freeze)
+		results[i] = containerHandle{
+			pod:         t.pod.Name,
+			container:   t.status.Name,
+			nodeIP:      t.pod.Status.HostIP,
+			containerID: t.status.ContainerID,
+		}
+		hid, err := c.agents.Inject(ctx, results[i].nodeIP, t.status.ContainerID, clk.effectiveTime(), clk.frozen)
 		if err != nil {
 			c.log.Warn("inject failed",
 				"pod", t.pod.Namespace+"/"+t.pod.Name,
 				"container", t.status.Name,
 				"err", err)
 			c.met.injectTotal.WithLabelValues("error").Inc()
-			failures[i] = fmt.Sprintf("%s/%s: %v", t.pod.Name, t.status.Name, err)
+			errs[i] = err
 			return
 		}
 		c.met.injectTotal.WithLabelValues("success").Inc()
-		results[i] = &containerHandle{
-			pod:         t.pod.Name,
-			container:   t.status.Name,
-			nodeIP:      nodeIP,
-			containerID: t.status.ContainerID,
-			agentHandle: hid,
-		}
+		results[i].agentHandle = hid
 	})
 	for i, h := range results {
-		if h != nil {
-			handles = append(handles, *h)
-		} else {
-			warnings = append(warnings, failures[i])
+		if errs[i] == nil {
+			handles = append(handles, h)
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf("%s/%s: %v", h.pod, h.container, errs[i]))
+		if outcomeUnknown(errs[i]) {
+			lost = append(lost, h)
 		}
 	}
-	return handles, warnings
+	return handles, lost, warnings
+}
+
+// undoTimeout bounds undoLost, so that a node that is down does not hold up the
+// answer to a request for long.
+const undoTimeout = 5 * time.Second
+
+// undoLost puts containers whose injection got no reply on the real clock, in case
+// the agent did inject them. There is no handle to reset, so it injects "now", which
+// takes over any hook that is there, and removes that. Best effort: all it can do
+// about a container it does not reach is to say so in the log.
+func (c *controller) undoLost(ctx context.Context, lost []containerHandle) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
+	defer cancel()
+	c.parallel(len(lost), func(i int) {
+		h := lost[i]
+		hid, err := c.agents.Inject(ctx, h.nodeIP, h.containerID, time.Now(), false)
+		if err != nil {
+			if !isAgentNotFound(err) {
+				c.log.Warn("the agent did not answer an injection and cannot be reached to undo it; the container may be on a fake clock",
+					"pod", h.pod, "container", h.container, "err", err)
+			}
+			return
+		}
+		c.discard(ctx, containerHandle{nodeIP: h.nodeIP, agentHandle: hid})
+	})
+}
+
+// injectFailedError is returned by createTimeshift when every injection failed.
+type injectFailedError struct{ failures []string }
+
+func (e *injectFailedError) Error() string {
+	return "no container could be put on the fake clock: " + strings.Join(e.failures, "; ")
 }
 
 // createTimeshift lists pods matching ns+labelSel, injects target into each running
@@ -364,15 +495,24 @@ func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel str
 	}
 	defer release()
 
-	handles, warnings := c.injectContainers(ctx, runningContainers(pods.Items), target, freeze)
+	clk := newClock(target, freeze)
+	handles, lost, warnings := c.injectContainers(ctx, runningContainers(pods.Items), clk)
 	if err := ctx.Err(); err != nil {
 		// The caller gave up part-way. Nothing records these injections, so undo them.
 		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		c.releaseHandles(undoCtx, ns, handles)
+		for _, f := range c.releaseHandles(undoCtx, ns, handles) {
+			c.log.Error("could not undo an abandoned create; the container is still on a fake clock and no timeshift tracks it",
+				"pod", ns+"/"+f.h.pod, "container", f.h.container, "err", f.err)
+		}
+		c.undoLost(ctx, lost)
 		return nil, err
 	}
 	if len(handles) == 0 {
+		if len(warnings) > 0 {
+			c.undoLost(ctx, lost)
+			return nil, &injectFailedError{failures: warnings}
+		}
 		return nil, fmt.Errorf("no running containers found in matched pods")
 	}
 
@@ -382,15 +522,11 @@ func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel str
 	s.name = name
 	s.namespace = ns
 	s.labelSelector = labelSel
-	s.frozen = freeze
+	s.setClock(clk)
 	s.ttl = ttl
 	s.createdAt = now
 	s.handles = handles
-	if freeze {
-		s.frozenAt = target
-	} else {
-		s.offset = target.Sub(now)
-	}
+	s.recordInjections(handles, lost)
 	if ttl > 0 {
 		s.expiresAt = now.Add(ttl)
 	}
@@ -516,8 +652,8 @@ type updateResult struct {
 
 // updateHandle sets one container's clock. If the agent has forgotten the handle
 // (it restarted) the container is injected again and the new handle returned.
-func (c *controller) updateHandle(ctx context.Context, h containerHandle, target time.Time, freeze bool) updateResult {
-	err := c.agents.SetTime(ctx, h.nodeIP, h.agentHandle, target, freeze)
+func (c *controller) updateHandle(ctx context.Context, h containerHandle, clk clock) updateResult {
+	err := c.agents.SetTime(ctx, h.nodeIP, h.agentHandle, clk.effectiveTime(), clk.frozen)
 	if err == nil {
 		c.met.setTimeTotal.WithLabelValues("success").Inc()
 		return updateResult{}
@@ -531,7 +667,7 @@ func (c *controller) updateHandle(ctx context.Context, h containerHandle, target
 	c.log.Info("re-injecting container after agent restart",
 		"handle", shortID(h.agentHandle),
 		"container_id", h.containerID)
-	newHandle, injErr := c.agents.Inject(ctx, h.nodeIP, h.containerID, target, freeze)
+	newHandle, injErr := c.agents.Inject(ctx, h.nodeIP, h.containerID, clk.effectiveTime(), clk.frozen)
 	if injErr != nil {
 		c.log.Warn("re-inject failed", "container_id", h.containerID, "err", injErr)
 		c.met.injectTotal.WithLabelValues("error").Inc()
@@ -555,11 +691,11 @@ func (c *controller) updateTimeshift(ctx context.Context, id string, target time
 	}
 	s.op.Lock()
 	defer s.op.Unlock()
-	return c.updateLocked(ctx, s, target, freeze)
+	return c.updateLocked(ctx, s, newClock(target, freeze))
 }
 
 // updateLocked is updateTimeshift for a caller that already holds s.op.
-func (c *controller) updateLocked(ctx context.Context, s *timeshift, target time.Time, freeze bool) (*timeshift, error) {
+func (c *controller) updateLocked(ctx context.Context, s *timeshift, clk clock) (*timeshift, error) {
 	// The timeshift may have been deleted while we waited for its lock.
 	if !c.registered(s) {
 		return nil, &notFoundError{fmt.Sprintf("timeshift %q not found", s.id)}
@@ -567,13 +703,17 @@ func (c *controller) updateLocked(ctx context.Context, s *timeshift, target time
 
 	// Snapshot handles so gRPC calls happen outside the lock.
 	c.mu.RLock()
+	ending := s.ending
 	handles := make([]containerHandle, len(s.handles))
 	copy(handles, s.handles)
 	c.mu.RUnlock()
+	if ending {
+		return nil, &endingError{s.describe()}
+	}
 
 	results := make([]updateResult, len(handles))
 	c.parallel(len(handles), func(i int) {
-		results[i] = c.updateHandle(ctx, handles[i], target, freeze)
+		results[i] = c.updateHandle(ctx, handles[i], clk)
 	})
 
 	var failures []string
@@ -586,7 +726,6 @@ func (c *controller) updateLocked(ctx context.Context, s *timeshift, target time
 		return nil, &updateFailedError{failures: failures}
 	}
 
-	now := time.Now()
 	c.mu.Lock()
 	// Apply re-injected handle IDs. The op lock keeps the handle list unchanged
 	// since the snapshot, so the indexes still line up.
@@ -595,14 +734,7 @@ func (c *controller) updateLocked(ctx context.Context, s *timeshift, target time
 			s.handles[i].agentHandle = r.newHandle
 		}
 	}
-	if freeze {
-		s.frozenAt = target
-		s.offset = 0
-	} else {
-		s.offset = target.Sub(now)
-		s.frozenAt = time.Time{}
-	}
-	s.frozen = freeze
+	s.setClock(clk)
 	snapshot := s.clone()
 	snapshot.warnings = failures
 	c.mu.Unlock()
@@ -626,15 +758,22 @@ func (c *controller) advanceTimeshift(ctx context.Context, id string, delta time
 	defer s.op.Unlock()
 
 	c.mu.RLock()
-	frozen := s.frozen
-	var target time.Time
-	if frozen {
-		target = s.frozenAt.Add(delta)
-	} else {
-		target = time.Now().Add(s.offset + delta)
-	}
+	clk := s.clock()
 	c.mu.RUnlock()
-	return c.updateLocked(ctx, s, target, freeze || frozen)
+
+	target := clk.effectiveTime().Add(delta)
+	if freeze || clk.frozen {
+		// The store and the API write the time as RFC 3339, which has four-digit years.
+		if y := target.Year(); y < 0 || y > 9999 {
+			return nil, &invalidError{"the shifted time is outside the years 0 to 9999"}
+		}
+		return c.updateLocked(ctx, s, newClock(target, true))
+	}
+	if !shiftInRange(target) {
+		return nil, &invalidError{outOfRangeMsg}
+	}
+	clk.offset += delta
+	return c.updateLocked(ctx, s, clk)
 }
 
 // releaseError is returned when a delete could not reset every container. The
@@ -665,22 +804,7 @@ func (c *controller) deleteTimeshift(ctx context.Context, id string) error {
 		return &notFoundError{fmt.Sprintf("timeshift %q not found", id)}
 	}
 
-	c.mu.RLock()
-	handles := append([]containerHandle(nil), s.handles...)
-	c.mu.RUnlock()
-
-	failed := c.releaseHandles(ctx, s.namespace, handles)
-
-	c.mu.Lock()
-	if len(failed) == 0 {
-		delete(c.timeshifts, s.id)
-	} else {
-		s.handles = failedHandles(failed)
-		s.resetFailures++
-	}
-	c.mu.Unlock()
-	c.persist(ctx)
-
+	_, failed := c.end(ctx, s)
 	if len(failed) > 0 {
 		failures := make([]string, len(failed))
 		for i, f := range failed {
@@ -688,9 +812,39 @@ func (c *controller) deleteTimeshift(ctx context.Context, id string) error {
 		}
 		return &releaseError{remaining: len(failed), failures: failures}
 	}
-	c.met.timeshiftsActive.Dec()
 	c.log.Info("deleted timeshift", "timeshift_id", shortID(s.id), "timeshift_name", s.name)
 	return nil
+}
+
+// end puts the containers of s back on the real clock, for a delete or an expiry,
+// and removes it from the registry. The containers that could not be reset are
+// returned, and s then stays registered holding just those, marked as ending. before
+// is s as it was. The caller holds s.op and has checked that s is registered.
+func (c *controller) end(ctx context.Context, s *timeshift) (before *timeshift, failed []failedRelease) {
+	c.mu.Lock()
+	s.ending = true
+	before = s.clone()
+	var lost []containerHandle
+	for _, h := range s.lost {
+		lost = append(lost, h)
+	}
+	s.lost = nil
+	c.mu.Unlock()
+
+	failed = c.releaseHandles(ctx, before.namespace, before.handles)
+	c.undoLost(ctx, lost)
+
+	c.mu.Lock()
+	if len(failed) == 0 {
+		delete(c.timeshifts, s.id)
+		c.met.timeshiftsActive.Dec()
+	} else {
+		s.handles = failedHandles(failed)
+		s.resetFailures++
+	}
+	c.mu.Unlock()
+	c.persist(ctx)
+	return before, failed
 }
 
 // failedRelease is a container that could not be reset, and why.
@@ -784,9 +938,10 @@ func (c *controller) gone(ctx context.Context, ns string, h containerHandle) boo
 }
 
 // startSweeper starts a goroutine that resets and removes expired timeshifts on
-// each tick of sweepInterval. The goroutine exits when ctx is cancelled.
+// each tick of sweepInterval, and saves the registry if the last attempt to do so
+// failed. The goroutine exits when ctx is cancelled, but finishes what it is doing.
 func (c *controller) startSweeper(ctx context.Context, sweepInterval time.Duration) {
-	go func() {
+	c.background.Go(func() {
 		ticker := time.NewTicker(sweepInterval)
 		defer ticker.Stop()
 		for {
@@ -795,9 +950,24 @@ func (c *controller) startSweeper(ctx context.Context, sweepInterval time.Durati
 				return
 			case <-ticker.C:
 				c.sweepExpired(ctx)
+				if c.unsaved.Load() {
+					c.persist(ctx)
+				}
 			}
 		}
-	}()
+	})
+}
+
+// waitBackground waits until the sweeper and the pod workers have stopped, which
+// they do once their context is cancelled, or until ctx ends.
+func (c *controller) waitBackground(ctx context.Context) {
+	done := make(chan struct{})
+	go func() { c.background.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		c.log.Warn("stopping before the sweeper and the pod watcher have finished")
+	}
 }
 
 // sweepExpired resets and removes every timeshift whose TTL has passed. The TTL
@@ -810,18 +980,22 @@ func (c *controller) sweepExpired(ctx context.Context) {
 	c.mu.RLock()
 	var expired []*timeshift
 	for _, s := range c.timeshifts {
-		if !s.expiresAt.IsZero() && now.After(s.expiresAt) {
+		if s.expired(now) {
 			expired = append(expired, s)
 		}
 	}
 	c.mu.RUnlock()
 
 	for _, s := range expired {
+		if ctx.Err() != nil {
+			return
+		}
 		// An update or delete is already working on it; the next sweep will see it.
 		if !s.op.TryLock() {
 			continue
 		}
-		c.expire(ctx, s, now)
+		// Once begun it is finished, even if the controller is told to stop.
+		c.expire(context.WithoutCancel(ctx), s, now)
 		s.op.Unlock()
 	}
 }
@@ -831,24 +1005,9 @@ func (c *controller) expire(ctx context.Context, s *timeshift, now time.Time) {
 	if !c.registered(s) {
 		return
 	}
-	c.mu.RLock()
-	snapshot := s.clone()
-	c.mu.RUnlock()
-
-	failed := c.releaseHandles(ctx, snapshot.namespace, snapshot.handles)
-
-	c.mu.Lock()
-	if len(failed) == 0 {
-		delete(c.timeshifts, s.id)
-	} else {
-		s.handles = failedHandles(failed)
-		s.resetFailures++
-	}
-	attempts := s.resetFailures
-	c.mu.Unlock()
-	c.persist(ctx)
-
+	snapshot, failed := c.end(ctx, s)
 	if len(failed) > 0 {
+		attempts := snapshot.resetFailures + 1
 		c.log.Warn("expired timeshift could not be fully reset; will retry",
 			"timeshift_id", shortID(s.id), "timeshift_name", s.name, "containers_still_faked", len(failed), "attempt", attempts)
 		if attempts <= maxResetFailureEvents {
@@ -862,7 +1021,6 @@ func (c *controller) expire(ctx context.Context, s *timeshift, now time.Time) {
 		"timeshift_name", s.name,
 		"overdue", now.Sub(snapshot.expiresAt).Round(time.Millisecond).String())
 	c.met.sweepExpiredTotal.Inc()
-	c.met.timeshiftsActive.Dec()
 	c.postExpiryEvents(snapshot)
 }
 
@@ -912,6 +1070,18 @@ func (c *controller) postResetFailedEvents(s *timeshift, failed []failedRelease)
 type notFoundError struct{ msg string }
 
 func (e *notFoundError) Error() string { return e.msg }
+
+// invalidError means that what the request asks for cannot be done.
+type invalidError struct{ msg string }
+
+func (e *invalidError) Error() string { return e.msg }
+
+// endingError is returned for an update of a timeshift that is being removed.
+type endingError struct{ timeshift string }
+
+func (e *endingError) Error() string {
+	return fmt.Sprintf("timeshift %s is being removed, but some containers could not be reset to real time yet; delete it again to retry", e.timeshift)
+}
 
 // conflictError is returned by createTimeshift when one or more of the
 // resolved containers is already tracked by an active timeshift.
@@ -1022,6 +1192,19 @@ func isAgentNotFound(err error) bool {
 		if s, ok := grpcstatus.FromError(e); ok {
 			return s.Code() == codes.NotFound
 		}
+	}
+	return false
+}
+
+// outcomeUnknown reports whether err leaves open if the agent did what it was asked:
+// the call was cancelled, ran out of time, or lost its connection.
+func outcomeUnknown(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	switch grpcstatus.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+		return true
 	}
 	return false
 }

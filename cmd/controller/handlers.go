@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 func (c *controller) routes() *http.ServeMux {
@@ -107,6 +108,10 @@ func (c *controller) handleCreateTimeshift(w http.ResponseWriter, r *http.Reques
 	}
 	if req.LabelSelector == "" {
 		writeError(w, http.StatusBadRequest, "labelSelector is required")
+		return
+	}
+	if _, err := labels.Parse(req.LabelSelector); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid labelSelector: "+err.Error())
 		return
 	}
 	if req.Name != "" {
@@ -206,6 +211,15 @@ func (c *controller) handleUpdateTimeshift(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}
+		if isConflict(err) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		var invalid *invalidError
+		if errors.As(err, &invalid) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		// The controller worked; the agents did not take the change.
 		var uf *updateFailedError
 		if errors.As(err, &uf) {
@@ -289,6 +303,10 @@ func (c *controller) handleResolve(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "selector query parameter is required")
 		return
 	}
+	if _, err := labels.Parse(sel); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid selector: "+err.Error())
+		return
+	}
 
 	pods, err := c.k8s.CoreV1().Pods(ns).List(r.Context(), metav1.ListOptions{LabelSelector: sel})
 	if err != nil {
@@ -341,7 +359,8 @@ func isNotFound(err error) bool {
 func isConflict(err error) bool {
 	var ce *conflictError
 	var nt *nameTakenError
-	return errors.As(err, &ce) || errors.As(err, &nt)
+	var ee *endingError
+	return errors.As(err, &ce) || errors.As(err, &nt) || errors.As(err, &ee)
 }
 
 // maxShift bounds how far from now an advancing timeshift may be. The registry

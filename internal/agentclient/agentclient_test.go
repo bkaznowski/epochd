@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -327,5 +328,15 @@ func TestPoolRespectsTheCallersDeadline(t *testing.T) {
 	defer cancel()
 	if _, err := pool.Inject(ctx, nodeIP, "containerd://abc", time.Now(), false); err != nil {
 		t.Errorf("the pool's 20ms default overrode the caller's 5s deadline: %v", err)
+	}
+}
+
+// Without brackets round the address, gRPC reads the port as part of it.
+func TestPoolDialsAnIPv6Node(t *testing.T) {
+	pool := agentclient.NewPool("1") // nothing listens there: the error says what was dialled
+	defer pool.Close()
+	err := pool.Reset(t.Context(), "::1", "handle")
+	if err == nil || !strings.Contains(err.Error(), "[::1]:1:") {
+		t.Errorf("Reset = %v, want an attempt to reach [::1]:1", err)
 	}
 }
