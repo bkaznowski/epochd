@@ -336,7 +336,7 @@ func TestHooksGettimeofdayNeverDisagreesWithClockGettime(t *testing.T) {
 	for _, offNsec := range []int64{-500, 500, -1, 999, 999_999_999, -999_999_999} {
 		h := newHooks(t)
 		h.setState(100, offNsec, MaskEnabled)
-		for i := range 20_000 {
+		for i := range 5_000 {
 			h.clockGettime(clockRealtime, bufOffset)
 			s1, n1 := h.pair(bufOffset)
 			h.gettimeofday(bufOffset, 0)

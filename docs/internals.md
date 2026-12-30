@@ -48,7 +48,7 @@ Inside the target process
     +8   int64   offsetNsec
     +16  uint64  enabledMask   1 = advancing, 3 = frozen
     +24  uint32  seq           even = stable, odd = being written
-    +28  uint32  _pad
+    +28  uint32  check         checksum of the first three
 ```
 
 What each stub does on an advancing clock:
@@ -56,7 +56,7 @@ What each stub does on an advancing clock:
 | Stub | Real time from | Then |
 |------|----------------|------|
 | `clock_gettime` | the same system call | adds the offsets if the clock is `CLOCK_REALTIME` or `CLOCK_REALTIME_COARSE`, and normalises `tv_nsec` |
-| `gettimeofday` | the same system call | does the same in microseconds |
+| `gettimeofday` | `clock_gettime(CLOCK_REALTIME)`, so that both agree to the microsecond | adds the offsets and cuts the result down to microseconds |
 | `time` | `clock_gettime(CLOCK_REALTIME)`, as `time()` would drop the fraction of the second | adds the offsets and returns the seconds |
 
 All three stubs live in one allocated page and share one state struct, so a single
@@ -70,13 +70,13 @@ to the second.
    `/proc/<pid>/mem`, parse with `debug/elf`, resolve the `clock_gettime`, `gettimeofday`,
    and `time` symbols → three absolute addresses (`internal/vdso.VDSOInfo`).
 
-2. **Remote mmap** — while the target is ptrace-stopped, temporarily overwrite three
+2. **Remote mmap** — while the target is ptrace-stopped, temporarily overwrite eight
    bytes at the `clock_gettime` entry (used as a scratch location; it isn't touched again
-   until step 4) with `0F 05 CC` (`syscall; int3`), set registers for
-   `mmap(hint, 4096, PROT_RWX, MAP_PRIVATE|MAP_ANON|MAP_FIXED_NOREPLACE, -1, 0)`,
+   until step 4) with `mov eax, SYS_mmap; syscall; int3`, set registers for
+   `mmap(addr, 4096, PROT_RWX, MAP_PRIVATE|MAP_ANON|MAP_FIXED_NOREPLACE, -1, 0)`,
    resume, wait for the `int3` SIGTRAP, read `RAX` for the new page address, restore
-   original bytes and registers. The hint is chosen by scanning `/proc/<pid>/maps` for
-   the nearest free page within ±2 GB of the vDSO entry (required for `JMP rel32` reach) —
+   original bytes and registers. The address is chosen by scanning `/proc/<pid>/maps` for
+   the lowest free page within ±2 GB of the vDSO entry (required for `JMP rel32` reach) —
    all three hooked functions live in the same few-KB vDSO mapping, so one page is in reach
    of all three.
 
@@ -108,7 +108,7 @@ The sequence is the same, with other instructions (`internal/inject/arch_arm64.g
 | Hooked functions | `clock_gettime`, `gettimeofday`, `time` | `clock_gettime`, `gettimeofday`; the vDSO has no `time` |
 | Jump over the entry | `JMP rel32`, 5 bytes | `b`, 4 bytes, usually in place of the second instruction |
 | Reach of the jump | ±2 GB | ±128 MB |
-| Remote system call | `syscall; int3` | `mov x0, x9; svc #0; brk #0` |
+| Remote system call | `mov eax, nr; syscall; int3` | `mov x0, x9; svc #0; brk #0` |
 | Trampoline code written with | `process_vm_writev` | `PTRACE_POKETEXT`, so that the kernel flushes the instruction cache |
 
 The first instruction usually stays, for two reasons. The vDSO can be mapped guarded, where
@@ -172,8 +172,8 @@ Key design choices:
   three in agreement to the second.
 - **Errors are the real errors.** A hook returns what the real vDSO function would: 0, or
   a negative errno such as `-EINVAL` for an unsupported clock or `-EFAULT` for a bad
-  pointer. Arguments the hooks do not use (such as `gettimeofday`'s timezone pointer) are
-  passed through to the kernel untouched.
+  pointer. `gettimeofday`'s timezone pointer is passed on to the kernel in every mode, as
+  only the kernel knows what belongs there.
 
 ### Building
 
@@ -220,7 +220,7 @@ ignore it — and will, when the address space near the vDSO is saturated (commo
 where ASLR places the vDSO near the top of userspace, leaving little room above it).
 
 `findNearbyGap` reads `/proc/<pid>/maps` while the tracee is ptrace-stopped (so the map is
-stable) and finds an unmapped page-aligned gap within that range of the vDSO entry. That
+stable) and finds the lowest unmapped page within that range of the vDSO entry. That
 address is then passed to `remoteMmap` with `MAP_FIXED_NOREPLACE`, which either lands
 exactly there or fails with `EEXIST` (no silent fall-back to a far address).
 
@@ -230,15 +230,18 @@ The target calls `mmap` on its own behalf so the resulting page is in its own ad
 space. The sequence:
 
 1. Save the tracee's registers and 8 bytes at `clock_gettime`.
-2. Overwrite those bytes with `syscall; int3` (`0F 05 CC`).
-3. Set `RIP = clock_gettime`, `RAX = SYS_mmap`, and argument registers.
+2. Overwrite those bytes with `mov eax, SYS_mmap; syscall; int3`
+   (`B8 <nr> 0F 05 CC`, 8 bytes).
+3. Set `RIP = clock_gettime` and the argument registers.
 4. `PTRACE_CONT` → wait for `SIGTRAP` from the `int3`.
 5. Read the result from `RAX`.
 6. Restore the original bytes and registers.
 
 The `clock_gettime` vDSO entry is used as the scratch location for this one-time mmap call
 because it is already known to be executable and reachable — `gettimeofday` and `time`
-aren't touched here. The final `JMP rel32` patches happen later, once per hooked function
+aren't touched here. The code loads the system call's number itself, because a process
+stopped at its `exec` is still inside that call: on the way out, the kernel stores the
+result of `exec` in `RAX`, over anything put there. The final `JMP rel32` patches happen later, once per hooked function
 (`clock_gettime`, `gettimeofday`, `time`), after the trampoline has been written.
 
 ### `writeState` / `SetTime` / `Freeze` — live updates with no ptrace
@@ -248,6 +251,23 @@ struct. The target does not need to be stopped. The word at +24 is a seqlock seq
 writer (`writeSeqlocked`) sets it odd, writes the three fields and their checksum, then
 sets it even, and each hook copies the fields only while it is even and unchanged, so a
 read can never combine two updates. `Handle.Generation` still counts writes, for observability.
+
+### Signals during an injection
+
+A signal can arrive for a thread that is being stopped, or that runs code for epochd. It must
+not get lost, and it must not run a handler then: the handler would return to where the
+thread was, which can be inside the bytes that are about to change. So the thread's signal
+mask is changed for that time with `PTRACE_SETSIGMASK`. The signal stays pending in the
+kernel, and is delivered as it was sent once the thread is let go.
+
+### `Uninstall`, and processes that something else has hooked
+
+`Uninstall` writes the original vDSO bytes back. Usually those are the bytes that the
+injection found. If it found a jump out of the vDSO, another version of epochd had hooked
+the process, and the bytes come from epochd's own vDSO instead, which is the same in every
+process. If epochd itself runs on a fake clock, that one is hooked too: it can then still
+change other processes' clocks, but `Uninstall` returns an error for a process that was
+already hooked.
 
 ### `Tracer` — OS-thread affinity for ptrace
 
