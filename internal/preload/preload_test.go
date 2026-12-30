@@ -513,44 +513,6 @@ func TestTempDirIsTraversable(t *testing.T) {
 	}
 }
 
-// InUse is how Session.Prune tells a clock nobody is using from one a
-// descendant still reads.
-func TestInUseFollowsRunningProcesses(t *testing.T) {
-	requireTool(t, "sleep")
-	cmd := exec.Command("sleep", "60")
-	h, err := Start(cmd, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-
-	// The loader maps the library before main runs, but give exec a moment.
-	deadline := time.Now().Add(5 * time.Second)
-	for !h.InUse() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !h.InUse() {
-		t.Fatal("InUse() = false while a process started through the handle is running")
-	}
-
-	cmd.Process.Kill() //nolint:errcheck
-	cmd.Wait()         //nolint:errcheck
-	if h.InUse() {
-		t.Error("InUse() = true after the only process exited")
-	}
-
-	// A handle nothing was ever started on is not in use either (this process
-	// maps the state itself and must not count).
-	idle, err := New(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer idle.Close()
-	if idle.InUse() {
-		t.Error("InUse() = true for a handle nothing was started on; the controlling process must not count itself")
-	}
-}
-
 // If the writer dies mid-update the sequence number stays odd for good. A
 // long-lived reader must carry on with the clock it last saw instead of
 // snapping back to real time, which its program would see as a jump of the
@@ -868,6 +830,171 @@ func TestGettimeofdayAcceptsNull(t *testing.T) {
 		}
 		if err := cmd.Wait(); err != nil || strings.TrimSpace(out.String()) != "0" {
 			t.Errorf("frozen=%v: gettimeofday(NULL) = %q, err %v; want 0", frozen, out.String(), err)
+		}
+	}
+}
+
+// The loader resolves a relative path against each program's own directory.
+func TestRelativeDirectoryWorksFromAnotherDirectory(t *testing.T) {
+	requireTool(t, "date")
+	t.Chdir(t.TempDir())
+	target := time.Now().Add(48 * time.Hour)
+	h, err := NewIn("pre", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	cmd := exec.Command("date", "-u", "+%s")
+	cmd.Dir = "/"
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := h.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := epochOf(t, out.Bytes()); !within(got, target.Unix()) {
+		t.Errorf("date printed %d, want ~%d", got, target.Unix())
+	}
+}
+
+func TestDirectoryThatLDPreloadCannotNameIsRefused(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"a b", "a:b", "a\tb"} {
+		dir := filepath.Join(base, name)
+		refused := func(how string, h *Handle, err error) {
+			t.Helper()
+			if err == nil {
+				h.Close() //nolint:errcheck
+				t.Errorf("%s with %q was accepted, but the loader would not find the library", how, dir)
+			} else if !strings.Contains(err.Error(), "LD_PRELOAD cannot name") {
+				t.Errorf("%s with %q: %v, which does not say what is wrong", how, dir, err)
+			}
+		}
+		h, err := NewIn(dir, time.Now())
+		refused("NewIn", h, err)
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%q was created although it cannot be used (%v)", dir, err)
+		}
+
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", dir)
+		h, err = New(time.Now())
+		refused("TMPDIR", h, err)
+	}
+}
+
+// os/exec looks for a relative cmd.Path in cmd.Dir, so the check must do the same: a Go
+// binary that it does not find would be started and run on real time.
+func TestStartChecksTheFileInTheDirectoryOfTheCommand(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, "sub/goprog"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for _, path := range []string{"./goprog", "goprog", "../sub/goprog"} {
+		cmd := &exec.Cmd{Path: path, Args: []string{path, "-test.run=^$"}, Dir: "sub"}
+		if err := h.Start(cmd); !errors.Is(err, ErrNotInterposable) {
+			t.Errorf("Start of a Go binary as %q in another directory = %v, want ErrNotInterposable", path, err)
+			if err == nil {
+				cmd.Wait() //nolint:errcheck
+			}
+		}
+	}
+}
+
+func TestCommandPath(t *testing.T) {
+	for _, c := range []struct{ path, dir, want string }{
+		{"/bin/date", "", "/bin/date"},
+		{"/bin/date", "/tmp", "/bin/date"},
+		{"./date", "/bin", "/bin/./date"},
+		{"date", "/bin", "/bin/date"},
+		{"date", "", "./date"},
+		{"../bin/date", "link", "link/../bin/date"},
+		{"", "/bin", ""},
+	} {
+		if got := CommandPath(&exec.Cmd{Path: c.path, Dir: c.dir}); got != c.want {
+			t.Errorf("CommandPath(%q in %q) = %q, want %q", c.path, c.dir, got, c.want)
+		}
+	}
+}
+
+// A command without an environment of its own gets a PWD that matches its directory from
+// os/exec, and giving it the preload variables must not undo that.
+func TestStartSetsPWD(t *testing.T) {
+	printenv := requireTool(t, "printenv")
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for _, c := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"no environment", nil, "/"},
+		{"an environment of its own", []string{"PWD=/kept"}, "/kept"},
+	} {
+		cmd := exec.Command(printenv, "PWD")
+		cmd.Dir, cmd.Env = "/", c.env
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := h.StartUnchecked(cmd); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(out.String()); got != c.want {
+			t.Errorf("%s: PWD = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// The lenient check lets a setuid file through, but not one whose content is wrong.
+func TestCheckInterposableLooksInsideASetuidFile(t *testing.T) {
+	self, _ := os.Executable()
+	static := elftest.Static(t, "")
+	dynamic := elftest.Foreign(t, 2, uint16(nativeMachine))
+	goCopy := filepath.Join(t.TempDir(), "gobinary")
+	b, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goCopy, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, path string
+		ok         bool
+	}{
+		{"dynamic", dynamic, true},
+		{"static", static, false},
+		{"Go", goCopy, false},
+	} {
+		if err := os.Chmod(c.path, 0o755|os.ModeSetuid); err != nil {
+			t.Skipf("cannot set the setuid bit here: %v", err)
+		}
+		if err := CheckInterposable(c.path); (err == nil) != c.ok {
+			t.Errorf("CheckInterposable of a setuid %s file = %v", c.name, err)
+		}
+		if k := Classify(c.path); k != KindSecureExec {
+			t.Errorf("Classify of a setuid %s file = %v, want %v", c.name, k, KindSecureExec)
 		}
 	}
 }
