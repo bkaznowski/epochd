@@ -391,12 +391,29 @@ func TestUnknownCommand(t *testing.T) {
 	mustFail(t, []string{"frobnicate"}, "unknown command")
 }
 
+// A stray word ends the flags, so what comes after it would be ignored.
+func TestCommandsRefuseStrayArguments(t *testing.T) {
+	_, url := startFake(t)
+	for _, args := range [][]string{
+		{"create", "--url=" + url, "--namespace=default", "--selector=app=web", "--time=2030-01-01T00:00:00Z", "stray", "--ttl=1h"},
+		{"list", "stray", "--url=" + url},
+		{"list", "--url=" + url, "stray"},
+		{"resolve", "--url=" + url, "--namespace=default", "--selector=app=web", "stray"},
+		{"get", "--url=" + url, "abc1234", "stray"},
+	} {
+		mustFail(t, args, `unexpected argument "stray"`)
+	}
+}
+
 func TestHelpShowsUsage(t *testing.T) {
 	out, _ := capture(func() {
 		if err := run([]string{"help"}); err != nil {
 			t.Fatalf("help: %v", err)
 		}
 	})
+	if !strings.Contains(out, "update   <id|name> --time=RFC3339 [--freeze]") {
+		t.Errorf("help does not say that update can freeze: %q", out)
+	}
 	if !strings.Contains(out, "create") || !strings.Contains(out, "status") {
 		t.Errorf("help output missing subcommands: %q", out)
 	}
