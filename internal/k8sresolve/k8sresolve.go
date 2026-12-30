@@ -49,47 +49,75 @@ func LookupPID(containerID string) (int, error) {
 // a process started later can carry a lower number than the init that spawned
 // it. Processes whose start time cannot be read sort last, by pid.
 //
+// A process that has exited but has not been waited for (a zombie) is left out: it
+// has no memory left, so there is no clock to change. A container with nothing else
+// counts as gone.
+//
 // The agent must run with hostPID: true so that /proc exposes all node
 // processes, not just those in its own PID namespace.
 func LookupPIDs(containerID string) ([]int, error) {
-	id := stripRuntimePrefix(containerID)
-	if len(id) < 8 {
-		return nil, fmt.Errorf("k8sresolve: container ID too short: %q", containerID)
+	if _, err := idPrefix(containerID); err != nil {
+		return nil, err
 	}
-
-	// Use a 20-char prefix as the discriminator — long enough to be unique,
-	// short enough that truncated IDs from older k8s versions still match.
-	prefix := id
-	if len(prefix) > 20 {
-		prefix = prefix[:20]
+	procs, err := Scan()
+	if err != nil {
+		return nil, err
 	}
+	return procs.PIDs(containerID)
+}
 
+// Processes is what one pass over /proc found: every process on the node, with its
+// cgroup. Looking up several containers in it costs one pass and not one for each.
+type Processes struct {
+	cgroups map[int]string
+}
+
+// Scan reads which cgroup every process on the node is in.
+func Scan() (*Processes, error) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, fmt.Errorf("k8sresolve: ReadDir %s: %w", procRoot, err)
 	}
-
-	type proc struct {
-		pid   int
-		start uint64
-	}
-	var procs []proc
+	p := &Processes{cgroups: make(map[int]string, len(entries))}
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 1 {
 			continue // skip non-PID entries and PID 1 (the node's init)
 		}
-		cgroup, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "cgroup"))
+		cgroup, err := readCgroup(pid)
 		if err != nil {
 			continue // process may have exited between ReadDir and ReadFile
 		}
-		if strings.Contains(string(cgroup), prefix) {
-			procs = append(procs, proc{pid, startTime(pid)})
+		p.cgroups[pid] = cgroup
+	}
+	return p, nil
+}
+
+// PIDs is LookupPIDs, but looks in what the scan found. A process listed can have
+// exited since, and its pid can have been reused: see Contains.
+func (p *Processes) PIDs(containerID string) ([]int, error) {
+	prefix, err := idPrefix(containerID)
+	if err != nil {
+		return nil, err
+	}
+	type proc struct {
+		pid   int
+		start uint64
+	}
+	var procs []proc
+	for pid, cgroup := range p.cgroups {
+		if !strings.Contains(cgroup, prefix) {
+			continue
 		}
+		st := readStat(pid)
+		if st.exited() {
+			continue
+		}
+		procs = append(procs, proc{pid, st.start})
 	}
 
 	if len(procs) == 0 {
-		return nil, fmt.Errorf("k8sresolve: no process found for container %s", displayID(id))
+		return nil, fmt.Errorf("k8sresolve: no process found for container %s", displayID(stripRuntimePrefix(containerID)))
 	}
 
 	sort.Slice(procs, func(i, j int) bool {
@@ -105,12 +133,53 @@ func LookupPIDs(containerID string) ([]int, error) {
 	return pids, nil
 }
 
-// startTime returns the process's start time in clock ticks since boot (field 22
-// of /proc/<pid>/stat), or MaxUint64 if it cannot be read.
-func startTime(pid int) uint64 {
+// Contains reports whether pid is, at this moment, a running process of the container.
+// It reads that one process only, so it is the cheap way to check, just before acting on
+// a pid found earlier, that it has not been reused by a process of someone else.
+func Contains(containerID string, pid int) bool {
+	prefix, err := idPrefix(containerID)
+	if err != nil {
+		return false
+	}
+	cgroup, err := readCgroup(pid)
+	return err == nil && strings.Contains(cgroup, prefix) && !readStat(pid).exited()
+}
+
+// idPrefix returns the part of a container ID that is looked for in the cgroups: 20
+// characters, long enough to be unique, short enough that truncated IDs from older k8s
+// versions still match.
+func idPrefix(containerID string) (string, error) {
+	id := stripRuntimePrefix(containerID)
+	if len(id) < 8 {
+		return "", fmt.Errorf("k8sresolve: container ID too short: %q", containerID)
+	}
+	if len(id) > 20 {
+		id = id[:20]
+	}
+	return id, nil
+}
+
+func readCgroup(pid int) (string, error) {
+	b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
+	return string(b), err
+}
+
+// procStat is what is used of /proc/<pid>/stat.
+type procStat struct {
+	state string // field 3, a letter; empty if it cannot be read
+	start uint64 // field 22, in clock ticks since boot; MaxUint64 if it cannot be read
+}
+
+// exited reports whether the process is a zombie or dead.
+func (s procStat) exited() bool {
+	return s.state == "Z" || s.state == "X" || s.state == "x"
+}
+
+func readStat(pid int) procStat {
+	st := procStat{start: math.MaxUint64}
 	b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
 	if err != nil {
-		return math.MaxUint64
+		return st
 	}
 	// The command name is parenthesised and may itself contain spaces and
 	// parentheses, so count fields from after the last ')'. What follows starts
@@ -118,18 +187,20 @@ func startTime(pid int) uint64 {
 	s := string(b)
 	i := strings.LastIndexByte(s, ')')
 	if i < 0 {
-		return math.MaxUint64
+		return st
 	}
 	fields := strings.Fields(s[i+1:])
+	if len(fields) > 0 {
+		st.state = fields[0]
+	}
 	const startIdx = 22 - 3
 	if len(fields) <= startIdx {
-		return math.MaxUint64
+		return st
 	}
-	v, err := strconv.ParseUint(fields[startIdx], 10, 64)
-	if err != nil {
-		return math.MaxUint64
+	if v, err := strconv.ParseUint(fields[startIdx], 10, 64); err == nil {
+		st.start = v
 	}
-	return v
+	return st
 }
 
 // stripRuntimePrefix removes a "<runtime>://" prefix if present.

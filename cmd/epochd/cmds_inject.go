@@ -17,7 +17,7 @@ func cmdInject(args []string) error {
 	timeStr := fs.String("time", "", "fake time in RFC3339, e.g. 2030-01-01T00:00:00Z (required)")
 	freeze := fs.Bool("freeze", false, "freeze clock at --time (clock does not advance)")
 	debug := fs.Bool("debug", false, debugUsage)
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *pid == 0 {
@@ -58,7 +58,7 @@ func cmdReset(args []string) error {
 	fs.SetOutput(stderr)
 	pid := fs.Int("pid", 0, "target process `PID` (required)")
 	debug := fs.Bool("debug", false, debugUsage)
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *pid == 0 {

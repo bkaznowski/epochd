@@ -135,11 +135,6 @@ jobs:
           name: coverage-faketime
           path: pkg/faketime/coverage-faketime.out
 
-  # pkg/faketime has a hand-written stub for every platform but Linux on amd64 and
-  # arm64, so that code which builds on this runner also builds on a developer's Mac.
-  # Vetting it for those targets (and the API parity test, which runs in the
-  # pkg/faketime tests) is what keeps that true.
-
       - name: Save the Go cache
         if: success() && github.ref == 'refs/heads/main' && steps.gocache.outputs.hit != 'true'
         uses: ./.github/actions/go-cache
@@ -147,6 +142,10 @@ jobs:
           name: test-faketime
           mode: save
 
+  # pkg/faketime has a hand-written stub for every platform but Linux on amd64 and
+  # arm64, so that code which builds on this runner also builds on a developer's Mac.
+  # Vetting it for those targets (and the API parity test, which runs in the
+  # pkg/faketime tests) is what keeps that true.
   vet-platforms:
     name: Vet pkg/faketime for other platforms
     runs-on: ubuntu-latest

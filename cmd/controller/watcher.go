@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
@@ -95,15 +96,17 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 	cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced)
 
 	for i := 0; i < podWorkers; i++ {
-		go func() {
+		c.background.Go(func() {
 			for {
 				key, ok := queue.next()
-				if !ok {
+				if !ok || ctx.Err() != nil {
 					return
 				}
-				c.processPodKey(ctx, podInformer.GetStore(), key)
+				// Once begun a pod is finished, even if the controller is told to stop:
+				// a call cut short may leave a container on a clock nobody recorded.
+				c.processPodKey(context.WithoutCancel(ctx), podInformer.GetStore(), key)
 			}
-		}()
+		})
 	}
 	go func() {
 		<-ctx.Done()
@@ -149,20 +152,15 @@ func (c *controller) handlePodEvent(ctx context.Context, pod *corev1.Pod) {
 }
 
 // matchingTimeshifts returns the registered timeshifts whose namespace and
-// selector match pod and that do not already cover every running container in it.
+// selector match pod and that do not already cover every running container in it,
+// oldest first: if two match, that one gets the pod. Those that are ending or past
+// their TTL are left out, or they would put back on their clock what was just reset.
 func (c *controller) matchingTimeshifts(pod *corev1.Pod) []*timeshift {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var matched []*timeshift
 	for _, s := range c.timeshifts {
-		if s.namespace != pod.Namespace {
-			continue
-		}
-		sel, err := labels.Parse(s.labelSelector)
-		if err != nil {
-			continue
-		}
-		if !sel.Matches(labels.Set(pod.Labels)) {
+		if s.over() || !s.matches(pod) {
 			continue
 		}
 		// Skip if we already have a handle for every running container in this pod
@@ -172,16 +170,47 @@ func (c *controller) matchingTimeshifts(pod *corev1.Pod) []*timeshift {
 		}
 		matched = append(matched, s)
 	}
+	sort.Slice(matched, func(i, j int) bool { return matched[i].createdAt.Before(matched[j].createdAt) })
 	return matched
+}
+
+// matches reports whether pod is in the namespace of s and has the labels it selects.
+func (s *timeshift) matches(pod *corev1.Pod) bool {
+	if s.namespace != pod.Namespace {
+		return false
+	}
+	sel, err := labels.Parse(s.labelSelector)
+	return err == nil && sel.Matches(labels.Set(pod.Labels))
+}
+
+// takenLocked reports whether a container of pod belongs to a timeshift other than
+// s, or to a request in progress. A handle for an earlier run of the container counts
+// only if its timeshift will want this run too. c.mu must be held.
+func (c *controller) takenLocked(s *timeshift, pod *corev1.Pod, cs corev1.ContainerStatus) bool {
+	if c.reserved[containerKey(pod.Namespace, pod.Name, cs.Name)] {
+		return true
+	}
+	for _, other := range c.timeshifts {
+		if other == s || other.namespace != pod.Namespace {
+			continue
+		}
+		for _, h := range other.handles {
+			if h.pod == pod.Name && h.container == cs.Name &&
+				(h.containerID == cs.ContainerID || (!other.over() && other.matches(pod))) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // adoptPod injects the containers of pod that s does not cover yet, and replaces
 // the handles of any container that restarted. The caller holds s.op.
 func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod) {
-	c.mu.RLock()
-	if c.timeshifts[s.id] != s {
-		c.mu.RUnlock()
-		return // deleted while we waited for its lock
+	c.mu.Lock()
+	if c.timeshifts[s.id] != s || s.over() {
+		c.mu.Unlock()
+		return // deleted, or expired, while we waited for its lock
 	}
 	known := make(map[string]bool)
 	for _, h := range s.handles {
@@ -189,25 +218,32 @@ func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod
 			known[h.containerID] = true
 		}
 	}
-	target := s.effectiveTime()
-	frozen := s.frozen
-	c.mu.RUnlock()
+	clk := s.clock()
 
 	// Only the containers that need it: re-injecting one that is already faked
-	// would waste a ptrace attach for nothing.
+	// would waste a ptrace attach for nothing. They are claimed while they are
+	// injected, as a create does, so that no container ends up in two timeshifts.
 	var tasks []injectTask
+	var claimed []string
 	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.State.Running != nil && cs.ContainerID != "" && !known[cs.ContainerID] {
-			tasks = append(tasks, injectTask{pod: pod, status: cs})
+		if cs.State.Running == nil || cs.ContainerID == "" || known[cs.ContainerID] {
+			continue
 		}
+		if c.takenLocked(s, pod, cs) {
+			c.log.Debug("pod watcher left a container to the timeshift that has it",
+				"pod", pod.Namespace+"/"+pod.Name, "container", cs.Name, "timeshift_id", shortID(s.id))
+			continue
+		}
+		key := containerKey(pod.Namespace, pod.Name, cs.Name)
+		c.reserved[key] = true
+		claimed = append(claimed, key)
+		tasks = append(tasks, injectTask{pod: pod, status: cs})
 	}
+	c.mu.Unlock()
 	if len(tasks) == 0 {
 		return
 	}
-	newHandles, _ := c.injectContainers(ctx, tasks, target, frozen)
-	if len(newHandles) == 0 {
-		return
-	}
+	newHandles, lost, _ := c.injectContainers(ctx, tasks, clk)
 
 	replaced := make(map[string]bool, len(newHandles))
 	for _, h := range newHandles {
@@ -217,6 +253,10 @@ func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod
 	// Build a new slice rather than filtering in place: readers that hold the old
 	// one must not see it rewritten under them.
 	c.mu.Lock()
+	for _, key := range claimed {
+		delete(c.reserved, key)
+	}
+	s.recordInjections(newHandles, lost)
 	kept := make([]containerHandle, 0, len(s.handles)+len(newHandles))
 	var stale []containerHandle
 	for _, h := range s.handles {
@@ -228,6 +268,9 @@ func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod
 	}
 	s.handles = append(kept, newHandles...)
 	c.mu.Unlock()
+	if len(newHandles) == 0 {
+		return
+	}
 	c.persist(ctx)
 
 	for _, h := range stale {

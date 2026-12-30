@@ -23,6 +23,10 @@ func TestMain(m *testing.M) {
 	case "without Run":
 		makeChildClock()
 		os.Exit(m.Run())
+	case "result ignored":
+		defer fmt.Println("cleaned up")
+		Run(m)
+		return
 	case "New before Run": // the clock must still find the limit that Run sets
 		makeChildClock()
 	}
@@ -81,6 +85,33 @@ func TestMaxWorkersFromEnvironment(t *testing.T) {
 				t.Errorf("want %s:\n%s", test.want, out)
 			}
 		})
+	}
+}
+
+// Go ends with success if TestMain returns before any test has run.
+func TestBadMaxWorkersFailsWhateverTestMainDoes(t *testing.T) {
+	t.Setenv(maxWorkersEnv, "0")
+	out, ok := child(t, "result ignored", "TestChildMany")
+	if ok || !strings.Contains(out, "cleaned up") || !strings.Contains(out, `EPOCHD_MAX_WORKERS is "0"`) {
+		t.Errorf("succeeded: %t\n%s", ok, out)
+	}
+}
+
+// go test does not show the log of a test that is still running at the timeout.
+func TestStallIsShownWhenTheRunTimesOut(t *testing.T) {
+	t.Parallel()
+	out, ok := child(t, "New before Run", "TestChildStuck", "-test.v=false", "-test.timeout=5s")
+	if ok || !strings.Contains(out, "test timed out") ||
+		strings.Count(out, "waited 200ms for TestChildStuck/holder, still running") != 1 {
+		t.Error(out)
+	}
+}
+
+func TestChildStuck(t *testing.T) {
+	onlyInChild(t)
+	t.Run("holder", func(t *testing.T) { childClock.Parallel(t); select {} })
+	for i := range 3 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) { childClock.Parallel(t).Advance(day) })
 	}
 }
 

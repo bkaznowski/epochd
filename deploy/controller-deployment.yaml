@@ -25,6 +25,9 @@ spec:
     spec:
       serviceAccountName: epochd-controller
       securityContext:
+        # The image names the user. It is not set here as well, so that a cluster which
+        # assigns each namespace its own range of users (OpenShift) can.
+        runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       volumes:

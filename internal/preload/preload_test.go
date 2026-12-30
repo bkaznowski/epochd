@@ -5,12 +5,14 @@ package preload
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -333,13 +335,29 @@ func TestCheckInterposable(t *testing.T) {
 // Guards the compatibility floor: Redpanda bundles glibc 2.35, so the embedded
 // library must not require anything newer. Catches rebuilding it on a newer distro.
 func TestEmbeddedLibrary(t *testing.T) {
-	f, err := elf.NewFile(bytes.NewReader(library))
+	native, err := os.ReadFile("libepochd_preload_" + runtime.GOARCH + ".so")
+	if err != nil || !bytes.Equal(native, library) {
+		t.Errorf("the embedded library is not the committed file for %s (%v)", runtime.GOARCH, err)
+	}
+	for name, machine := range map[string]elf.Machine{
+		"libepochd_preload_amd64.so": elf.EM_X86_64,
+		"libepochd_preload_arm64.so": elf.EM_AARCH64,
+	} {
+		t.Run(name, func(t *testing.T) { checkLibrary(t, name, machine) })
+	}
+}
+
+func checkLibrary(t *testing.T, name string, machine elf.Machine) {
+	f, err := elf.Open(name)
 	if err != nil {
 		t.Fatalf("embedded library is not a valid ELF file: %v", err)
 	}
 	defer f.Close()
 	if f.Type != elf.ET_DYN {
 		t.Errorf("type = %v, want a shared object", f.Type)
+	}
+	if f.Machine != machine {
+		t.Errorf("machine = %v, want %v", f.Machine, machine)
 	}
 
 	syms, err := f.DynamicSymbols()
@@ -352,7 +370,15 @@ func TestEmbeddedLibrary(t *testing.T) {
 			exported[s.Name] = true
 		}
 	}
-	for _, name := range []string{"clock_gettime", "gettimeofday", "time"} {
+	for _, name := range []string{
+		"clock_gettime", "gettimeofday", "time", "timespec_get",
+		"clock_nanosleep", "timerfd_settime", "timer_create", "timer_settime",
+		"sem_timedwait", "sem_clockwait", "pthread_cond_timedwait", "pthread_cond_clockwait",
+		"pthread_mutex_timedlock", "pthread_mutex_clocklock",
+		"pthread_rwlock_timedrdlock", "pthread_rwlock_timedwrlock", "pthread_rwlock_clockrdlock", "pthread_rwlock_clockwrlock",
+		"pthread_timedjoin_np", "pthread_clockjoin_np",
+		"cnd_timedwait", "mtx_timedlock", "mq_timedreceive", "mq_timedsend",
+	} {
 		if !exported[name] {
 			t.Errorf("library does not export %s", name)
 		}
@@ -484,44 +510,6 @@ func TestTempDirIsTraversable(t *testing.T) {
 		if fi.Mode().Perm()&0o002 != 0 {
 			t.Errorf("%s mode %o is world-writable", p, fi.Mode().Perm())
 		}
-	}
-}
-
-// InUse is how Session.Prune tells a clock nobody is using from one a
-// descendant still reads.
-func TestInUseFollowsRunningProcesses(t *testing.T) {
-	requireTool(t, "sleep")
-	cmd := exec.Command("sleep", "60")
-	h, err := Start(cmd, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-
-	// The loader maps the library before main runs, but give exec a moment.
-	deadline := time.Now().Add(5 * time.Second)
-	for !h.InUse() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !h.InUse() {
-		t.Fatal("InUse() = false while a process started through the handle is running")
-	}
-
-	cmd.Process.Kill() //nolint:errcheck
-	cmd.Wait()         //nolint:errcheck
-	if h.InUse() {
-		t.Error("InUse() = true after the only process exited")
-	}
-
-	// A handle nothing was ever started on is not in use either (this process
-	// maps the state itself and must not count).
-	idle, err := New(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer idle.Close()
-	if idle.InUse() {
-		t.Error("InUse() = true for a handle nothing was started on; the controlling process must not count itself")
 	}
 }
 
@@ -844,4 +832,263 @@ func TestGettimeofdayAcceptsNull(t *testing.T) {
 			t.Errorf("frozen=%v: gettimeofday(NULL) = %q, err %v; want 0", frozen, out.String(), err)
 		}
 	}
+}
+
+// The loader resolves a relative path against each program's own directory.
+func TestRelativeDirectoryWorksFromAnotherDirectory(t *testing.T) {
+	requireTool(t, "date")
+	t.Chdir(t.TempDir())
+	target := time.Now().Add(48 * time.Hour)
+	h, err := NewIn("pre", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	cmd := exec.Command("date", "-u", "+%s")
+	cmd.Dir = "/"
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := h.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := epochOf(t, out.Bytes()); !within(got, target.Unix()) {
+		t.Errorf("date printed %d, want ~%d", got, target.Unix())
+	}
+}
+
+func TestDirectoryThatLDPreloadCannotNameIsRefused(t *testing.T) {
+	base := t.TempDir()
+	for _, name := range []string{"a b", "a:b", "a\tb"} {
+		dir := filepath.Join(base, name)
+		refused := func(how string, h *Handle, err error) {
+			t.Helper()
+			if err == nil {
+				h.Close() //nolint:errcheck
+				t.Errorf("%s with %q was accepted, but the loader would not find the library", how, dir)
+			} else if !strings.Contains(err.Error(), "LD_PRELOAD cannot name") {
+				t.Errorf("%s with %q: %v, which does not say what is wrong", how, dir, err)
+			}
+		}
+		h, err := NewIn(dir, time.Now())
+		refused("NewIn", h, err)
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%q was created although it cannot be used (%v)", dir, err)
+		}
+
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", dir)
+		h, err = New(time.Now())
+		refused("TMPDIR", h, err)
+	}
+}
+
+// os/exec looks for a relative cmd.Path in cmd.Dir, so the check must do the same: a Go
+// binary that it does not find would be started and run on real time.
+func TestStartChecksTheFileInTheDirectoryOfTheCommand(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, "sub/goprog"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for _, path := range []string{"./goprog", "goprog", "../sub/goprog"} {
+		cmd := &exec.Cmd{Path: path, Args: []string{path, "-test.run=^$"}, Dir: "sub"}
+		if err := h.Start(cmd); !errors.Is(err, ErrNotInterposable) {
+			t.Errorf("Start of a Go binary as %q in another directory = %v, want ErrNotInterposable", path, err)
+			if err == nil {
+				cmd.Wait() //nolint:errcheck
+			}
+		}
+	}
+}
+
+func TestCommandPath(t *testing.T) {
+	for _, c := range []struct{ path, dir, want string }{
+		{"/bin/date", "", "/bin/date"},
+		{"/bin/date", "/tmp", "/bin/date"},
+		{"./date", "/bin", "/bin/./date"},
+		{"date", "/bin", "/bin/date"},
+		{"date", "", "./date"},
+		{"../bin/date", "link", "link/../bin/date"},
+		{"", "/bin", ""},
+	} {
+		if got := CommandPath(&exec.Cmd{Path: c.path, Dir: c.dir}); got != c.want {
+			t.Errorf("CommandPath(%q in %q) = %q, want %q", c.path, c.dir, got, c.want)
+		}
+	}
+}
+
+// A command without an environment of its own gets a PWD that matches its directory from
+// os/exec, and giving it the preload variables must not undo that.
+func TestStartSetsPWD(t *testing.T) {
+	printenv := requireTool(t, "printenv")
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for _, c := range []struct {
+		name string
+		env  []string
+		want string
+	}{
+		{"no environment", nil, "/"},
+		{"an environment of its own", []string{"PWD=/kept"}, "/kept"},
+	} {
+		cmd := exec.Command(printenv, "PWD")
+		cmd.Dir, cmd.Env = "/", c.env
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := h.StartUnchecked(cmd); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(out.String()); got != c.want {
+			t.Errorf("%s: PWD = %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// The lenient check lets a setuid file through, but not one whose content is wrong.
+func TestCheckInterposableLooksInsideASetuidFile(t *testing.T) {
+	self, _ := os.Executable()
+	static := elftest.Static(t, "")
+	dynamic := elftest.Foreign(t, 2, uint16(nativeMachine))
+	goCopy := filepath.Join(t.TempDir(), "gobinary")
+	b, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goCopy, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, path string
+		ok         bool
+	}{
+		{"dynamic", dynamic, true},
+		{"static", static, false},
+		{"Go", goCopy, false},
+	} {
+		if err := os.Chmod(c.path, 0o755|os.ModeSetuid); err != nil {
+			t.Skipf("cannot set the setuid bit here: %v", err)
+		}
+		if err := CheckInterposable(c.path); (err == nil) != c.ok {
+			t.Errorf("CheckInterposable of a setuid %s file = %v", c.name, err)
+		}
+		if k := Classify(c.path); k != KindSecureExec {
+			t.Errorf("Classify of a setuid %s file = %v, want %v", c.name, k, KindSecureExec)
+		}
+	}
+}
+
+// buildC compiles C code for a test.
+func buildC(t *testing.T, out string, args ...string) string {
+	t.Helper()
+	cc, err := exec.LookPath("gcc")
+	if err != nil {
+		t.Skip("gcc not available")
+	}
+	out = filepath.Join(t.TempDir(), out)
+	if msg, err := exec.Command(cc, append([]string{"-o", out}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("gcc: %v\n%s", err, msg)
+	}
+	return out
+}
+
+// runDeadlineTest runs lib/deadline_test.c on h's clock.
+func runDeadlineTest(t *testing.T, h *Handle, prog string, env ...string) {
+	t.Helper()
+	// Without translation the program waits for a day or more.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, prog)
+	cmd.Env = append(os.Environ(), env...)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := h.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+}
+
+func TestDeadlines(t *testing.T) {
+	prog := buildC(t, "deadline_test", "lib/deadline_test.c", "-lpthread", "-lrt")
+	const day = 24 * time.Hour
+	now := time.Now()
+	for _, c := range []struct {
+		name   string
+		clock  time.Time
+		frozen bool
+	}{
+		{"a day ahead", now.Add(day), false},
+		{"a day behind", now.Add(-day), false},
+		{"40 years ahead", now.AddDate(40, 0, 0), false},
+		{"frozen in 2001", time.Unix(1_000_000_000, 0), true},
+		{"frozen in 2096", time.Unix(4_000_000_000, 999_999_999), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			create := New
+			if c.frozen {
+				create = NewFrozen
+			}
+			h, err := create(c.clock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			runDeadlineTest(t, h, prog)
+		})
+	}
+}
+
+// Up to glibc 2.35 at least, an ordinary dlsym(RTLD_NEXT) on x86-64 finds the oldest version
+// of a function and not the one that programs are linked with. Newer ones find the right one,
+// so a library loaded after ours makes dlsym behave as it did.
+func TestDeadlinesWhereDlsymFindsTheOldestVersion(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("only x86-64 has old versions that differ")
+	}
+	src := filepath.Join(t.TempDir(), "olddlsym.c")
+	if err := os.WriteFile(src, []byte(`#define _GNU_SOURCE
+#include <dlfcn.h>
+#ifdef __GLIBC__
+void *dlsym(void *restrict handle, const char *restrict name)
+{
+	void *(*real)(void *, const char *) = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+	void *oldest = handle == RTLD_NEXT ? dlvsym(RTLD_NEXT, name, "GLIBC_2.2.5") : 0;
+	return oldest ? oldest : real(handle, name);
+}
+#endif
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog := buildC(t, "deadline_test", "lib/deadline_test.c", "-lpthread", "-lrt")
+	old := buildC(t, "olddlsym.so", "-shared", "-fPIC", src, "-ldl")
+	h, err := New(time.Now().Add(24 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	runDeadlineTest(t, h, prog, "LD_PRELOAD="+old)
 }

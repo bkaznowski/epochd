@@ -3,10 +3,14 @@
 package k8sresolve
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestStripRuntimePrefix verifies that various containerID formats are
@@ -150,6 +154,11 @@ func newFakeProc(t *testing.T) *fakeProc {
 // line has the real layout, including a command name with spaces and parens.
 func (f *fakeProc) add(pid int, cgroup string, start uint64) {
 	f.t.Helper()
+	f.addState(pid, cgroup, start, "S")
+}
+
+func (f *fakeProc) addState(pid int, cgroup string, start uint64, state string) {
+	f.t.Helper()
 	dir := filepath.Join(f.root, strconv.Itoa(pid))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		f.t.Fatal(err)
@@ -162,7 +171,7 @@ func (f *fakeProc) add(pid int, cgroup string, start uint64) {
 	}
 	// pid (comm) state ppid pgrp session tty tpgid flags minflt cminflt majflt
 	// cmajflt utime stime cutime cstime priority nice threads itrealvalue starttime ...
-	stat := strconv.Itoa(pid) + " (my (weird) cmd) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 " +
+	stat := strconv.Itoa(pid) + " (my (weird) cmd) " + state + " 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 " +
 		strconv.FormatUint(start, 10) + " 0 0\n"
 	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(stat), 0o644); err != nil {
 		f.t.Fatal(err)
@@ -237,11 +246,99 @@ func TestLookupPIDsErrors(t *testing.T) {
 	}
 }
 
+// A zombie has no memory, so no clock, and it must not be taken for the container's init.
+func TestLookupPIDsSkipsZombiesAndDeadProcesses(t *testing.T) {
+	f := newFakeProc(t)
+	f.addState(300, cg(fakeCID), 1000, "Z") // was the init
+	f.add(301, cg(fakeCID), 1010)
+	f.addState(302, cg(fakeCID), 1020, "X")
+	f.addState(303, cg(fakeCID), 1030, "x")
+
+	got, err := LookupPIDs(fakeCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []int{301}; !equalInts(got, want) {
+		t.Errorf("LookupPIDs = %v, want %v", got, want)
+	}
+
+	f.addState(301, cg(fakeCID), 1010, "Z")
+	if got, err := LookupPIDs(fakeCID); err == nil {
+		t.Errorf("LookupPIDs = %v for a container with only dead processes, want an error", got)
+	}
+}
+
+// The same with the kernel's own /proc, for a child that has exited and is not reaped.
+func TestReadStatKnowsARealZombie(t *testing.T) {
+	cmd := exec.Command("true")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("cannot start a process: %v", err)
+	}
+	defer cmd.Wait() //nolint:errcheck
+	// Wait for it to exit, but leave it a zombie.
+	for {
+		err := unix.Waitid(unix.P_PID, cmd.Process.Pid, nil, unix.WEXITED|unix.WNOWAIT, nil)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EINTR) {
+			t.Fatal(err)
+		}
+	}
+	if st := readStat(cmd.Process.Pid); !st.exited() {
+		t.Errorf("state %q does not count as exited", st.state)
+	}
+	if st := readStat(os.Getpid()); st.exited() || st.state == "" {
+		t.Errorf("this process has state %q, want a running one", st.state)
+	}
+}
+
+// One scan answers for every container, as things were when it was made.
+func TestScanFindsSeveralContainers(t *testing.T) {
+	const other = "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff"
+	f := newFakeProc(t)
+	f.add(300, cg(fakeCID), 1000)
+	f.add(400, cg(other), 900)
+	procs, err := Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.add(301, cg(fakeCID), 1010) // too late
+
+	for id, want := range map[string][]int{fakeCID: {300}, "containerd://" + other: {400}} {
+		if got, err := procs.PIDs(id); err != nil || !equalInts(got, want) {
+			t.Errorf("PIDs(%s) = %v, %v, want %v", id, got, err, want)
+		}
+	}
+	if got, err := procs.PIDs("ffffffffffffffffffffffff"); err == nil {
+		t.Errorf("PIDs of an unknown container = %v, want an error", got)
+	}
+}
+
+func TestContainsLooksAtTheProcessAsItIsNow(t *testing.T) {
+	f := newFakeProc(t)
+	f.add(300, cg(fakeCID), 1000)
+	f.addState(301, cg(fakeCID), 1010, "Z")
+	f.add(500, "0::/user.slice/session-1.scope\n", 800)
+	for pid, want := range map[int]bool{300: true, 301: false, 500: false, 999: false} {
+		if got := Contains("containerd://"+fakeCID, pid); got != want {
+			t.Errorf("Contains(%d) = %v, want %v", pid, got, want)
+		}
+	}
+	f.add(300, "0::/user.slice/session-1.scope\n", 5000) // the pid was reused
+	if Contains(fakeCID, 300) {
+		t.Error("a pid that now belongs to another process still counts as the container's")
+	}
+	if Contains("abc", 300) {
+		t.Error("a container id that is too short must match nothing")
+	}
+}
+
 func TestStartTimeParsesAwkwardCommandNames(t *testing.T) {
 	f := newFakeProc(t)
 	f.add(77, cg(fakeCID), 424242)
-	if got := startTime(77); got != 424242 {
-		t.Errorf("startTime = %d, want 424242 (the command name contains spaces and parentheses)", got)
+	if got := readStat(77).start; got != 424242 {
+		t.Errorf("start time = %d, want 424242 (the command name contains spaces and parentheses)", got)
 	}
 }
 

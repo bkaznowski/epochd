@@ -3,6 +3,8 @@ package stackpool
 import (
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,4 +177,29 @@ func TestStallNamesTheTest(t *testing.T) {
 	}
 	holder.end()
 	<-done
+}
+
+// go test does not show the log of a test that is still running at the timeout.
+func TestStallIsShownWhenTheRunTimesOut(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestChildStuck$", "-test.timeout=5s")
+	cmd.Env = append(os.Environ(), "STACKPOOL_CHILD=1")
+	b, err := cmd.CombinedOutput()
+	out := string(b)
+	if err == nil || !strings.Contains(out, "test timed out") ||
+		strings.Count(out, "waited 200ms for a copy; all 1 are with TestHolder") != 1 {
+		t.Error(out)
+	}
+}
+
+func TestChildStuck(t *testing.T) {
+	if os.Getenv("STACKPOOL_CHILD") == "" {
+		t.Skip("run by another test")
+	}
+	var c counts
+	p := c.pool(1)
+	p.StallWarning = 200 * time.Millisecond
+	p.Get(&fakeTB{name: "TestHolder"})
+	for i := range 3 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) { t.Parallel(); p.Get(t) })
+	}
 }

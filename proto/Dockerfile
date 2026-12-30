@@ -2,7 +2,7 @@
 # registry: buf compiles the proto itself and runs the two generator plugins
 # locally, pinned to the versions the committed files were produced with. Run
 # generate.sh rather than using this directly.
-FROM bufbuild/buf:latest AS buf
+FROM bufbuild/buf:1.76.0 AS buf
 
 FROM golang:1.27 AS gen
 COPY --from=buf /usr/local/bin/buf /usr/local/bin/buf

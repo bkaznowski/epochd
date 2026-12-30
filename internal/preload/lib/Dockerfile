@@ -26,6 +26,7 @@ RUN apt-get update \
 COPY epochd_preload.c /src/epochd_preload.c
 # The verify stages run on the build host, so they cover its own architecture;
 # internal/preload's tests load the embedded library on each architecture CI runs on.
+# "|| exit 1" is needed because `set -e` does not act on a command that starts with "!".
 RUN set -eu; mkdir /out; \
     for t in amd64: arm64:aarch64-linux-gnu-; do \
       arch=${t%%:*}; cross=${t#*:}; lib=/out/libepochd_preload_$arch.so; \
@@ -36,11 +37,11 @@ RUN set -eu; mkdir /out; \
           -Wl,--build-id=none -Wl,-z,relro,-z,now -s \
           -o $lib /src/epochd_preload.c; \
       echo "--- $arch: dynamic dependencies (must be none) ---"; \
-      ! ${cross}readelf -d $lib | grep NEEDED; \
+      ! ${cross}readelf -d $lib | grep NEEDED || exit 1; \
       echo "--- $arch: undefined symbols ---"; \
       ${cross}nm -D --undefined-only $lib; \
       echo "--- $arch: must not need glibc-only helpers ---"; \
-      ! ${cross}nm -D --undefined-only $lib | grep -E '_chk|__stack_chk|GLIBC_'; \
+      ! ${cross}nm -D --undefined-only $lib | grep -E '_chk|__stack_chk|GLIBC_' || exit 1; \
     done
 
 FROM scratch AS artifact

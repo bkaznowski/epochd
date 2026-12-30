@@ -62,23 +62,47 @@ func tokenFromEnv() (string, error) {
 	return "", nil
 }
 
+// parseMixed parses args, in which flags may stand before, between and after the other
+// arguments, and returns those. The flag package stops at the first one.
+func parseMixed(fs *flag.FlagSet, args []string) (others []string, err error) {
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return others, nil
+		}
+		others = append(others, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+// parseFlags parses the arguments of a command that takes only flags. Anything else is
+// refused, as the flags after it would be ignored.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))
+	}
+	return nil
+}
+
 // parseRef parses the arguments of a command that takes one timeshift ID or name,
 // and returns that. Flags may stand before or after it.
 func parseRef(fs *flag.FlagSet, args []string) (string, error) {
-	if err := fs.Parse(args); err != nil {
+	refs, err := parseMixed(fs, args)
+	if err != nil {
 		return "", err
 	}
-	if fs.NArg() == 0 {
+	if len(refs) == 0 {
 		return "", fmt.Errorf("%s: timeshift ID or name required", fs.Name())
 	}
-	ref := fs.Arg(0)
-	if err := fs.Parse(fs.Args()[1:]); err != nil {
-		return "", err
+	if len(refs) > 1 {
+		return "", fmt.Errorf("%s: unexpected argument %q", fs.Name(), refs[1])
 	}
-	if fs.NArg() > 0 {
-		return "", fmt.Errorf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))
-	}
-	return ref, nil
+	return refs[0], nil
 }
 
 func newTabWriter() *tabwriter.Writer {
@@ -134,7 +158,7 @@ func cmdCreate(args []string) error {
 	timeStr := fs.String("time", "", "fake time in RFC3339, e.g. 2030-01-01T00:00:00Z (required)")
 	ttlStr := fs.String("ttl", "", "expiry duration, e.g. 1h (optional; omit for no expiry)")
 	freeze := fs.Bool("freeze", false, "freeze clock at --time (clock does not advance past target)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *ns == "" {
@@ -185,7 +209,7 @@ func cmdList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	url := addURLFlag(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	client, err := clientFromURL(*url)
@@ -411,7 +435,7 @@ func cmdResolve(args []string) error {
 	url := addURLFlag(fs)
 	ns := fs.String("namespace", "", "Kubernetes namespace (required)")
 	sel := fs.String("selector", "", "label selector (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *ns == "" {

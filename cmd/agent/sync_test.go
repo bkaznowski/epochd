@@ -109,7 +109,7 @@ func TestSyncLeavesAReleasedOrSupersededHandleAlone(t *testing.T) {
 	}
 	inj.setContainer(testContainer, 100, 200)
 	before := len(inj.injections)
-	svc.sync(entry) // as a pass that had already listed the handle would
+	svc.sync(entry, inj.pids) // as a pass that had already listed the handle would
 	if len(inj.injections) != before {
 		t.Error("a released handle hooked a process")
 	}

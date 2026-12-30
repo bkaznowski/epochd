@@ -31,6 +31,7 @@ package stackpool
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -64,11 +65,12 @@ type Pool[T any] struct {
 	once  sync.Once
 	slots chan struct{}
 
-	mu     sync.Mutex
-	idle   []T
-	users  []string // the tests that have a copy
-	closed bool
-	errs   []error // from Stop
+	mu      sync.Mutex
+	idle    []T
+	users   []string // the tests that have a copy
+	closed  bool
+	errs    []error // from Stop
+	stalled string  // the last stall warning written to standard error
 }
 
 func (p *Pool[T]) init() {
@@ -129,8 +131,18 @@ func (p *Pool[T]) acquire(tb testing.TB) {
 		case <-timer.C:
 			p.mu.Lock()
 			users := strings.Join(p.users, ", ")
+			// go test does not show the log of a test that is still waiting when the run
+			// times out, except with -v. So say it on standard error too, but only once
+			// for all the tests that wait for the same ones.
+			show := !testing.Verbose() && users != p.stalled
+			if show {
+				p.stalled = users
+			}
 			p.mu.Unlock()
 			tb.Logf("stackpool: waited %s for a copy; all %d are with %s", p.StallWarning, p.Size, users)
+			if show {
+				fmt.Fprintf(os.Stderr, "stackpool: %s waited %s for a copy; all %d are with %s\n", tb.Name(), p.StallWarning, p.Size, users)
+			}
 		}
 	}
 }
