@@ -4,9 +4,12 @@ package procmem
 
 import (
 	"os"
+	"os/signal"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,6 +22,15 @@ func init() {
 		os.Stdout.WriteString("ready\n") //nolint:errcheck
 		for {
 			dereferenceNil()
+		}
+	case "blocks SIGTRAP":
+		runtime.LockOSThread()
+		signal.Notify(make(chan os.Signal, 1), unix.SIGTRAP)
+		set := signalSet(unix.SIGTRAP)
+		syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, unix.SIG_BLOCK, uintptr(unsafe.Pointer(&set)), 0, 8, 0, 0) //nolint:errcheck
+		os.Stdout.WriteString("ready\n")                                                                           //nolint:errcheck
+		for {
+			unix.Poll(nil, -1) //nolint:errcheck
 		}
 	}
 }
@@ -164,5 +176,78 @@ func TestStopAndContinueWhileDriving(t *testing.T) {
 				t.Errorf("the process is %s, want %s", procState(pid), states)
 			}
 		})
+	}
+}
+
+// A program can block SIGTRAP and have a handler for it. The traps of driven code must not
+// take the handler away, nor a SIGTRAP that waits for the program to unblock it. And that
+// one must not be mistaken for the trap that the Tracer waits for.
+func TestDrivingAThreadThatBlocksSIGTRAP(t *testing.T) {
+	cmd, _ := startSeizeHelper(t, "blocks SIGTRAP")
+	pid := cmd.Process.Pid
+	if !signalPending(pid, "SigCgt", unix.SIGTRAP) || !signalPending(pid, "SigBlk", unix.SIGTRAP) {
+		t.Fatal("the helper does not block and handle SIGTRAP: the scenario did not arise")
+	}
+	if err := unix.Tgkill(pid, pid, unix.SIGTRAP); err != nil {
+		t.Fatal(err)
+	}
+	tr := seizeToDrive(t, pid)
+	if err := tr.SettleSyscallRestart(); err != nil {
+		t.Fatal(err)
+	}
+	regs, err := tr.GetRegs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := instructionPointer(regs)
+	orig := make([]byte, 16)
+	if _, err := ReadMem(pid, ip, orig); err != nil {
+		t.Fatal(err)
+	}
+	// One instruction to step over, and one before the trap.
+	nop := []byte{0x90}
+	if runtime.GOARCH == "arm64" {
+		nop = []byte{0x1f, 0x20, 0x03, 0xd5}
+	}
+	n := uintptr(len(nop))
+	code := append(append(append([]byte{}, nop...), nop...), trapInstruction()...)
+	if err := tr.PokeText(ip, code); err != nil {
+		t.Fatal(err)
+	}
+	driven := *regs
+	noRestart(&driven)
+	if err := tr.SetRegs(&driven); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.StepOutOf(AddrRange{ip, ip + n}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.RequeueSignals(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.ContUntilTrap(); err != nil {
+		t.Fatal(err)
+	}
+	end, err := tr.GetRegs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if at := instructionPointer(end); at < ip+2*n {
+		t.Errorf("the thread stopped %d bytes into the code, before the trap at %d", at-ip, 2*n)
+	}
+	if err := tr.PokeText(ip, orig); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SetRegs(regs); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	if !signalPending(pid, "SigCgt", unix.SIGTRAP) {
+		t.Error("the program's handler for SIGTRAP is gone")
+	}
+	if !signalPending(pid, "SigBlk", unix.SIGTRAP) || !signalPending(pid, "SigPnd", unix.SIGTRAP) {
+		t.Error("the SIGTRAP that the program blocks does not wait for it any more")
 	}
 }

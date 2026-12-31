@@ -86,7 +86,7 @@ func (t *Tracer) syscallStopLocked() error {
 			return fmt.Errorf("procmem: tracee %d did not stop at a system call (status %#08x)", t.pid, uint32(ws))
 		case int(ws)>>16 != 0:
 			continue // a ptrace event stop
-		case ws.StopSignal() == unix.SIGTRAP:
+		case ws.StopSignal() == unix.SIGTRAP && signalInfo(t.pid).isTrap():
 			return nil
 		default:
 			t.held = append(t.held, heldSignal{t.pid, ws.StopSignal()})

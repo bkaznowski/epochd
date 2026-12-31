@@ -378,6 +378,26 @@ type childInfo struct {
 	_                     [100]byte
 }
 
+// sysSeccomp is the code of the SIGSYS that a seccomp filter raises. childInfo.status is
+// then the number of the system call.
+const sysSeccomp = 1
+
+// signalInfo returns what came with the signal that a tracee has stopped for. It is empty if
+// the kernel does not tell.
+func signalInfo(tid int) childInfo {
+	var info childInfo
+	if _, _, e := unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_GETSIGINFO, uintptr(tid), 0, uintptr(unsafe.Pointer(&info)), 0, 0); e != 0 {
+		return childInfo{}
+	}
+	return info
+}
+
+// isTrap reports whether a SIGTRAP came from an instruction, a step or a system call stop, and
+// was not sent by a process.
+func (i childInfo) isTrap() bool {
+	return i.code > 0 || i.code == 0 && i.pid == 0 // the second is for some steps, and if the kernel does not tell
+}
+
 // The values of childInfo.code for a process that has ended.
 const (
 	cldExited = 1
@@ -769,22 +789,21 @@ func (t *Tracer) TakeDeaths() []Death {
 // how, and the value of sigqueue. Holding it and sending it again would lose that, which
 // glibc looks at in setuid, pthread_cancel and timers, for one.
 //
-// SIGTRAP and the faults are left as they are: they are how driven code reports back, and
-// the kernel ends a process that blocks a fault of its own. SIGSTOP cannot be blocked, so
-// callers still have to hold what arrives (see heldSignal). They also do if this fails, as
-// it can under an emulated kernel.
+// The faults are left as they are: the kernel ends a process that blocks a fault of its own.
+// SIGTRAP and SIGSYS are how driven code reports back. They get through even if the program
+// blocks them, because the kernel takes the program's handler away when it has to raise one
+// that is blocked. SIGSTOP cannot be blocked. So callers still have to hold what arrives (see
+// heldSignal). They also do if this fails, as it can under an emulated kernel.
 //
 // For a thread that waits with a mask of its own (ppoll, sigsuspend) the kernel gives the
 // mask it has outside of that call. Putting that back is right: the call starts again when
 // the thread goes on, and sets its own once more.
 func blockSignals(tid int) (restore func()) {
-	const left = 1<<(uint(unix.SIGTRAP)-1) | 1<<(uint(unix.SIGSEGV)-1) | 1<<(uint(unix.SIGBUS)-1) |
-		1<<(uint(unix.SIGILL)-1) | 1<<(uint(unix.SIGFPE)-1)
 	var mask uint64
 	if ptraceSigmask(unix.PTRACE_GETSIGMASK, tid, &mask) != nil {
 		return func() {}
 	}
-	blocked := mask | ^uint64(left)
+	blocked := (mask | ^synchronous) &^ signalSet(unix.SIGTRAP, unix.SIGSYS)
 	if ptraceSigmask(unix.PTRACE_SETSIGMASK, tid, &blocked) != nil {
 		return func() {}
 	}
@@ -808,8 +827,9 @@ const maxTrapSignals = 64
 // SIGTRAP, the way an int3 the caller planted reports itself. Other signals (the
 // Go runtime's SIGURG preemption, SIGCHLD, a timer) stay pending until then. One
 // that arrives all the same is suppressed so the tracee can reach the trap, and
-// held to be re-sent by RequeueSignals or Detach so it is not lost. Faults that would only repeat
-// (SIGSEGV, SIGBUS, SIGILL, SIGFPE) and the tracee dying are errors.
+// held to be re-sent by RequeueSignals or Detach so it is not lost. Faults that would only
+// repeat (SIGSEGV, SIGBUS, SIGILL, SIGFPE), a system call that the program's seccomp filter
+// does not allow, and the tracee dying are errors.
 func (t *Tracer) ContUntilTrap() error {
 	return t.do(func() error {
 		defer blockSignals(t.pid)()
@@ -831,10 +851,16 @@ func (t *Tracer) ContUntilTrap() error {
 			if event := int(ws) >> 16; event != 0 {
 				continue // a ptrace event stop (e.g. PTRACE_EVENT_STOP): just keep going
 			}
-			switch sig {
-			case unix.SIGTRAP:
+			info := signalInfo(t.pid)
+			switch {
+			case sig == unix.SIGTRAP && info.isTrap():
 				return nil
-			case unix.SIGSEGV, unix.SIGBUS, unix.SIGILL, unix.SIGFPE:
+			case sig == unix.SIGSYS && info.code == sysSeccomp:
+				if info.status == -1 {
+					continue // the call that SettleSyscallRestart cancelled
+				}
+				return fmt.Errorf("procmem: tracee %d has a seccomp filter that does not allow system call %d", t.pid, info.status)
+			case sig == unix.SIGSEGV, sig == unix.SIGBUS, sig == unix.SIGILL, sig == unix.SIGFPE:
 				return fmt.Errorf("procmem: tracee %d took %v while running injected code", t.pid, sig)
 			default:
 				t.held = append(t.held, heldSignal{t.pid, sig})
@@ -909,7 +935,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		case !ws.Stopped():
 			return fmt.Errorf("procmem: unexpected wait status 0x%08x for thread %d", uint32(ws), tid)
 		}
-		if int(ws)>>16 == 0 && ws.StopSignal() != unix.SIGTRAP {
+		if int(ws)>>16 == 0 && (ws.StopSignal() != unix.SIGTRAP || !signalInfo(tid).isTrap()) {
 			// A signal-delivery-stop: the instruction has not run yet. Suppress the
 			// signal (the next step resumes with none) and hold it for later.
 			t.held = append(t.held, heldSignal{tid, ws.StopSignal()})
@@ -950,6 +976,11 @@ func (t *Tracer) RequeueSignals() error {
 
 func (t *Tracer) requeueLocked() {
 	for _, h := range t.held {
+		// A SIGCONT that waits came after the SIGSTOP, or that would have taken it away.
+		// The kernel does the same the other way round, and the program would stay stopped.
+		if h.sig == unix.SIGSTOP && (signalPending(h.tid, "SigPnd", unix.SIGCONT) || signalPending(h.tid, "ShdPnd", unix.SIGCONT)) {
+			continue
+		}
 		// Not t.tgid: the thread is in another process when SetTracee chose that one,
 		// and the kernel then refuses the signal.
 		unix.Tgkill(ThreadGroup(h.tid), h.tid, h.sig) //nolint:errcheck
@@ -976,11 +1007,6 @@ func (t *Tracer) PokeText(addr uintptr, buf []byte) error {
 // responsible for restoring the original PID when done.
 func (t *Tracer) SetTracee(pid int) {
 	t.run(func() { t.pid = pid })
-		// A SIGCONT that waits came after the SIGSTOP, or that would have taken it away.
-		// The kernel does the same the other way round, and the program would stay stopped.
-		if h.sig == unix.SIGSTOP && (signalPending(h.tid, "SigPnd", unix.SIGCONT) || signalPending(h.tid, "ShdPnd", unix.SIGCONT)) {
-			continue
-		}
 }
 
 // SetOptions sets PTRACE_O_* options on the current tracee.
