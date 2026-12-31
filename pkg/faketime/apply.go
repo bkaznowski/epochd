@@ -117,8 +117,17 @@ func (h *Handle) blame(err error) error {
 // applyToTree puts the parent and every child the tracker follows on clock k, all at once.
 // parentGone says that the parent has exited, which is not an error, nor is it for a child.
 func (c *ChildTracker) applyToTree(k clock) (parentGone bool, err error) {
+	return c.changeTree(func(clock) clock { return k })
+}
+
+// Compute and record a relative change in the same critical section. Otherwise
+// concurrent advances can both read the same starting time.
+func (c *ChildTracker) changeTree(next func(clock) clock) (parentGone bool, err error) {
 	c.mu.Lock()
-	c.Handle.record(k)
+	c.Handle.mu.Lock()
+	k := next(c.Handle.clock)
+	c.Handle.clock = k
+	c.Handle.mu.Unlock()
 	parentGone = c.parentGone
 	handles := make([]*Handle, 0, 1+len(c.children))
 	if !parentGone { // its pid may be another process's by now
