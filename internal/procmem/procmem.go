@@ -302,8 +302,32 @@ func seizeInterrupt(tid int) error {
 // again. It must not get as far as the signal's handler: that would return to where the
 // thread was, which can be inside the code that the caller is about to rewrite. With the
 // signal blocked, the kernel makes it pending again, and it arrives after the detach.
-func waitInterrupt(tid int, reap bool, deadline time.Time) error {
+//
+// The signals in synchronous are the exception. The kernel raises them for what the thread
+// has just done, and blocking them would lose the handler or the process (see
+// blockSignals). So the thread goes on into the handler, and stops at its start. It has its
+// own signal mask by then, because the kernel puts back, when the handler ends, the one
+// that it had at the beginning. One that is still waiting when the thread stops goes the
+// same way, or it would arrive as soon as the Tracer drives the thread.
+//
+// A thread that had to go on gets grace to stop, even past the deadline: other threads can
+// have used up the time, and its signal mask can only be put back while it is stopped.
+func waitInterrupt(tid int, reap bool, deadline time.Time, grace time.Duration) error {
 	var restore func()
+	unblock := func() {
+		if restore != nil {
+			restore()
+			restore = nil
+		}
+	}
+	defer unblock()
+	goOn := func(sig int) {
+		unix.PtraceCont(tid, sig) //nolint:errcheck // if the thread is gone, the next wait says so
+		if end := time.Now().Add(grace); end.After(deadline) {
+			deadline = end
+		}
+	}
+	seizeBy := deadline
 	pause := 50 * time.Microsecond
 	for {
 		ws, ok, err := pollStatus(tid, reap)
@@ -321,19 +345,26 @@ func waitInterrupt(tid int, reap bool, deadline time.Time) error {
 		case !ws.Stopped():
 			return fmt.Errorf("procmem: pid %d exited while attaching: %w", tid, unix.ESRCH)
 		case int(ws)>>16 == unix.PTRACE_EVENT_STOP:
-			return nil
+			if !synchronousWaits(tid) || time.Now().After(seizeBy) {
+				return nil
+			}
+			goOn(0) // no further than the stop for that signal
 		default:
 			sig := 0
 			if int(ws)>>16 == 0 {
 				sig = int(ws.StopSignal())
 			}
-			dbg(tid, "signal %d arrived while attaching: leaving it for later", sig)
-			if restore == nil {
-				restore = blockSignals(tid)
-				defer restore()
+			if signalSet(unix.Signal(sig))&synchronous != 0 {
+				dbg(tid, "signal %d arrived while attaching: letting its handler start", sig)
+				unblock()
+			} else {
+				dbg(tid, "signal %d arrived while attaching: leaving it for later", sig)
+				if restore == nil {
+					restore = blockSignals(tid)
+				}
 			}
-			unix.PtraceInterrupt(tid) //nolint:errcheck // if the thread is gone, the next wait says so
-			unix.PtraceCont(tid, sig) //nolint:errcheck
+			unix.PtraceInterrupt(tid) //nolint:errcheck // as for goOn
+			goOn(sig)
 		}
 	}
 }
@@ -403,7 +434,7 @@ func ignoreEINTR(err error) error {
 // per thread when the process's threads were spinning on one CPU (a 200-thread attach
 // took two minutes). A thread that exits while this runs is skipped. On error the
 // threads that did stop are still returned, so the caller can release them.
-func seizeStopAll(tids []int, deadline time.Time) (stopped []int, err error) {
+func seizeStopAll(tids []int, deadline time.Time, grace time.Duration) (stopped []int, err error) {
 	var pending []int
 	for _, tid := range tids {
 		if e := seizeInterrupt(tid); errors.Is(e, unix.ESRCH) {
@@ -418,7 +449,7 @@ func seizeStopAll(tids []int, deadline time.Time) (stopped []int, err error) {
 	// until it has stopped it cannot be detached. The exit of a thread, unlike that of
 	// the process, has nobody else to collect it.
 	for _, tid := range pending {
-		if e := waitInterrupt(tid, true, deadline); e == nil {
+		if e := waitInterrupt(tid, true, deadline, grace); e == nil {
 			stopped = append(stopped, tid)
 		} else if err == nil && !errors.Is(e, unix.ESRCH) {
 			err = e
@@ -451,8 +482,34 @@ func statusField(tid int, name string) string {
 // signalPending reports whether a signal waits to be delivered to a thread. field says where
 // to look: "SigPnd" is for signals sent to the thread, "ShdPnd" for those sent to its process.
 func signalPending(tid int, field string, sig unix.Signal) bool {
-	set, err := strconv.ParseUint(statusField(tid, field), 16, 64)
-	return err == nil && set&(1<<(uint(sig)-1)) != 0
+	return statusSignals(tid, field)&signalSet(sig) != 0
+}
+
+// statusSignals returns a set of signals from /proc/<tid>/status, empty if it cannot be read.
+func statusSignals(tid int, field string) uint64 {
+	set, _ := strconv.ParseUint(statusField(tid, field), 16, 64) //nolint:errcheck // 0 then
+	return set
+}
+
+// signalSet returns signals as the kernel writes a set of them.
+func signalSet(sigs ...unix.Signal) (set uint64) {
+	for _, sig := range sigs {
+		if sig > 0 {
+			set |= 1 << (uint(sig) - 1)
+		}
+	}
+	return set
+}
+
+// synchronous are the signals that the kernel raises for an instruction or a system call of
+// the thread itself, and delivers before any other.
+var synchronous = signalSet(unix.SIGSEGV, unix.SIGBUS, unix.SIGILL, unix.SIGFPE, unix.SIGTRAP, unix.SIGSYS)
+
+// synchronousWaits reports whether one of those is the next thing that happens to a stopped
+// thread when it goes on.
+func synchronousWaits(tid int) bool {
+	waiting := statusSignals(tid, "SigPnd") & synchronous
+	return waiting != 0 && waiting&^statusSignals(tid, "SigBlk") != 0
 }
 
 // anyThreadRuns reports whether a process of which the first thread has exited has others
@@ -509,7 +566,7 @@ func (t *Tracer) Seize(pid int) error {
 		deadline := time.Now().Add(t.SeizeWait)
 		err := seizeInterrupt(pid)
 		if err == nil {
-			err = waitInterrupt(pid, false, deadline)
+			err = waitInterrupt(pid, false, deadline, t.InterruptGrace)
 		}
 		if errors.Is(err, unix.ESRCH) && anyThreadRuns(pid) {
 			return fmt.Errorf("procmem: the main thread of %d has exited and others still run; that cannot be attached to: %w", pid, unix.EPERM)
@@ -541,7 +598,7 @@ func (t *Tracer) Seize(pid int) error {
 				dbg(pid, "seized the thread group: %d thread(s) stopped", 1+len(t.threads))
 				return nil
 			}
-			stopped, err := seizeStopAll(fresh, deadline)
+			stopped, err := seizeStopAll(fresh, deadline, t.InterruptGrace)
 			t.threads = append(t.threads, stopped...)
 			if err != nil {
 				t.releaseThreadsLocked()
