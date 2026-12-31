@@ -112,7 +112,9 @@ func NewFrozen(target time.Time) (*Handle, error) {
 //
 // A relative dir is relative to this process's working directory, whatever that of
 // the programs is. A path with a space or a colon in it is an error: LD_PRELOAD is a
-// list separated by those, so the loader cannot be given it.
+// list separated by those, so the loader cannot be given it. A program that runs as
+// another user must be able to enter dir; one that is created here is subject to the
+// umask.
 func NewIn(dir string, target time.Time) (*Handle, error) {
 	return newHandle(dir, func(h *Handle) error { return h.SetTime(target) })
 }
@@ -185,6 +187,13 @@ func newHandle(parent string, init func(*Handle) error) (h *Handle, err error) {
 		return h, fmt.Errorf("preload: create state file: %w", err)
 	}
 	defer f.Close()
+	// Both were created subject to the umask, which can keep other users out of them.
+	if err = os.Chmod(h.libPath, 0o755); err != nil {
+		return h, fmt.Errorf("preload: %w", err)
+	}
+	if err = f.Chmod(0o644); err != nil {
+		return h, fmt.Errorf("preload: %w", err)
+	}
 	if err = f.Truncate(trampoline.StateSize); err != nil {
 		return h, fmt.Errorf("preload: size state file: %w", err)
 	}

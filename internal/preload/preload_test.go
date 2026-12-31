@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -1091,4 +1092,24 @@ void *dlsym(void *restrict handle, const char *restrict name)
 	}
 	defer h.Close()
 	runDeadlineTest(t, h, prog, "LD_PRELOAD="+old)
+}
+
+// Root often has a umask of 077 or 027, and starts servers as another user.
+func TestFilesAreReadableByOthersWhateverTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for path, want := range map[string]os.FileMode{h.dir: 0o711, h.libPath: 0o755, h.statePath: 0o644} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Errorf("%s has mode %o, want %o", path, got, want)
+		}
+	}
 }
