@@ -89,7 +89,7 @@ func (t *Tracer) syscallStopLocked() error {
 		case ws.StopSignal() == unix.SIGTRAP && signalInfo(t.pid).isTrap():
 			return nil
 		default:
-			t.held = append(t.held, heldSignal{t.pid, ws.StopSignal()})
+			t.held = append(t.held, heldSignal{t.pid, ws.StopSignal(), signalInfo(t.pid)})
 		}
 	}
 	return fmt.Errorf("procmem: tracee %d took more than %d signals before reaching a system call", t.pid, maxTrapSignals)
@@ -105,3 +105,9 @@ func setSyscallNumber(pid int, nr int32) error {
 	}
 	return nil
 }
+
+// trapInsn is the instruction that makes a thread stop with a SIGTRAP. The instruction
+// pointer is trapAdvance bytes further on then.
+var trapInsn = []byte{0x00, 0x00, 0x20, 0xd4} // brk #0
+
+const trapAdvance = 0

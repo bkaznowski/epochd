@@ -4,6 +4,7 @@
 package procmem
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -87,8 +88,9 @@ type Death struct {
 // Tracer was driving a thread, and suppressed so the thread could finish what
 // the Tracer needed. It is re-sent later so the tracee still receives it.
 type heldSignal struct {
-	tid int
-	sig unix.Signal
+	tid  int
+	sig  unix.Signal
+	info childInfo // what came with it; empty if the kernel did not tell
 }
 
 // NewTracer creates a Tracer with its pinned OS thread already running.
@@ -390,6 +392,25 @@ func signalInfo(tid int) childInfo {
 		return childInfo{}
 	}
 	return info
+}
+
+// send sends a held signal again, as much as possible as it came: to the thread or to the
+// whole process, and with the value of sigqueue. Only for kill and tgkill does the kernel
+// insist on naming this process as the sender.
+func (h heldSignal) send() {
+	const siTkill = -6 // the code of a signal that tgkill sent
+	// Not Tracer.tgid: the thread is in another process when SetTracee chose that one, and
+	// the kernel then refuses the signal.
+	tgid := ThreadGroup(h.tid)
+	info := h.info
+	switch {
+	case h.sig == unix.SIGSTOP, info.signo == 0, info.code > 0, info.code == siTkill:
+		unix.Tgkill(tgid, h.tid, h.sig) //nolint:errcheck // the thread can have ended
+	case info.code == 0:
+		unix.Kill(tgid, h.sig) //nolint:errcheck
+	default:
+		unix.Syscall(unix.SYS_RT_SIGQUEUEINFO, uintptr(tgid), uintptr(h.sig), uintptr(unsafe.Pointer(&info))) //nolint:errcheck
+	}
 }
 
 // isTrap reports whether a SIGTRAP came from an instruction, a step or a system call stop, and
@@ -853,8 +874,15 @@ func (t *Tracer) ContUntilTrap() error {
 			}
 			info := signalInfo(t.pid)
 			switch {
-			case sig == unix.SIGTRAP && info.isTrap():
+			case sig == unix.SIGTRAP && t.atTrapLocked():
+				if !info.isTrap() {
+					// A thread has room for one waiting SIGTRAP. One that was sent just
+					// before the trap stands for both.
+					t.held = append(t.held, heldSignal{t.pid, sig, info})
+				}
 				return nil
+			case sig == unix.SIGTRAP && info.code > 0:
+				continue // left over from an earlier step: nothing in the program expects it
 			case sig == unix.SIGSYS && info.code == sysSeccomp:
 				if info.status == -1 {
 					continue // the call that SettleSyscallRestart cancelled
@@ -863,11 +891,24 @@ func (t *Tracer) ContUntilTrap() error {
 			case sig == unix.SIGSEGV, sig == unix.SIGBUS, sig == unix.SIGILL, sig == unix.SIGFPE:
 				return fmt.Errorf("procmem: tracee %d took %v while running injected code", t.pid, sig)
 			default:
-				t.held = append(t.held, heldSignal{t.pid, sig})
+				t.held = append(t.held, heldSignal{t.pid, sig, info})
 			}
 		}
 		return fmt.Errorf("procmem: tracee %d took more than %d unrelated signals before reaching the trap", t.pid, maxTrapSignals)
 	})
+}
+
+// atTrapLocked reports whether the primary tracee has just run into a trap instruction. Who
+// sent a SIGTRAP does not tell: see ContUntilTrap, and one that is sent from outside the PID
+// namespace of the program has no sender, like some of the kernel's own.
+func (t *Tracer) atTrapLocked() bool {
+	var regs unix.PtraceRegs
+	if unix.PtraceGetRegs(t.pid, &regs) != nil {
+		return false
+	}
+	insn := make([]byte, len(trapInsn))
+	_, err := ReadMem(t.pid, instructionPointer(&regs)-trapAdvance, insn)
+	return err == nil && bytes.Equal(insn, trapInsn)
 }
 
 // AddrRange is the half-open address interval [Start, End).
@@ -938,7 +979,7 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		if int(ws)>>16 == 0 && (ws.StopSignal() != unix.SIGTRAP || !signalInfo(tid).isTrap()) {
 			// A signal-delivery-stop: the instruction has not run yet. Suppress the
 			// signal (the next step resumes with none) and hold it for later.
-			t.held = append(t.held, heldSignal{tid, ws.StopSignal()})
+			t.held = append(t.held, heldSignal{tid, ws.StopSignal(), signalInfo(tid)})
 		}
 	}
 	return fmt.Errorf("procmem: thread %d did not leave the patch range after %d steps", tid, maxStepsOutOf)
@@ -960,12 +1001,12 @@ func (t *Tracer) dropStepTrap(tid int) {
 			return
 		}
 		if sig := ws.StopSignal(); int(ws)>>16 == 0 && sig != unix.SIGTRAP {
-			t.held = append(t.held, heldSignal{tid, sig})
+			t.held = append(t.held, heldSignal{tid, sig, signalInfo(tid)})
 		}
 	}
 }
 
-// RequeueSignals re-sends, with tgkill, every signal that ContUntilTrap or
+// RequeueSignals re-sends every signal that ContUntilTrap or
 // StepOutOf suppressed so the tracee still receives it once it resumes.
 func (t *Tracer) RequeueSignals() error {
 	return t.do(func() error {
@@ -981,9 +1022,7 @@ func (t *Tracer) requeueLocked() {
 		if h.sig == unix.SIGSTOP && (signalPending(h.tid, "SigPnd", unix.SIGCONT) || signalPending(h.tid, "ShdPnd", unix.SIGCONT)) {
 			continue
 		}
-		// Not t.tgid: the thread is in another process when SetTracee chose that one,
-		// and the kernel then refuses the signal.
-		unix.Tgkill(ThreadGroup(h.tid), h.tid, h.sig) //nolint:errcheck
+		h.send()
 	}
 	t.held = nil
 }

@@ -210,7 +210,7 @@ func TestDrivingAThreadThatBlocksSIGTRAP(t *testing.T) {
 		nop = []byte{0x1f, 0x20, 0x03, 0xd5}
 	}
 	n := uintptr(len(nop))
-	code := append(append(append([]byte{}, nop...), nop...), trapInstruction()...)
+	code := append(append(append([]byte{}, nop...), nop...), trapInsn...)
 	if err := tr.PokeText(ip, code); err != nil {
 		t.Fatal(err)
 	}
