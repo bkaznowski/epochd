@@ -19,6 +19,9 @@ if ! command -v golangci-lint >/dev/null; then
   exit 1
 fi
 
+# A test that finds ptrace is not permitted fails, instead of being skipped.
+export EPOCHD_REQUIRE_PTRACE=1
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failed=0
@@ -58,7 +61,7 @@ finish() {
 }
 
 # These fail if the machine is busy, so they run last and alone.
-timed='^(TestReliabilityTrackedForkExecIsFast|TestReliabilityIdleTrackedProcessesCostLittle)$'
+timed=$(sh scripts/timed-tests.sh pattern)
 
 lint() {
   for module in . pkg/faketime pkg/faketime/examples/postgres; do

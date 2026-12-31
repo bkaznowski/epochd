@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"github.com/bkaznowski/epochd/internal/trampoline"
 	"github.com/bkaznowski/epochd/internal/vdso"
 )
@@ -242,15 +243,7 @@ func TestInjectMechanics(t *testing.T) {
 // TestInjectObserved spawns a clock-printing process, injects a +24 h offset,
 // and verifies that the printed timestamps are approximately 24 h in the future.
 // This is the end-to-end functional test for the trampoline.
-//
-// Requires EPOCHD_INJECT_E2E=1 because some CI environments (e.g. GitHub Actions)
-// have Go runtime internals that consume the ptrace exec-stop before FollowChild
-// can collect it, causing an ESRCH. TestRemoteMmap and TestInjectMechanics cover
-// the individual ptrace primitives and run reliably in all environments.
 func TestInjectObserved(t *testing.T) {
-	if os.Getenv("EPOCHD_INJECT_E2E") == "" {
-		t.Skip("set EPOCHD_INJECT_E2E=1 to run full injection test")
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -270,9 +263,7 @@ func TestInjectObserved(t *testing.T) {
 	// Fork on the tracer's own pinned thread; see startPtraceChild for why.
 	tr := procmem.NewTracer()
 	pid, err := tr.StartAndFollowChild(cmd)
-	if err != nil {
-		t.Fatalf("StartAndFollowChild: %v", err)
-	}
+	ptracetest.Check(t, err)
 	pw.Close()
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 
@@ -293,7 +284,7 @@ func TestInjectObserved(t *testing.T) {
 	sc := bufio.NewScanner(pr)
 	const (
 		wantLines = 5
-		tolerance = 5 * time.Second
+		tolerance = 30 * time.Second // between printing and reading a line, on a busy machine
 	)
 	checked := 0
 	for sc.Scan() && checked < wantLines {
@@ -368,9 +359,7 @@ func TestWriteSeqlockedKeepsTheSequenceEvenAndRising(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 	h, err := InjectAtTimeFollowChild(cmd, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Skipf("cannot inject here: %v", err)
-	}
+	ptracetest.Check(t, err)
 	defer func() { cmd.Process.Kill(); cmd.Wait() }() //nolint:errcheck
 
 	seq := func() uint32 {

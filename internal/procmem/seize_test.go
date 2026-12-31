@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -182,7 +183,7 @@ func TestSeizeOfAProcessThatDiesMeanwhile(t *testing.T) {
 	err := tr.Seize(pid)
 	tr.Close()
 	if errors.Is(err, unix.EPERM) {
-		t.Skipf("ptrace not permitted here: %v", err)
+		ptracetest.Check(t, err)
 	}
 	if !errors.Is(err, unix.ESRCH) {
 		t.Errorf("Seize = %v, want ESRCH: the process has exited", err)
@@ -247,9 +248,7 @@ func TestLeaveExitWhileDriving(t *testing.T) {
 	tr := NewTracer()
 	defer tr.Close()
 	tr.LeaveExit = true
-	if err := tr.Seize(pid); err != nil {
-		t.Skipf("ptrace not permitted here: %v", err)
-	}
+	ptracetest.Check(t, tr.Seize(pid))
 	time.AfterFunc(100*time.Millisecond, func() { unix.Kill(pid, unix.SIGKILL) }) //nolint:errcheck
 	if err := tr.ContUntilTrap(); err == nil || !strings.Contains(err.Error(), "died") {
 		t.Errorf("ContUntilTrap = %v, want an error that says the process died", err)
@@ -294,7 +293,7 @@ func TestSeizeGivesUpOnAThreadThatCannotStop(t *testing.T) {
 	select {
 	case err := <-done:
 		if errors.Is(err, unix.EPERM) {
-			t.Skipf("ptrace not permitted here: %v", err)
+			ptracetest.Check(t, err)
 		}
 		if err == nil || !strings.Contains(err.Error(), strconv.Itoa(stuck)) {
 			t.Errorf("Seize = %v, want an error that names thread %d", err, stuck)

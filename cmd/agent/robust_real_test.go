@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/agentpb"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -66,9 +67,7 @@ func startGroup(t *testing.T, script string) (cmd *exec.Cmd, stdin io.Writer, li
 		TargetTime:  timestamppb.New(time.Date(2040, 6, 1, 0, 0, 0, 0, time.UTC)),
 		Freeze:      true,
 	})
-	if err != nil {
-		t.Skipf("cannot inject here: %v", err)
-	}
+	ptracetest.Check(t, err)
 	return cmd, stdin, out, svc, resp.HandleId
 }
 
