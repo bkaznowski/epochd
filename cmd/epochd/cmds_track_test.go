@@ -329,3 +329,25 @@ func TestRunTrackLeavesAPausedProgramPaused(t *testing.T) {
 		t.Errorf("run: %v", err)
 	}
 }
+
+// While a program is paused, the others must not have to wait for the next look at it.
+func TestRunTrackIsNotSlowedByAPausedProgram(t *testing.T) {
+	const forty = "i=0; while [ $i -lt 40 ]; do /bin/true; i=$((i+1)); done; "
+	best := func(script string) time.Duration {
+		var least time.Duration
+		for i := range 3 {
+			start := time.Now()
+			runTracked(t, "sh", "-c", script)
+			if d := time.Since(start); i == 0 || d < least {
+				least = d
+			}
+		}
+		return least
+	}
+	plain := best("sleep 60 & " + forty + "kill -KILL $!")
+	paused := best("sleep 60 & kill -STOP $!; " + forty + "kill -KILL $!")
+	t.Logf("40 programs: %v, and %v with another one paused", plain, paused)
+	if paused > 5*plain {
+		t.Errorf("starting 40 programs took %v while another was paused, and %v otherwise", paused, plain)
+	}
+}

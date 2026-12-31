@@ -318,7 +318,7 @@ func (c *controller) handleResolve(w http.ResponseWriter, r *http.Request) {
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		var containers []string
-		for _, cs := range pod.Status.ContainerStatuses {
+		for _, cs := range containerStatuses(pod) {
 			if cs.State.Running != nil {
 				containers = append(containers, cs.Name)
 			}

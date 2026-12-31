@@ -3,10 +3,13 @@
 package diag
 
 import (
+	"github.com/bkaznowski/epochd/internal/preload"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRunWithoutProbesStartsNothing(t *testing.T) {
@@ -94,5 +97,32 @@ func TestReadTrimDropsTheNULThatProcFilesEnd(t *testing.T) {
 	}
 	if got := readTrim(path); got != "unconfined" {
 		t.Errorf("readTrim = %q, want %q", got, "unconfined")
+	}
+}
+
+// A program on a preload clock hands that clock to what it starts. The probe of the vDSO mode
+// must not, or it reads that clock and reports that the mode does not work.
+func TestVDSOProbeOnAPreloadClock(t *testing.T) {
+	pre, err := preload.New(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pre.Close() //nolint:errcheck
+	cmd := exec.Command("true")
+	if err := pre.StartUnchecked(cmd); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Wait() //nolint:errcheck // it was only for its environment
+	for _, kv := range cmd.Env {
+		if name, value, _ := strings.Cut(kv, "="); name == "LD_PRELOAD" || strings.HasPrefix(name, "EPOCHD_") {
+			t.Setenv(name, value)
+		}
+	}
+	if os.Getenv("LD_PRELOAD") == "" {
+		t.Fatal("this test did not get the preload clock")
+	}
+	r := Run(Options{})
+	if c, _ := r.Find("probe: vdso mode"); c.Status != OK {
+		t.Errorf("vdso probe: %+v", c)
 	}
 }
