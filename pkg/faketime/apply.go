@@ -269,7 +269,7 @@ func individualUpdates(handles []*Handle, trackers []*ChildTracker, pre *preload
 		tracked[ct.Handle] = true
 	}
 	return slices.DeleteFunc(handles, func(h *Handle) bool {
-		// Only the active shared clock is updated below. Handles from a
+		// The session writes the active shared clock once. Handles from a
 		// previous Close still need the usual dead-process check.
 		if h.shared && h.pre == pre {
 			h.record(k)
@@ -277,7 +277,6 @@ func individualUpdates(handles []*Handle, trackers []*ChildTracker, pre *preload
 		}
 		return tracked[h]
 	})
-
 }
 
 func (s *Session) dropGone(gone []*Handle) {
@@ -292,5 +291,4 @@ func (s *Session) dropGone(gone []*Handle) {
 		s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return dropped[h] })
 		s.mu.Unlock()
 	}
-
 }
