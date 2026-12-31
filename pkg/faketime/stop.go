@@ -44,6 +44,10 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 	pid := cmd.Process.Pid
 	s.mu.Lock()
 	ct := s.trackerOfLocked(pid)
+	if ct == nil && s.cmds[pid] == cmd && s.forgetWaitedLocked(pid, cmd) {
+		s.mu.Unlock()
+		return nil
+	}
 	_, waited := s.cmdWaiters[pid]
 	ours := ct != nil || waited || s.cmds[pid] == cmd
 	s.mu.Unlock()

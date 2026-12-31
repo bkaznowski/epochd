@@ -110,7 +110,8 @@ func AttachFrozen(pid int, target time.Time) (*Handle, error) {
 // WaitPID is only required for a process the session tracks (WithTracking),
 // because the tracker also waits on it. For any other process, including every
 // process in a preload mode, calling cmd.Wait yourself is safe; just do not call
-// both Wait and WaitPID for the same cmd.
+// both Wait and WaitPID for the same cmd. After a direct Wait, call Prune
+// to release the session’s reference to cmd and its buffers.
 //
 // A SysProcAttr.Pdeathsig on cmd is honoured in every mode. In a ptrace mode the
 // child is forked on a tracer thread that would normally end once the injection
