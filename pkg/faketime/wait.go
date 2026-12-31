@@ -21,6 +21,7 @@ import (
 // from an already-closed channel and so has the same property for free.
 type cmdWaiter struct {
 	started  bool // guarded by Session.mu
+	noChild  bool // Wait itself failed with ECHILD, rather than an output writer
 	canceled atomic.Bool
 	once     sync.Once
 	ws       unix.WaitStatus
@@ -104,6 +105,7 @@ func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 	cw.once.Do(func() {
 		waitErr := cmd.Wait()
 		if cmd.ProcessState == nil {
+			cw.noChild = errors.Is(waitErr, syscall.ECHILD)
 			cw.err = fmt.Errorf("faketime: Session.WaitPID: pid %d: wait did not produce a process state: %w", pid, waitErr)
 			return
 		}
@@ -122,6 +124,9 @@ func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 	})
 	if cmd != nil {
 		s.forgetCmd(pid, cmd)
+	}
+	if stopping && cw.noChild {
+		return cw.ws, nil
 	}
 	// Stop accepts a successful cancellation. Keep the original error for
 	// WaitPID, and never suppress a timeout from a writer.
