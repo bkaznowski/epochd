@@ -147,7 +147,8 @@ translates those deadlines back to real time for `pthread_cond_timedwait` (and
 means "never". In a frozen clock the deadline is never reached, so the wait lasts as long
 in real time as it was asked to in fake time. Translation happens when the call is made, so
 an offset changed while a process is already blocked does not affect that wait, and a
-`timerfd` that was `dup()`ed is not recognised. C++'s `std::future::wait_until` with
+`timerfd` that was `dup()`ed is not recognised, nor is a POSIX timer once 1024 more have been
+created after it. C++'s `std::future::wait_until` with
 `system_clock` is not translated either; `wait_for` is not affected. **`--mode=vdso` does not translate these:** it
 only changes what the process reads, so there the original problem remains. Relative
 timeouts and the monotonic clocks need nothing and behave normally.

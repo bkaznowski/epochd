@@ -261,6 +261,11 @@ thread was, which can be inside the bytes that are about to change. So the threa
 mask is changed for that time with `PTRACE_SETSIGMASK`. The signal stays pending in the
 kernel, and is delivered as it was sent once the thread is let go.
 
+Signals that a thread causes itself are the exception: faults, `SIGTRAP` and `SIGSYS`. The
+kernel takes a handler away if it has to raise one of these while it is blocked. If one
+arrives while epochd stops the thread, the thread goes on to the first instruction of its
+handler, with its own signal mask, and stops there.
+
 ### `Uninstall`, and processes that something else has hooked
 
 `Uninstall` writes the original vDSO bytes back. Usually those are the bytes that the
