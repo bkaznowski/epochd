@@ -12,15 +12,22 @@ cd "$(dirname "$0")/.."
 seconds=${1:-60}
 failures=$PWD/stress-failures
 mkdir -p "$failures"
+# A test that finds ptrace is not permitted fails, instead of being skipped.
+export EPOCHD_REQUIRE_PTRACE=1
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # These measure speed, which means nothing on a machine this busy.
-skip='^(TestReliabilityTrackedForkExecIsFast|TestReliabilityIdleTrackedProcessesCostLittle)$'
+skip=$(sh scripts/timed-tests.sh pattern)
 
 # Package directories, once for each copy to run.
 packages=(pkg/faketime pkg/faketime pkg/faketime/experimental/sharedclock
-  internal/inject internal/procmem internal/preload cmd/agent cmd/controller)
+  internal/inject internal/procmem internal/preload cmd/agent cmd/controller cmd/epochd)
+
+# The tests to run of the packages where not all are about timing. epochd run follows
+# processes with code of its own; the tests of epochd scan are slow, and do not.
+declare -A only=([cmd/epochd]='^TestRun[A-Z]')
 
 for dir in $(printf '%s\n' "${packages[@]}" | sort -u); do
   (cd "$dir" && go test -race -c -o "$tmp/${dir//\//-}.test" .)
@@ -33,7 +40,7 @@ repeat() {
   cd "$dir"
   while [ "$runs" = 0 ] || [ "$SECONDS" -lt "$end" ]; do
     runs=$((runs + 1))
-    if ! "$tmp/$name.test" -test.skip "$skip" -test.timeout 10m >"$log" 2>&1; then
+    if ! "$tmp/$name.test" -test.run "${only[$dir]:-.}" -test.skip "$skip" -test.timeout 10m >"$log" 2>&1; then
       failed=$((failed + 1))
       cp "$log" "$failures/$name.$2.$runs.log"
     fi

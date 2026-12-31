@@ -993,15 +993,20 @@ func TestReliabilityAPIFuzz(t *testing.T) {
 func TestReliabilityTrackedForkExecIsFast(t *testing.T) {
 	needTool(t, "sh", "date")
 	const n = 60
-	out, el, target := runTrackedScript(t, `for i in $(seq 1 60); do /bin/date -u +%s; done`, 60*time.Second)
-	f, got := countFaked(out, target)
-	if got != n || f != n {
-		t.Fatalf("%d of %d faked (of %d)", f, got, n)
+	// Something else on the machine can slow down one try. A tracker that polls slows down all.
+	best := time.Hour
+	for try := 0; try < 3 && best > 8*time.Millisecond; try++ {
+		out, el, target := runTrackedScript(t, `for i in $(seq 1 60); do /bin/date -u +%s; done`, 60*time.Second)
+		f, got := countFaked(out, target)
+		if got != n || f != n {
+			t.Fatalf("%d of %d faked (of %d)", f, got, n)
+		}
+		per := el / n
+		t.Logf("%d sequential tracked fork+exec in %v: %v each", n, el.Round(time.Millisecond), per.Round(10*time.Microsecond))
+		best = min(best, per)
 	}
-	per := el / n
-	t.Logf("%d sequential tracked fork+exec in %v: %v each", n, el.Round(time.Millisecond), per.Round(10*time.Microsecond))
-	if per > 8*time.Millisecond {
-		t.Errorf("a tracked fork+exec took %v on average: the tracker is polling instead of waiting for the kernel's notification", per)
+	if best > 8*time.Millisecond {
+		t.Errorf("a tracked fork+exec took %v on average: the tracker is polling instead of waiting for the kernel's notification", best)
 	}
 }
 
@@ -1026,13 +1031,28 @@ func TestReliabilityIdleTrackedProcessesCostLittle(t *testing.T) {
 		s.Close() //nolint:errcheck
 	})
 	time.Sleep(500 * time.Millisecond)
-	c0, w0 := cpuSeconds(), time.Now()
+	c0, sleeps0, w0 := cpuSeconds(), timesAsleep(t), time.Now()
 	time.Sleep(3 * time.Second)
-	pct := 100 * (cpuSeconds() - c0) / time.Since(w0).Seconds()
-	t.Logf("%d idle tracked processes: %.2f%% of one CPU", n, pct)
-	if pct > 10 { // polling used about 24% here; waiting uses about 5%, and twice that with -race
-		t.Errorf("%d idle tracked processes use %.1f%% of a CPU; they should be waiting, not polling", n, pct)
+	elapsed := time.Since(w0).Seconds()
+	pct := 100 * (cpuSeconds() - c0) / elapsed
+	sleeps := float64(timesAsleep(t)-sleeps0) / elapsed / n
+	t.Logf("%d idle tracked processes: %.2f%% of one CPU, and each made a thread go to sleep %.0f times a second", n, pct, sleeps)
+	if sleeps > 200 { // about 70 when waiting, and 440 when polling every 5 ms
+		t.Errorf("each idle tracked process made a thread go to sleep %.0f times a second; they should be waiting, not polling", sleeps)
 	}
+	if pct > 10 { // about 3%, and up to twice that with -race
+		t.Errorf("%d idle tracked processes use %.1f%% of a CPU; they should cost next to nothing", n, pct)
+	}
+}
+
+// timesAsleep is how often a thread of this process has gone to sleep so far. How often a
+// tracker looks for something to do shows here, whatever the speed of the machine.
+func timesAsleep(t *testing.T) int64 {
+	var u syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
+		t.Fatal(err)
+	}
+	return int64(u.Nvcsw)
 }
 
 // cpuSeconds is this process's user plus system CPU time so far.

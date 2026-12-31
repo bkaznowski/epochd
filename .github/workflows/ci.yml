@@ -17,6 +17,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # ptrace works in every job that runs tests (a process may trace those it started), so a
+  # test that finds it does not fails, instead of being skipped.
+  EPOCHD_REQUIRE_PTRACE: 1
+
 jobs:
   # The test work is split into jobs that run side by side, so a pull request waits for
   # the slowest one and not for the sum. This job keeps the name "Test" because the
@@ -114,7 +119,10 @@ jobs:
         working-directory: pkg/faketime
         run: |
           coverpkg=$(PRINT_COVERPKG=faketime bash ../../scripts/coverage.sh x y z)
-          go test ./... -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
+          go test ./... -skip "$(sh ../../scripts/timed-tests.sh pattern)" -race -count=1 -timeout=10m -coverprofile=coverage-faketime.out -covermode=atomic -coverpkg="$coverpkg"
+
+      - name: Test the speed (pkg/faketime module)
+        run: sh scripts/timed-tests.sh
 
       # A module of its own, so that faketime does not depend on a database driver. Not
       # every runner image comes with PostgreSQL.
@@ -223,12 +231,13 @@ jobs:
         run: |
           # The source is mounted read-only and copied, so the tests cannot dirty the checkout.
           docker run --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
-            -e SETUP -v "$PWD:/src:ro" "golang:${VARIANT}" sh -c '
+            -e SETUP -e EPOCHD_REQUIRE_PTRACE -v "$PWD:/src:ro" "golang:${VARIANT}" sh -c '
               set -e
               eval "$SETUP"
               cp -a /src /w
               cd /w/pkg/faketime
-              go test ./... -count=1 -timeout=10m'
+              go test ./... -skip "$(sh ../../scripts/timed-tests.sh pattern)" -count=1 -timeout=10m
+              sh ../../scripts/timed-tests.sh'
 
   # Merges the two modules' profiles and drops files that are not worth measuring; the
   # list, with the reason for each, is in scripts/coverage.sh. It needs only the
@@ -349,7 +358,8 @@ jobs:
         run: |
           go build ./...
           go vet ./...
-          go test ./... -count=1 -timeout=10m
+          go test ./... -skip "$(sh ../../scripts/timed-tests.sh pattern)" -count=1 -timeout=10m
+          sh ../../scripts/timed-tests.sh
 
   lint:
     name: Lint

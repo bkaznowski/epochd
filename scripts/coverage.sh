@@ -50,6 +50,7 @@ EXCLUDE=(
   '/internal/agentpb/'              # protoc-generated gRPC stubs
   '/internal/trampoline/internal/'  # assembler used only to build the trampoline blob
   '/internal/elftest/'              # builds ELF files for other packages' tests; test support, not product
+  '/internal/ptracetest/'           # decides whether a test is skipped; test support, not product
   '/test/targets/'                  # helper binaries the integration tests run
   '/test/ptrace-probe/'             # standalone diagnostic program for bug reports
   '/cmd/agent/main.go'              # flag parsing, signal handling and server wiring; run by the e2e job
