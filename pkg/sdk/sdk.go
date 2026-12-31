@@ -54,6 +54,10 @@ func (c *Client) WithToken(token string) *Client {
 	return &cp
 }
 
+// activeTimeout bounds how long the helpers wait for the containers, which normally have
+// the fake time as soon as the timeshift is created.
+const activeTimeout = time.Minute
+
 // cleanupTimeout bounds the cleanup calls WithTime makes after its caller's
 // context may already be gone.
 const cleanupTimeout = 30 * time.Second
@@ -334,6 +338,9 @@ func (c *Client) Resolve(ctx context.Context, ns, labelSelector string) ([]api.R
 // container in the timeshift reports a successful injection (Status non-nil,
 // no Error field) or until ctx is cancelled.
 //
+// A timeshift that has no containers at the moment, because all its pods are gone, is
+// not active: WaitForActive waits for a pod that replaces them. So give ctx a deadline.
+//
 // A per-container injection error is returned immediately rather than retried
 // — it indicates the agent rejected the injection and retrying is not useful.
 //
@@ -349,23 +356,26 @@ func (c *Client) WaitForActive(ctx context.Context, id string) error {
 			return fmt.Errorf("sdk: WaitForActive: %w", err)
 		}
 
-		allReady := true
+		waiting := "it has no containers"
+		if len(st.Containers) > 0 {
+			waiting = ""
+		}
 		for _, cs := range st.Containers {
 			if cs.Error != "" {
 				return fmt.Errorf("sdk: WaitForActive: container %s/%s: %s",
 					cs.Pod, cs.Container, cs.Error)
 			}
 			if cs.Status == nil {
-				allReady = false
+				waiting = cs.Pod + "/" + cs.Container + " has not confirmed the fake time"
 			}
 		}
-		if allReady {
+		if waiting == "" {
 			return nil
 		}
 
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("sdk: WaitForActive: %s: %w", waiting, ctx.Err())
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
@@ -437,32 +447,36 @@ func withTimeMode(
 	returned := false
 	defer func() {
 		if !returned {
-			c.cleanup(ctx, ts.ID)
+			c.cleanup(ctx, ts.ID) //nolint:errcheck // there is nobody to tell
 		}
 	}()
 
-	if err := missedError(ts); err != nil {
-		return fmt.Errorf("sdk: WithTime: %w", err)
+	if err = c.confirm(ctx, ts); err != nil {
+		err = fmt.Errorf("sdk: WithTime: %w", err)
+	} else {
+		err = fn(ctx, ts)
 	}
-	if err := c.WaitForActive(ctx, ts.ID); err != nil {
-		return fmt.Errorf("sdk: WithTime: %w", err)
-	}
-
-	fnErr := fn(ctx, ts)
 	returned = true
 
-	// The caller's context may be spent by now (a test deadline that fn ran into,
-	// say); the delete must still go out, or the containers stay on a fake clock
-	// until the TTL catches them.
-	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	if delErr := c.DeleteTimeshift(delCtx, ts.ID); delErr != nil {
-		if fnErr != nil {
-			return fmt.Errorf("sdk: WithTime fn failed (%w); also failed to delete timeshift %s: %v", fnErr, ts.ID, delErr)
-		}
+	delErr := c.cleanup(ctx, ts.ID)
+	switch {
+	case delErr == nil:
+		return err
+	case err == nil:
 		return fmt.Errorf("sdk: WithTime delete timeshift %s: %w", ts.ID, delErr)
+	default:
+		return fmt.Errorf("%w; also failed to delete timeshift %s: %w", err, ts.ID, delErr)
 	}
-	return fnErr
+}
+
+// confirm returns nil once every container that ts was created for has the fake time.
+func (c *Client) confirm(ctx context.Context, ts *Timeshift) error {
+	if err := missedError(ts); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, activeTimeout)
+	defer cancel()
+	return c.WaitForActive(ctx, ts.ID)
 }
 
 // missedError returns an error if creating ts left some of the matching containers on
@@ -475,12 +489,13 @@ func missedError(ts *Timeshift) error {
 	return fmt.Errorf("not every matching container could be put on the fake clock: %s", strings.Join(ts.Warnings, "; "))
 }
 
-// cleanup deletes a timeshift on a path where the caller's context may already
-// be cancelled, which must not stop the delete from being sent.
-func (c *Client) cleanup(ctx context.Context, id string) {
+// cleanup deletes a timeshift. The caller's context may be spent by now (a test deadline
+// that fn ran into, say); the delete must still go out, or the containers stay on a fake
+// clock until the TTL catches them.
+func (c *Client) cleanup(ctx context.Context, id string) error {
 	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	_ = c.DeleteTimeshift(delCtx, id)
+	return c.DeleteTimeshift(delCtx, id)
 }
 
 // ---------------------------------------------------------------------------

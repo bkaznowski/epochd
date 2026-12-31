@@ -2,6 +2,7 @@ package sdk_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -51,7 +52,7 @@ func TestWithTimeTWaitsForActive(t *testing.T) {
 	t.Run("inner", func(t *testing.T) {
 		sdk.WithTimeT(t, client, "default", "app=svc", time.Now(), time.Hour, func(t *testing.T, _ *sdk.Timeshift) {
 			ran = true
-			if n := fs.statusNotReadyCount.Load(); n > 0 {
+			if !fs.sentReady.Load() {
 				t.Error("fn ran before the containers had the fake time")
 			}
 		})
@@ -61,6 +62,67 @@ func TestWithTimeTWaitsForActive(t *testing.T) {
 	}
 	if fs.stored != nil {
 		t.Error("the timeshift was left behind")
+	}
+}
+
+// All pods of a timeshift can go while it is waited for. That is not success.
+func TestWaitForActiveNeedsAContainer(t *testing.T) {
+	client, fs := startFake(t)
+	ts, err := client.CreateTimeshift(context.Background(), "default", "app=svc", time.Now(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.noContainersCount.Store(2)
+	if err := client.WaitForActive(context.Background(), ts.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !fs.sentReady.Load() {
+		t.Error("returned before a container had the fake time")
+	}
+
+	fs.noContainersCount.Store(1 << 30)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = client.WaitForActive(ctx, ts.ID)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "no containers") {
+		t.Errorf("with no containers: %v", err)
+	}
+}
+
+// A timeshift that could not be deleted may still be in force, so the error has to say so
+// whatever else went wrong.
+func TestWithTimeReportsAFailedDelete(t *testing.T) {
+	errFn := errors.New("fn failed")
+	for name, tc := range map[string]struct {
+		status string
+		fn     error
+		want   string
+	}{
+		"fn works":             {want: "node unreachable"},
+		"fn fails":             {fn: errFn, want: "fn failed"},
+		"containers not ready": {status: "refused", want: "refused"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, fs := startFake(t)
+			fs.failDelete, fs.statusContainerError = true, tc.status
+			err := sdk.WithTime(context.Background(), client, "default", "app=svc", time.Now(), time.Hour,
+				func(context.Context, *sdk.Timeshift) error { return tc.fn })
+			if err == nil {
+				t.Fatal("no error")
+			}
+			for _, want := range []string{tc.want, "node unreachable", fs.stored.ID} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error %q does not say %q", err, want)
+				}
+			}
+			if tc.fn != nil && !errors.Is(err, tc.fn) {
+				t.Errorf("%v does not wrap the error of fn", err)
+			}
+			var apiErr *sdk.APIError
+			if !errors.As(err, &apiErr) {
+				t.Errorf("%v does not wrap the error of the delete", err)
+			}
+		})
 	}
 }
 
