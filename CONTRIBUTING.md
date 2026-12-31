@@ -106,7 +106,8 @@ epochd/
 │   ├── auth/             # Tokens and TLS for the agent and controller
 │   ├── k8sresolve/       # Container ID → PID resolution via /proc
 │   ├── log/              # Logging set-up of the daemons
-│   └── elftest/          # Builds ELF files for tests
+│   ├── elftest/          # Builds ELF files for tests
+│   └── ptracetest/       # Tells tests whether ptrace is permitted
 ├── proto/                # Protobuf source for the agent gRPC API
 ├── deploy/               # Kubernetes manifests
 ├── e2e/                  # End-to-end tests, on a kind cluster
