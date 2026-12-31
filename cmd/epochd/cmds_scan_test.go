@@ -774,3 +774,20 @@ func TestScanTakesFlagsThatLookLikeExec(t *testing.T) {
 		s.cleanup()
 	}
 }
+
+func TestScanCommandKeepsFraction(t *testing.T) {
+	const stamp = "2030-01-01T00:00:00.999000001Z"
+	d, err := parseScanDate(stamp, time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, goTool := range []bool{false, true} {
+		s := scanner{self: "epochd", cache: t.TempDir(), goTool: goTool, command: []string{"go", "test"}}
+		cmd := s.commandAt(t.Context(), d.Time)
+		if !slices.Contains(cmd.Args, "--time="+stamp) && !slices.ContainsFunc(cmd.Env, func(v string) bool {
+			return strings.HasPrefix(v, "GOFLAGS=") && strings.Contains(v, "--time="+stamp+" ")
+		}) {
+			t.Errorf("goTool=%t: missing --time=%s", goTool, stamp)
+		}
+	}
+}

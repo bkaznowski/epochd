@@ -56,6 +56,7 @@ epochd scan --at=2030-06-01 -- npm test         # only this date
 epochd scan --within=2y -- go test ./...        # no error for later failures
 epochd scan --json -- go test ./... &gt; scan.json
 epochd scan --junitxml=scan.xml -- go test ./...</code></pre>
+<p>With <code>--at</code>, a date means noon in the local time zone. An RFC 3339 timestamp sets the starting instant, including any fractional seconds.</p>
 <figure>
 <video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="1212" poster="demo/scan.png" src="demo/scan.mp4" aria-label="epochd scan runs a test at six dates and finds that it fails from 14 March 2028"></video>
 <video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1320" poster="demo/scan-phone.png" src="demo/scan-phone.mp4" aria-label="epochd scan runs a test at six dates and finds that it fails from 14 March 2028"></video>

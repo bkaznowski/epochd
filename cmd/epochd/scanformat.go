@@ -90,7 +90,7 @@ func (s *scanner) writeJSON(w io.Writer, failed bool) error {
 		r.TimeBombs = append(r.TimeBombs, b)
 	})
 	for _, c := range s.checked {
-		r.Dates = append(r.Dates, scanJSONDate{c.date.Name, c.date.Time.Truncate(time.Second), c.date.Why, strings.ToLower(c.verdict)})
+		r.Dates = append(r.Dates, scanJSONDate{c.date.Name, c.date.Time, c.date.Why, strings.ToLower(c.verdict)})
 	}
 	for _, l := range s.leftOut {
 		r.LeftOut = append(r.LeftOut, scanJSONLeft{l.place, l.test, l.reason})

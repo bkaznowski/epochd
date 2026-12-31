@@ -284,7 +284,7 @@ func (s *scanner) cleanup() {
 
 // commandAt builds the command with its clock starting at t.
 func (s *scanner) commandAt(ctx context.Context, t time.Time) *exec.Cmd {
-	stamp := t.Format(time.RFC3339)
+	stamp := t.Format(time.RFC3339Nano)
 	// Say that the cache was cleaned at t. Otherwise the first go to run there cleans it,
 	// and deletes what others running at the same time have just written.
 	os.WriteFile(filepath.Join(s.cache, "trim.txt"), strconv.AppendInt(nil, t.Unix(), 10), 0o600) //nolint:errcheck // at worst it is cleaned

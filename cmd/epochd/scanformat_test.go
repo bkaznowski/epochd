@@ -140,3 +140,26 @@ func TestScanChecksTheFileFirst(t *testing.T) {
 		t.Error("--list with --json is no error")
 	}
 }
+
+func TestScanJSONDatePrecision(t *testing.T) {
+	d, err := parseScanDate("2030-01-01T00:00:00.75Z", time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builtins, err := pickDates(scanDates(d.Time), "in-1-year")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := scanner{checked: []scanChecked{{date: d}, {date: builtins[0]}}}
+	var buf bytes.Buffer
+	if err := s.writeJSON(&buf, false); err != nil {
+		t.Fatal(err)
+	}
+	var report scanJSON
+	if err := json.Unmarshal(buf.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Dates) != 2 || !report.Dates[0].Time.Equal(d.Time) || report.Dates[1].Time.Nanosecond() != 0 {
+		t.Errorf("expected fractional --at and whole-second built-in date, got %v", report.Dates)
+	}
+}
