@@ -9,6 +9,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1046,6 +1047,8 @@ func TestDeadlines(t *testing.T) {
 		{"40 years ahead", now.AddDate(40, 0, 0), false},
 		{"frozen in 2001", time.Unix(1_000_000_000, 0), true},
 		{"frozen in 2096", time.Unix(4_000_000_000, 999_999_999), true},
+		{"2 January 1970", time.Unix(86400, 0), false},
+		{"frozen in 1970", time.Unix(86400, 0), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1058,6 +1061,21 @@ func TestDeadlines(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer h.Close()
+			runDeadlineTest(t, h, prog)
+		})
+	}
+	// The offsets with the most to lose if gettimeofday cuts off microseconds too soon.
+	for _, nsec := range []int64{-999, 999} {
+		t.Run(fmt.Sprintf("a day and %dns ahead", nsec), func(t *testing.T) {
+			t.Parallel()
+			h, err := New(now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			if err := h.write(86400, nsec, trampoline.MaskEnabled); err != nil {
+				t.Fatal(err)
+			}
 			runDeadlineTest(t, h, prog)
 		})
 	}

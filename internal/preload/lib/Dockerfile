@@ -15,6 +15,10 @@
 #     when the library is loaded, which is how an LD_PRELOAD library normally
 #     reaches libc anyway.
 #
+# -ftls-model=initial-exec keeps clock_gettime safe in a signal handler (see
+# epochd_preload.c). It suits only a library that is there when the program starts,
+# which a preloaded one is.
+#
 # The checks below fail the build if either regresses, and the verify-* stages
 # load the finished library into a real glibc and a real musl system and check
 # that it moves the clock.
@@ -32,7 +36,7 @@ RUN set -eu; mkdir /out; \
       arch=${t%%:*}; cross=${t#*:}; lib=/out/libepochd_preload_$arch.so; \
       ${cross}gcc -std=gnu11 -shared -fPIC -O2 -Wall -Wextra -Werror \
           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
-          -nodefaultlibs \
+          -nodefaultlibs -ftls-model=initial-exec \
           $([ $arch = arm64 ] && echo -mno-outline-atomics) \
           -Wl,--build-id=none -Wl,-z,relro,-z,now -s \
           -o $lib /src/epochd_preload.c; \

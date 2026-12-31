@@ -211,8 +211,18 @@ func newHandle(parent string, init func(*Handle) error) (h *Handle, err error) {
 // SetTime sets the clock to target in advancing mode, taking effect for every
 // process using this Handle without stopping any of them.
 func (h *Handle) SetTime(target time.Time) error {
-	sec, nsec := trampoline.Offset(target, time.Now())
+	sec, nsec := trampoline.Offset(target, kernelNow())
 	return h.write(sec, nsec, trampoline.MaskEnabled)
+}
+
+// kernelNow asks the kernel for the time, and not time.Now: this program can be on a
+// fake clock itself, and the library adds the offset to what the kernel says.
+func kernelNow() time.Time {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_REALTIME, &ts); err != nil { // a system call: it does not use the vDSO
+		return time.Now()
+	}
+	return time.Unix(ts.Unix())
 }
 
 // Freeze stops the clock at target: every read returns exactly target until
