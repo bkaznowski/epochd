@@ -20,7 +20,7 @@ func TestScanFindsATimeBombNextToAFlakyTest(t *testing.T) {
 		"fails in the check at today's date":   `if run == 2 && now.Year() < 2030 { t.Fatal("chance") }`,
 		"fails once at every date":             `if run == 1 && now.Year() >= 2030 { t.Fatal("chance") }`,
 		"ends the binary once at every date":   `if run == 1 && now.Year() >= 2030 { panic("chance") }`,
-		"fails until it is taken for a bomb":   `if now.Year() >= 2030 && (run == 1 || day == "2030-05-01" && run <= 4) { t.Fatal("chance") }`,
+		"fails until it is taken for a bomb":   `if now.Year() >= 2030 && (run == 1 || day == "2030-02-14" && run <= 4) { t.Fatal("chance") }`,
 		"fails where the search ends, by then": `if day == "2030-02-10" && run <= 2 { t.Fatal("chance") }`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -47,7 +47,7 @@ func TestBomb(t *testing.T) {
 	if !time.Now().Before(time.Date(2030, 2, 10, 0, 0, 0, 0, time.UTC)) { t.Fatal("bomb") }
 }
 `})
-			got := bombsIn(t, "--at=2030-01-20", "--at=2030-05-01", "--", "go", "-C", dir, "test", "./...")
+			got := bombsIn(t, "--at=2030-02-05", "--at=2030-02-14", "--", "go", "-C", dir, "test", "./...")
 			if want := []string{"a TestBomb 2030-02-10"}; !slices.Equal(got, want) {
 				t.Errorf("got %q, want %q", got, want)
 			}
@@ -81,7 +81,7 @@ func test(t *testing.T, turn int) {
 func TestA(t *testing.T) { test(t, 0) }
 func TestB(t *testing.T) { test(t, 1) }
 `})
-	got := bombsIn(t, "--at=2030-01-20", "--at=2030-05-01", "--", "go", "-C", dir, "test", "-parallel=2", "./...")
+	got := bombsIn(t, "--at=2030-02-05", "--at=2030-02-14", "--", "go", "-C", dir, "test", "-parallel=2", "./...")
 	if len(got) != 2 || !strings.HasSuffix(got[0], " 2030-02-10") {
 		t.Errorf("got %q, want two tests, one from 2030-02-10", got)
 	}

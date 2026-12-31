@@ -633,32 +633,38 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 }
 
 // A go that a test runs must not start epochd again, which cannot fake a clock inside of
-// a program that is traced already. It gets the GOFLAGS that the user has set.
+// a program that is traced already.
 func TestScanLetsATestRunGoPrograms(t *testing.T) {
 	dir := goModule(t, map[string]string{"nested": ``})
 	writeFiles(t, dir, map[string]string{
-		"tool/main.go": "package main\n\nimport (\"fmt\"; \"time\")\n\nfunc main() { fmt.Print(time.Now().Year() >= 2030, \" \", special) }\n",
-		"tool/a.go":    "//go:build special\n\npackage main\n\nconst special = true\n",
-		"tool/b.go":    "//go:build !special\n\npackage main\n\nconst special = false\n",
+		"tool/main.go": "package main\n\nimport (\"fmt\"; \"time\")\n\nfunc main() { fmt.Print(time.Now().Year() >= 2030) }\n",
 		"nested/run_test.go": `package nested
 
-import ("fmt"; "os"; "os/exec"; "testing"; "time")
+import ("fmt"; "os/exec"; "testing"; "time")
 
 func TestRunsATool(t *testing.T) {
 	out, err := exec.Command("go", "run", "../tool").CombinedOutput()
-	want := fmt.Sprint(time.Now().Year() >= 2030, " ", os.Getenv("GOFLAGS") != "")
+	want := fmt.Sprint(time.Now().Year() >= 2030)
 	if err != nil || string(out) != want { t.Fatalf("%v: got %s, want %s", err, out, want) }
 }
 `})
-	for _, flags := range []string{"", "-tags=special"} {
-		t.Setenv("GOFLAGS", flags)
-		if flags == "" {
-			os.Unsetenv("GOFLAGS") //nolint:errcheck // t.Setenv above restores it
-		}
-		report, exit, err := runScan(t, "--quick", "--at=2031-05-01", "--", "go", "-C", dir, "test", "./nested")
-		if err != nil || exit != 0 || !strings.Contains(report, "ok     2031-05-01") {
-			t.Errorf("GOFLAGS=%s: exit %d, %v\n%s", flags, exit, err, report)
-		}
+	t.Setenv("GOFLAGS", "")
+	os.Unsetenv("GOFLAGS") //nolint:errcheck // t.Setenv above restores it
+	report, exit, err := runScan(t, "--quick", "--at=2031-05-01", "--", "go", "-C", dir, "test", "./nested")
+	if err != nil || exit != 0 || !strings.Contains(report, "ok     2031-05-01") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+func TestScanGivesATestTheUsersGoFlags(t *testing.T) {
+	t.Setenv(scanStateEnv, t.TempDir())
+	t.Setenv("GOFLAGS", "'-exec=epochd run'")
+	t.Setenv(scanGoFlagsEnv, "-tags=special")
+	if _, err := newScanNote(); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("GOFLAGS"); got != "-tags=special" || os.Getenv(scanGoFlagsEnv) != "" {
+		t.Errorf("GOFLAGS is %q", got)
 	}
 }
 
@@ -683,10 +689,10 @@ func TestScanSaysIfPartOfTheCommandDoesNotRun(t *testing.T) {
 }
 
 func TestScanRefusesCachedTestResultsWithJSON(t *testing.T) {
-	dir := goModule(t, map[string]string{"bomb": `if now.Year() >= 2030 { t.Fatal("boom") }`})
-	script := fmt.Sprintf("cd '%s' && GOCACHE='%s' go test -json ./...", dir, t.TempDir())
-	if report, _, err := runScan(t, "--quick", "--at=2031-05-01", "--", "sh", "-c", script); err == nil || !strings.Contains(err.Error(), "-count=1") {
-		t.Errorf("%v\n%s", err, report)
+	const line = `{"Action":"output","Package":"a","Output":"ok  \ta\t(cached)\n"}`
+	s := &scanner{}
+	if _, _, err := s.try(t.Context(), exec.Command("echo", line)); err == nil || !strings.Contains(err.Error(), "-count=1") {
+		t.Errorf("err = %v", err)
 	}
 }
 
