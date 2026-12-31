@@ -32,7 +32,8 @@ func TestChildrenAreTheSameWithoutTheKernelsLists(t *testing.T) {
 	for range 3 {
 		go func() {
 			runtime.LockOSThread() // each is the child of another thread
-			cmd := exec.Command("sh", "-c", "sleep 300 & sleep 300")
+			// Without the wait, some shells run the last command in their own place.
+			cmd := exec.Command("sh", "-c", "sleep 300 & sleep 300 & wait")
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			if err := cmd.Start(); err != nil {
 				t.Error(err)
