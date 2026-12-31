@@ -3,6 +3,7 @@
 package procmem
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,14 +18,6 @@ import (
 
 	"golang.org/x/sys/unix"
 )
-
-// trapInstruction is what makes a thread stop with a SIGTRAP.
-func trapInstruction() []byte {
-	if runtime.GOARCH == "arm64" {
-		return []byte{0, 0, 0x20, 0xd4} // brk #0
-	}
-	return []byte{0xcc} // int3
-}
 
 // driveThread makes the Tracer drive its tracee in both of the ways it has: over one
 // instruction, and up to a trap. It leaves the thread as it was.
@@ -54,7 +47,7 @@ func trapHere(t *testing.T, tr *Tracer, ip uintptr) {
 	if _, err := ReadMem(tr.pid, ip, orig); err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.PokeText(ip, trapInstruction()); err != nil {
+	if err := tr.PokeText(ip, trapInsn); err != nil {
 		t.Fatal(err)
 	}
 	if err := tr.ContUntilTrap(); err != nil {
@@ -62,6 +55,117 @@ func trapHere(t *testing.T, tr *Tracer, ip uintptr) {
 	}
 	if err := tr.PokeText(ip, orig); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A SIGTRAP that somebody sends just before the thread reaches the trap takes the place of
+// the one for the trap: the kernel keeps one of each. The thread must stop there all the
+// same, and the program get what was sent. That is rare, so this puts the thread where it
+// is then: past the trap, with only the SIGTRAP that was sent.
+func TestTrapWhenASentSIGTRAPStandsForIt(t *testing.T) {
+	pid := startSleep(t)
+	tr := seizeToDrive(t, pid)
+	regs, err := tr.GetRegs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := instructionPointer(regs) &^ 15
+	code := bytes.Repeat(trapInsn, 32/len(trapInsn)) // it stops at the next one if it goes on
+	if err := tr.PokeText(ip, code); err != nil {
+		t.Fatal(err)
+	}
+	driven := *regs
+	noRestart(&driven)
+	want := ip + trapAdvance
+	setInstructionPointer(&driven, want)
+	if err := tr.SetRegs(&driven); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Tgkill(pid, pid, unix.SIGTRAP); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.ContUntilTrap(); err != nil {
+		t.Fatal(err)
+	}
+	at, err := tr.GetRegs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := instructionPointer(at); got != want {
+		t.Errorf("the thread went on for %d bytes after the trap", got-want)
+	}
+	if err := tr.RequeueSignals(); err != nil {
+		t.Fatal(err)
+	}
+	if own := peekSignals(t, tr, 0); len(own) != 1 || own[0].signo != int32(unix.SIGTRAP) {
+		t.Errorf("waiting for the thread: %+v, want the SIGTRAP that was sent", own)
+	}
+}
+
+// peekSignals returns the signals that wait for a stopped thread, or for its whole process.
+func peekSignals(t *testing.T, tr *Tracer, shared uint32) []childInfo {
+	t.Helper()
+	const ptracePeekSiginfo = 0x4209
+	args := struct {
+		off   uint64
+		flags uint32
+		nr    int32
+	}{flags: shared, nr: 8}
+	infos := make([]childInfo, args.nr)
+	err := tr.do(func() error {
+		n, _, e := unix.Syscall6(unix.SYS_PTRACE, ptracePeekSiginfo, uintptr(tr.pid), uintptr(unsafe.Pointer(&args)), uintptr(unsafe.Pointer(&infos[0])), 0, 0)
+		if e != 0 {
+			return e
+		}
+		infos = infos[:n]
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("PTRACE_PEEKSIGINFO: %v", err)
+	}
+	return infos
+}
+
+// SIGTRAP and SIGSYS get through to a thread that is driven, even if the program blocks
+// them. One that waited must wait again afterwards, for whom it was sent to and with its
+// value: another thread can be in sigwait for it.
+func TestDrivingKeepsBlockedSignalsThatWait(t *testing.T) {
+	const siQueue = -1
+	for _, sig := range []unix.Signal{unix.SIGTRAP, unix.SIGSYS} {
+		t.Run(unix.SignalName(sig), func(t *testing.T) {
+			// A program starts with the mask of the thread that starts it.
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			blocked, old := signalSet(sig), uint64(0)
+			mask := func(how int, set, old *uint64) {
+				if _, _, e := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, uintptr(how), uintptr(unsafe.Pointer(set)), uintptr(unsafe.Pointer(old)), 8, 0, 0); e != 0 {
+					t.Fatal(e)
+				}
+			}
+			mask(unix.SIG_BLOCK, &blocked, &old)
+			pid := startSleep(t)
+			mask(unix.SIG_SETMASK, &old, nil)
+			if !signalPending(pid, "SigBlk", sig) {
+				t.Fatal("the program does not block the signal: the scenario did not arise")
+			}
+
+			info := childInfo{signo: int32(sig), code: siQueue, pid: int32(os.Getpid()), status: 77}
+			if _, _, e := unix.Syscall(unix.SYS_RT_SIGQUEUEINFO, uintptr(pid), uintptr(sig), uintptr(unsafe.Pointer(&info))); e != 0 {
+				t.Fatal(e)
+			}
+			tr := seizeToDrive(t, pid)
+			driveToTrap(t, tr)
+			if err := tr.RequeueSignals(); err != nil {
+				t.Fatal(err)
+			}
+			if own := peekSignals(t, tr, 0); len(own) != 0 {
+				t.Errorf("%d signals wait for the main thread alone, want none", len(own))
+			}
+			all := peekSignals(t, tr, 1)
+			if len(all) != 1 || all[0].signo != int32(sig) || all[0].code != siQueue || all[0].status != 77 {
+				t.Errorf("waiting for the process: %+v, want signal %d with code %d and value 77", all, sig, siQueue)
+			}
+		})
 	}
 }
 

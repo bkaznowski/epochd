@@ -166,7 +166,13 @@ type scanner struct {
 	tests   map[string][]string // the tests to leave out of the others
 	left    string              // how much is left out, in words
 	leftOut []scanLeftOut       // what is left out
-	record  bool                // keep the output of the test binaries of the next run
+	record  string              // if set, keep the output of the test binaries of the next run; see scanNote
+
+	// What is known so far. See scansearch.go.
+	passes []scanPass
+	bombs  []scanFailed // the tests that fail because of the date
+	flaky  []scanFailed // those that fail by chance
+	worked []scanPass   // when each of bombs was seen to work
 
 	// What to tell at the end. See scanresult.go.
 	now      time.Time
@@ -195,7 +201,11 @@ func (s *scanner) prepare() error {
 			return err
 		}
 		for _, a := range append(strings.Fields(s.goFlags), s.command...) {
-			if a = strings.Trim(a, `"'`); strings.HasPrefix(a, "-exec") || strings.HasPrefix(a, "--exec") {
+			a = strings.Trim(a, `"'`)
+			if a == "-args" || a == "--args" {
+				break // the rest is for the test binary
+			}
+			if name, _, _ := strings.Cut(a, "="); name == "-exec" || name == "--exec" {
 				return errors.New("scan uses go's -exec flag itself, so it cannot be combined with another one")
 			}
 		}
@@ -222,6 +232,11 @@ func (s *scanner) prepare() error {
 		}
 	}
 	return nil
+}
+
+// isGoTest reports whether the command is go test, or gotestsum, which runs that.
+func (s *scanner) isGoTest() bool {
+	return s.goTool && (filepath.Base(s.command[0]) != "go" || slices.Contains(s.command, "test"))
 }
 
 // goFlags returns the GOFLAGS that command, go or gotestsum, uses. It asks go, as they may
@@ -282,6 +297,9 @@ func (s *scanner) commandAt(ctx context.Context, t time.Time) *exec.Cmd {
 		cmd = exec.CommandContext(ctx, s.command[0], s.command[1:]...)
 		flags := strings.TrimSpace(s.goFlags + fmt.Sprintf(` -count=1 '-exec=env "GOCACHE=%s" "%s" run --quiet --track --time=%s --'`, s.cache, s.self, stamp))
 		cmd.Env = append(os.Environ(), "GOFLAGS="+flags, scanStateEnv+"="+s.state)
+		if own, ok := os.LookupEnv("GOFLAGS"); ok {
+			cmd.Env = append(cmd.Env, scanGoFlagsEnv+"="+own)
+		}
 	} else {
 		args := append([]string{"run", "--quiet", "--track", "--time=" + stamp, "--"}, s.command...)
 		cmd = exec.CommandContext(ctx, s.self, args...)
@@ -315,16 +333,17 @@ func (s *scanner) try(ctx context.Context, cmd *exec.Cmd) (ok bool, output strin
 	if runErr != nil && !errors.As(runErr, &exit) {
 		return false, "", runErr
 	}
-	if cachedTest.Match(buf.Bytes()) {
+	output = plainText(buf.String())
+	if cachedTest.MatchString(output) {
 		return false, "", errors.New("go test reused an earlier pass, so a scan would find nothing. " +
 			"This happens if the command sets its own GOCACHE. Add -count=1 to its go test")
 	}
-	return runErr == nil, buf.String(), nil
+	return runErr == nil, output, nil
 }
 
 // scan runs the command at the current date, to be sure that it works there, and
 // then at each of dates. A failure is checked again, to be sure that the date is the
-// cause, and then the day it starts is looked for. It returns how many failures there
+// cause, and then the day it starts is looked for. It returns how many findings there
 // are, without those that start after s.limit.
 func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err error) {
 	// Before anything is blamed on a date, check that a clock can be faked at all.
@@ -335,9 +354,15 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 
 	fmt.Fprintf(s.out, "%-6s %-15s ", "", "today")
 	now := time.Now()
-	ok, failing, out, err := s.runAt(ctx, now, nil)
+	r, err := s.runAt(ctx, now, nil)
 	if err != nil {
 		return 0, err
+	}
+	ok, out, failing := r.ok, r.output, dirsOf(r.failed)
+	if s.isGoTest() && (ok && len(r.passed) == 0 || len(failing) == 0 && ranNoTest(out)) {
+		fmt.Fprintln(s.out, "runs no tests")
+		s.show(out)
+		return 0, errors.New("the command runs no tests, so a scan would find nothing. Check its packages, its -run and its -tags")
 	}
 	if ok {
 		fmt.Fprintln(s.out, "works")
@@ -349,35 +374,40 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 		return 0, errors.New("the command fails at today's date, so the other dates would show nothing. Check that it passes on its own first")
 	}
 
-	passes := []scanPass{{at: now}}
+	s.passes = []scanPass{{at: now}}
 	var failures []scanFailure
 	failed, unsteady := 0, 0
 	for _, d := range dates {
 		began := time.Now()
-		s.record = s.quick // otherwise confirm does it
-		ok, dirs, out, err := s.runAt(ctx, d.Time, nil)
-		s.record = false
+		if s.quick {
+			s.record = "plain" // it is shown, so without marks. If not quick, confirm needs a record.
+		}
+		r, err := s.runAt(ctx, d.Time, nil)
+		s.record = ""
 		if err != nil {
 			return 0, err
 		}
-		confirmed := !ok
-		tests := failedIn(s.outputs(), dirs)
+		ok, out, tests := r.ok, r.output, r.failed
 		if !ok && !s.quick {
-			if confirmed, dirs, tests, err = s.confirm(ctx, d.Time, dirs); err != nil {
+			again, err := s.recordAt(ctx, d.Time, dirsOf(tests))
+			if err != nil {
+				return 0, err
+			}
+			if tests, err = s.confirm(ctx, d.Time, again, false); err != nil {
 				return 0, err
 			}
 		}
 		verdict := "ok"
 		switch {
 		case ok:
-			passes = append(passes, scanPass{at: d.Time})
-		case confirmed:
+			s.passes = append(s.passes, scanPass{at: d.Time})
+		case len(tests) > 0:
 			verdict = "FAIL"
 			failed++
-			if len(tests) == 0 && s.printed == "" {
+			if s.printed == "" && !slices.ContainsFunc(tests, func(t scanFailed) bool { return t.name != "" }) {
 				s.printed = out
 			}
-			failures = append(failures, scanFailure{d, dirs, tests})
+			failures = append(failures, scanFailure{d, failsAt(d.Time, r.took), tests})
 		default:
 			verdict = "flaky"
 			unsteady++
@@ -389,18 +419,24 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 		}
 	}
 
-	bad = failed
 	if failed > 0 && !s.quick {
-		if bad, err = s.findStarts(ctx, failures, passes); err != nil {
+		if err := s.findStarts(ctx, failures); err != nil {
 			return 0, err
 		}
+		s.addHidden(failures)
 	} else {
 		for _, f := range failures {
-			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, tests: f.tests, note: "--quick does not look for the first day"})
+			quick := finding(f.fails, f.tests)
+			quick.note = "--quick does not look for the first day"
+			s.findings = append(s.findings, quick)
 		}
 	}
-	s.addHidden(failures)
 	s.sortFindings()
+	for _, f := range s.findings {
+		if !f.late {
+			bad++
+		}
+	}
 	if unsteady > 0 {
 		fmt.Fprintf(s.out, "\nThe failures marked flaky are not due to the date: run again, the command worked there, or failed today too.\n")
 	}
@@ -431,10 +467,10 @@ func (s *scanner) show(output string) {
 }
 
 // failureLine matches the lines of go test's output that a failure starts with.
-var failureLine = regexp.MustCompile(`^\s*\x16?(--- FAIL: |panic: |fatal error: |FAIL\t)`)
+var failureLine = regexp.MustCompile(`^\s*\x16?(?:--- FAIL: |panic: |fatal error: |FAIL\t)|^\S.*--- FAIL: \S+ \(\d+\.\d\ds\)$`)
 
 // testNameLine matches the one with a failed test's name, though not a subtest's.
-var testNameLine = regexp.MustCompile(`^\x16?--- FAIL: (\S+)`)
+var testNameLine = regexp.MustCompile(`^(?:\x16?|\S.*)--- FAIL: (\S+)`)
 
 // digest shortens a long output. Of go test's, it keeps each failure and the lines
 // after it, wherever they are; of any other, the end.

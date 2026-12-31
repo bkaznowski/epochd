@@ -87,6 +87,7 @@ func TestScanRefusesWhatItCannotFake(t *testing.T) {
 	for _, args := range [][]string{
 		{"--", "go", "vet", "./..."},
 		{"--", "go", "test", "-exec=sudo", "./..."},
+		{"--", "go", "test", "--exec", "sudo", "./..."},
 		{"--", "gradle", "test"},
 		{"--", "./gradlew", "--no-daemon", "test"},
 		{"--", "./gradlew", ":app:test", "--rerun"},
@@ -614,5 +615,162 @@ func TestScanLeavesTheCommandOfARunToIt(t *testing.T) {
 	stdin.Close() //nolint:errcheck
 	if err := run.Wait(); err != nil || !strings.Contains(out.String(), "ended with signal: killed") {
 		t.Errorf("%v\n%s", err, out.String())
+	}
+}
+
+// writeFiles writes files, by their name below dir.
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, text := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A go that a test runs must not start epochd again, which cannot fake a clock inside of
+// a program that is traced already.
+func TestScanLetsATestRunGoPrograms(t *testing.T) {
+	dir := goModule(t, map[string]string{"nested": ``})
+	writeFiles(t, dir, map[string]string{
+		"tool/main.go": "package main\n\nimport (\"fmt\"; \"time\")\n\nfunc main() { fmt.Print(time.Now().Year() >= 2030) }\n",
+		"nested/run_test.go": `package nested
+
+import ("fmt"; "os/exec"; "testing"; "time")
+
+func TestRunsATool(t *testing.T) {
+	out, err := exec.Command("go", "run", "../tool").CombinedOutput()
+	want := fmt.Sprint(time.Now().Year() >= 2030)
+	if err != nil || string(out) != want { t.Fatalf("%v: got %s, want %s", err, out, want) }
+}
+`})
+	t.Setenv("GOFLAGS", "")
+	os.Unsetenv("GOFLAGS") //nolint:errcheck // t.Setenv above restores it
+	report, exit, err := runScan(t, "--quick", "--at=2031-05-01", "--", "go", "-C", dir, "test", "./nested")
+	if err != nil || exit != 0 || !strings.Contains(report, "ok     2031-05-01") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+func TestScanGivesATestTheUsersGoFlags(t *testing.T) {
+	t.Setenv(scanStateEnv, t.TempDir())
+	t.Setenv("GOFLAGS", "'-exec=epochd run'")
+	t.Setenv(scanGoFlagsEnv, "-tags=special")
+	if _, err := newScanNote(); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("GOFLAGS"); got != "-tags=special" || os.Getenv(scanGoFlagsEnv) != "" {
+		t.Errorf("GOFLAGS is %q", got)
+	}
+}
+
+// With -json, go test says in JSON which package does not build.
+func TestScanNamesUnbuiltPackagesWithJSON(t *testing.T) {
+	dir := goModule(t, map[string]string{"fine": ``, "unbuilt": `undefined()`})
+	report, exit, err := runScan(t, "--quick", "--at=2030-01-02", "--", "go", "-C", dir, "test", "-json", "./...")
+	if err != nil || exit != 0 || !strings.Contains(report, " bombs/unbuilt (does not build)\n") || !strings.Contains(report, "Not scanned: 1 package failing today.") {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+// The scan may not call it chance if go test fails and nothing says why.
+func TestScanSaysIfPartOfTheCommandDoesNotRun(t *testing.T) {
+	var out bytes.Buffer
+	s := &scanner{state: t.TempDir(), quick: true, out: &out}
+	writeFiles(t, s.state, map[string]string{"passed-1": "/a"})
+	some, err := s.leaveOut(t.Context(), nil, "something else went wrong\n")
+	if err != nil || !some || strings.Contains(out.String(), "works") || !strings.Contains(out.String(), "something else went wrong") || len(s.leftOut) != 1 || s.left == "" {
+		t.Errorf("%v, %v, left out %q\n%s", some, err, s.leftOut, &out)
+	}
+}
+
+func TestScanRefusesCachedTestResultsWithJSON(t *testing.T) {
+	const line = `{"Action":"output","Package":"a","Output":"ok  \ta\t(cached)\n"}`
+	s := &scanner{}
+	if _, _, err := s.try(t.Context(), exec.Command("echo", line)); err == nil || !strings.Contains(err.Error(), "-count=1") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestScanStopsIfNoTestRuns(t *testing.T) {
+	dir := goModule(t, map[string]string{"a": ``, "b": ``})
+	writeFiles(t, dir, map[string]string{"none/a.go": "package none\n"})
+	for _, args := range [][]string{
+		{"-run=Tpyo", "./..."},
+		{"-run=Tpyo", "-cover", "./..."},
+		{"-run=Tpyo", "-json", "./a"},
+		{"./none"},
+	} {
+		report, _, err := runScan(t, append([]string{"--at=2030-01-02", "--", "go", "-C", dir, "test"}, args...)...)
+		if err == nil || !strings.Contains(err.Error(), "runs no tests") || strings.Contains(report, "2030-01-02") {
+			t.Errorf("%v: err = %v\n%s", args, err, report)
+		}
+	}
+	// One package with a test is enough.
+	report, exit, err := runScan(t, "--quick", "--at=2030-01-02", "--", "go", "-C", dir, "test", "./a", "./none")
+	if err != nil || exit != 0 {
+		t.Errorf("exit %d, %v\n%s", exit, err, report)
+	}
+}
+
+func TestRanNoTest(t *testing.T) {
+	for output, want := range map[string]bool{
+		"ok  \ta\t0.1s [no tests to run]\n": true,
+		"ok  \ta\t0.1s\tcoverage: 0.0% of statements [no tests to run]\n?   \tb\t[no test files]\n": true,
+		"ok  \ta\t0.1s [no tests to run]\nok  \tb\t0.1s\n":                                          false,
+		"PASS\n": false,
+		"∅  ok (4ms)\n\nDONE 0 tests in 0.004s\n":  true,
+		"✓  ok (4ms)\n\nDONE 10 tests in 0.004s\n": false,
+	} {
+		if got := ranNoTest(output); got != want {
+			t.Errorf("ranNoTest(%q) = %v", output, got)
+		}
+	}
+}
+
+// Packages that run at the same time print in turns.
+func TestPlainText(t *testing.T) {
+	const in = `# not JSON
+{"Action":"start","Package":"a"}
+{"Action":"output","Package":"a","Test":"TestA","Output":"one, "}
+{"Action":"output","Package":"b","Output":"FAIL\tb [build failed]\n"}
+{"ImportPath":"c","Action":"build-output","Output":"c.go:1: wrong\n"}
+{"Action":"output","Package":"a","Test":"TestA","Output":"two\n"}
+{"Action":"pass","Package":"a","Test":"TestA"}
+{"Action":"fail","Package":"b"}
+{"Action":"mine","Package":"a"}
+{"Action":"output","Output":"not from go"}
+`
+	const want = `# not JSON
+FAIL	b [build failed]
+{"Action":"mine","Package":"a"}
+{"Action":"output","Output":"not from go"}
+one, two
+c.go:1: wrong
+`
+	if got := plainText(in); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+	if got := plainText(want); got != want {
+		t.Errorf("changed what is plain already:\n%s", got)
+	}
+}
+
+// Only a flag of go itself is in the way of a scan, not one of the test binary.
+func TestScanTakesFlagsThatLookLikeExec(t *testing.T) {
+	t.Setenv("GOFLAGS", "")
+	for _, command := range [][]string{
+		{"go", "test", "./...", "-args", "-exec=x"},
+		{"go", "test", "./...", "-executor=x"},
+	} {
+		s := &scanner{self: "epochd", command: command}
+		if err := s.prepare(); err != nil {
+			t.Errorf("%v: %v", command, err)
+		}
+		s.cleanup()
 	}
 }

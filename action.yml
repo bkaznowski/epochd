@@ -7,7 +7,7 @@ branding:
 
 inputs:
   command:
-    description: The command to run at each date, as one simple shell command.
+    description: The command to run at each date, as one simple shell command, without &&, || or ; to join others to it.
     default: go test ./...
   working-directory:
     description: Where to run it.
