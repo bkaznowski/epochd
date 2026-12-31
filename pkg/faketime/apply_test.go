@@ -711,3 +711,84 @@ func TestScrubbedEnvironmentHasTheRightPWD(t *testing.T) {
 		t.Errorf("the environment is\n%swant PWD=%s and no EPOCHD_STATE_FILE", out.String(), dir)
 	}
 }
+
+// A change drops the programs that have exited, and only those.
+func TestClockChangeDropsWhatHasExited(t *testing.T) {
+	needTool(t, "sleep")
+	for _, exited := range []int{0, 1, 3} {
+		t.Run(fmt.Sprint(exited), func(t *testing.T) {
+			s := NewSession(in2030)
+			var want []int
+			for i := range 3 {
+				cmd := exec.Command("sleep", "60")
+				killGroup(t, cmd)
+				if err := s.Start(cmd); err != nil {
+					t.Fatal(err)
+				}
+				if i >= exited {
+					want = append(want, cmd.Process.Pid)
+					continue
+				}
+				cmd.Process.Kill() //nolint:errcheck
+				cmd.Wait()         //nolint:errcheck
+			}
+			if err := s.SetTime(in2040); err != nil {
+				t.Error(err)
+			}
+			if got := s.PIDs(); !slices.Equal(got, want) {
+				t.Errorf("PIDs() = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// Advance moves the clock even if a process cannot be reached. The way to try again without
+// moving it further is Advance(0), and it has to work on a frozen clock and a running one.
+func TestAdvanceZeroReachesWhatWasMissed(t *testing.T) {
+	needTool(t, "sleep")
+	first := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, frozen := range []bool{true, false} {
+		t.Run(fmt.Sprintf("frozen=%t", frozen), func(t *testing.T) {
+			s := NewSession(first)
+			if frozen {
+				if err := s.Freeze(first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				cmd := exec.Command("sleep", "60")
+				killGroup(t, cmd)
+				if err := s.Start(cmd); err != nil {
+					t.Fatal(err)
+				}
+			}
+			missed := s.handles[0]
+			pid, works := missed.PID(), missed.h
+			missed.h = &inject.Handle{PID: pid, StateAddr: 1 << 20} // nothing is there
+			if err := s.Advance(24 * time.Hour); err == nil {
+				t.Fatal("Advance reported no error")
+			}
+			if now, _ := clockIn(pid); now.Day() != 1 {
+				t.Fatalf("the process that was to be missed is on %v", now)
+			}
+			missed.h = works
+			if err := s.Advance(0); err != nil {
+				t.Errorf("Advance(0): %v", err)
+			}
+
+			if s.IsFrozen() != frozen {
+				t.Errorf("IsFrozen() = %t", !frozen)
+			}
+			second := first.Add(24 * time.Hour)
+			for _, pid := range s.PIDs() {
+				now, ok := clockIn(pid)
+				if late := now.Sub(second); !ok || late < 0 || late > 12*time.Hour || frozen && late != 0 {
+					t.Errorf("process %d is on %v, want %v", pid, now, second)
+				}
+			}
+			if late := s.EffectiveTime().Sub(second); late < 0 || late > 12*time.Hour {
+				t.Errorf("the session is on %v, want %v", s.EffectiveTime(), second)
+			}
+		})
+	}
+}

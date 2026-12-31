@@ -102,6 +102,9 @@ func TestAdviceWithoutTheCapability(t *testing.T) {
 		if !strings.Contains(r.String(), want.advice) {
 			t.Errorf("uid %d: the printed report does not say %q:\n%s", uid, want.advice, r)
 		}
+		if !strings.Contains(r.String(), "as the same user") {
+			t.Errorf("uid %d: the printed report does not say whose processes can be traced:\n%s", uid, r)
+		}
 	}
 }
 

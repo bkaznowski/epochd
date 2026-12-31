@@ -30,9 +30,25 @@ const leftoverTimeout = 2 * time.Second
 // When the test ends, the programs that the session started are stopped with SIGTERM, and
 // so are the child processes that are still there. A program that has not exited 10 seconds
 // later is killed. For a program that is not tracked, as in ModePreload, the children are
-// those it has at that moment: one whose own parent has exited by then is not found. Processes that the session attached to go back to the real
-// clock and keep running. To stop a program in another way, or in a certain order, call
-// Stop yourself, before the test ends or in a tb.Cleanup.
+// those it has at that moment: one whose own parent has exited by then is not found.
+// Processes that the session attached to go back to the real clock and keep running. The
+// session cannot start programs any more after that.
+//
+// To stop a program in another way, or in a certain order, call Stop yourself, before the
+// test ends or in a tb.Cleanup. PostgreSQL needs this if a connection to it can still be
+// open then: on SIGTERM it waits for its clients to disconnect, so the test takes 10 seconds
+// longer and the server is killed. Stop it with syscall.SIGINT, or close the connections first.
+//
+// None of this happens if the test binary ends without running its cleanups, as it does when
+// go test -timeout expires or a goroutine panics. The programs then keep running. To have the
+// kernel stop them, set Pdeathsig in the SysProcAttr of the command before starting it:
+//
+//	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+//
+// That does not reach the processes that the program starts itself. It is not set for you,
+// because the kernel sends the signal when the thread that started the program ends. In
+// ModePreload that is a thread of the caller's, so do not call Start there from a goroutine
+// that has called runtime.LockOSThread and ends before the program does.
 func NewTestSession(tb testing.TB, target time.Time, opts ...SessionOption) *Session {
 	tb.Helper()
 	s := NewSession(target, append([]SessionOption{WithTracking()}, opts...)...)
@@ -42,6 +58,11 @@ func NewTestSession(tb testing.TB, target time.Time, opts ...SessionOption) *Ses
 
 func (s *Session) cleanUpTest(tb testing.TB) {
 	tb.Helper()
+	// Nothing would stop a program that is started from here on.
+	s.openMu.Lock()
+	s.ended = true
+	s.openMu.Unlock()
+
 	s.mu.Lock()
 	var cmds []*exec.Cmd
 	for _, cmd := range s.cmds {

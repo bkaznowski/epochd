@@ -5,11 +5,14 @@
 package faketime
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -234,7 +237,8 @@ func (s *Session) startSessionPreload(cmd *exec.Cmd, k clock, unchecked bool) (*
 }
 
 // Attach injects fake time into an already-running process.
-// Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope ≤ 1.
+// Requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
+// kernel.yama.ptrace_scope of 0 (or no Yama).
 //
 // Deprecated: use a Session, and Session.Attach. It will be removed before v1.0.0.
 func Attach(pid int, target time.Time) (*Handle, error) {
@@ -258,7 +262,8 @@ func attachUntracked(name string, pid int, k clock) (*Handle, error) {
 }
 
 // AttachFrozen injects a frozen clock into an already-running process.
-// Requires CAP_SYS_PTRACE and /proc/sys/kernel/yama/ptrace_scope <= 1.
+// Requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
+// kernel.yama.ptrace_scope of 0 (or no Yama).
 //
 // Deprecated: use a Session, and call Session.Freeze before Session.Attach. It will be removed before v1.0.0.
 func AttachFrozen(pid int, target time.Time) (*Handle, error) {
@@ -281,7 +286,8 @@ func (h *Handle) Close() error {
 // PreloadAttached reports how many processes have loaded the preload library for
 // this handle's clock. ok is false for a vDSO handle, which has no such library.
 // A count of zero once the command has run means LD_PRELOAD never took effect for
-// it, as for a Go or static binary, and it saw real time.
+// it, as for a Go or static binary, and it saw real time. A process that runs as another
+// user is an exception: it can have the clock, but is not counted.
 func (h *Handle) PreloadAttached() (n int, ok bool) {
 	if h.pre == nil {
 		return 0, false
@@ -341,6 +347,12 @@ type Session struct {
 	log            *slog.Logger       // WithLogger; nil means silent, use logger()
 	childWarnings  bool
 
+	// openMu is held for reading while a program is started or attached to, and for writing
+	// while the session is closed. So Close waits for those that have begun, and releases
+	// them with the rest. Taken before opMu.
+	openMu sync.RWMutex
+	ended  bool // the test that NewTestSession made the session for is over; guarded by openMu
+
 	// opMu serialises whatever changes the session's clock or the set of processes
 	// it controls: SetTime, Freeze and Advance, and publishing a new process (see
 	// publish). Without it two SetTimes interleave and leave processes on different
@@ -386,6 +398,10 @@ func NewSession(target time.Time, opts ...SessionOption) *Session {
 // comment for why calling cmd.Wait() directly should be avoided, and for what to do
 // before reading output that cmd writes to a buffer. Use Session.Stop to stop cmd.
 //
+// In ModeVDSO, a cmd that runs as another user (SysProcAttr.Credential), such as a database
+// that refuses to run as root, needs CAP_SYS_PTRACE. Being root is not enough where the
+// capability has been dropped, as it usually is in a container. ModePreload does not need it.
+//
 // WaitPID is only required for a process the session tracks (WithTracking),
 // because the tracker also waits on it. For any other process, including every
 // process in a preload mode, calling cmd.Wait yourself is safe; just do not call
@@ -427,7 +443,26 @@ func (s *Session) start(cmd *exec.Cmd, explicit *Mode) error {
 	return err
 }
 
+// enter begins to start or attach to a program, unless the session is being closed: the
+// program would be missed, and stay traced or lose its clock. The caller calls
+// openMu.RUnlock when it is done.
+func (s *Session) enter() error {
+	if !s.openMu.TryRLock() {
+		return errors.New("the session is being closed")
+	}
+	if s.ended {
+		s.openMu.RUnlock()
+		return errors.New("the test that the session was made for is over")
+	}
+	return nil
+}
+
 func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
+	if err := s.enter(); err != nil {
+		return fmt.Errorf("faketime: Session.Start: %w", err)
+	}
+	defer s.openMu.RUnlock()
+
 	s.mu.Lock()
 	k, gen0 := s.clock, s.gen
 	s.mu.Unlock()
@@ -479,6 +514,7 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 			s.addCmdLocked(cmd)
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
+			ct.log.Store(s.log)
 			// The tracker reaps this process, so nothing will ever call cmd.Wait on it:
 			// the session lets go of the command once the process is gone. Only now that
 			// it is on the list, because it may be gone already.
@@ -536,7 +572,14 @@ func (s *Session) publish(gen0 uint64, pid int, add func(), apply func(clock) (g
 // TrackingFilter if given via WithTrackingFilter, otherwise by the
 // session-wide WithTracking on/off switch. Both filters read pid's path from
 // /proc/<pid>/exe.
-// Requires CAP_SYS_PTRACE and ptrace_scope <= 1 when tracking is active.
+//
+// It requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
+// kernel.yama.ptrace_scope of 0 (or no Yama). With a scope of 1, a process that this
+// program or one of its children started will do too. Tracking makes no difference to this.
+//
+// With tracking, the child processes that pid has already are on the session's clock too
+// when Attach returns. It waits at most 2 seconds for them, and those that take longer, as
+// one that cannot be stopped at the moment does, follow later.
 //
 // If this program started pid itself, it must not be in cmd.Wait for it meanwhile, in
 // another goroutine: cmd.Wait then takes what the kernel tells Attach for the end of the
@@ -552,6 +595,11 @@ func (s *Session) Attach(pid int) error {
 }
 
 func (s *Session) attachProcess(pid int) error {
+	if err := s.enter(); err != nil {
+		return fmt.Errorf("faketime: Session.Attach pid %d: %w", pid, err)
+	}
+	defer s.openMu.RUnlock()
+
 	s.mu.Lock()
 	k, gen0 := s.clock, s.gen
 	s.mu.Unlock()
@@ -593,6 +641,7 @@ func (s *Session) attachProcess(pid int) error {
 		return s.publish(gen0, pid, func() {
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
+			ct.log.Store(s.log)
 		}, ct.applyToTree)
 	}
 
@@ -615,6 +664,11 @@ func (s *Session) attachProcess(pid int) error {
 // time the processes are really on. The error lists the processes that were left
 // behind. A process that has gone is not an error: it is dropped.
 //
+// To try again for the processes that were left behind, call Advance(0). It puts every
+// process on the session's clock as that is now, running or frozen, and moves it no
+// further. It does not help a process that has lost the fake clock, because it was not
+// tracked and has run another program with exec.
+//
 // SetTime, Freeze and Advance run one at a time, and a process that is started or
 // attached while one runs is brought up to date before Start or Attach returns.
 func (s *Session) SetTime(target time.Time) error {
@@ -623,7 +677,9 @@ func (s *Session) SetTime(target time.Time) error {
 	return s.logClockChange("SetTime", s.applyLocked(clockAt(target, false)))
 }
 
-// Freeze freezes the clock at target for all processes in the session concurrently.
+// Freeze freezes the clock at target for all processes in the session concurrently. As with
+// SetTime, the session's clock is frozen even if an error says that some processes were not
+// reached, and Advance(0) tries again for those.
 func (s *Session) Freeze(target time.Time) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -649,6 +705,10 @@ func (s *Session) logClockChange(op string, err error) error {
 // For advancing sessions the offset grows by d; for frozen sessions the frozen
 // point shifts by d. The clock mode is preserved. All processes are updated
 // concurrently.
+//
+// As with SetTime, the session's clock has moved even if an error says that some processes
+// were not reached. So do not repeat the call, which would move it by d once more. To try
+// again for the processes that were left behind, call Advance(0).
 func (s *Session) Advance(d time.Duration) error {
 	// Read the clock and write the shifted one as one step: two concurrent Advances
 	// would otherwise both start from the same time and one of them be lost.
@@ -697,6 +757,8 @@ func (s *Session) Len() int {
 //
 // If the count has not gone up once a program has run, LD_PRELOAD had no effect on it and
 // it saw real time. That can happen with ModePreloadEnv, which does not check the program.
+// Programs that run as another user (SysProcAttr.Credential) are an exception: they follow
+// the clock, but cannot write to the file that holds the count, and are not in it.
 func (s *Session) PreloadAttached() (n int, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -718,8 +780,12 @@ func (s *Session) PreloadAttached() (n int, ok bool) {
 // their descendants) have exited; the fake clock is gone once it returns, so
 // call Reset first if you still want the processes on real time.
 //
-// Closing a session again does nothing more.
+// A Start or Attach that is under way in another goroutine is waited for, and released with
+// the rest. One that begins while Close runs returns an error. Afterwards the session can be
+// used again, and then has to be closed again. Otherwise a second Close does nothing more.
 func (s *Session) Close() error {
+	s.openMu.Lock()
+	defer s.openMu.Unlock()
 	s.mu.Lock()
 	trackers := make([]*ChildTracker, len(s.trackers))
 	copy(trackers, s.trackers)
@@ -759,6 +825,10 @@ func (h *Handle) describe() string {
 	return "unknown program"
 }
 
+// exitSeenTimeout is how long Prune waits for trackers to notice that their programs have
+// exited. They need a moment. One that follows only the main thread may never notice.
+var exitSeenTimeout = time.Second
+
 // Prune removes handles for processes that are no longer alive and returns the
 // number of handles removed. For sessions created with WithTracking, trackers
 // whose parent process has exited are also closed and removed, unless they still
@@ -797,8 +867,17 @@ func (s *Session) Prune() int {
 	})
 	s.mu.Unlock()
 
-	// Close the trackers outside the lock — Close waits for the watchLoop goroutine.
+	// Close the trackers outside the lock — Close waits for the watchLoop goroutine. The
+	// tracker may not have collected the exit status of its program yet, which a WaitPID in
+	// another goroutine can be waiting for.
+	ctx, cancel := context.WithTimeout(context.Background(), exitSeenTimeout)
+	defer cancel()
 	for _, ct := range done {
+		select {
+		case <-ct.parentExitCh:
+		case <-ct.done:
+		case <-ctx.Done():
+		}
 		ct.Close() //nolint:errcheck
 	}
 	return n
@@ -968,7 +1047,8 @@ func (m Mode) constName() string {
 
 // ErrNotInterposable is returned (wrapped) by StartPreload, and by a Session in
 // ModePreload, for a binary that LD_PRELOAD cannot affect: a Go or static binary, a script,
-// or one that is setuid. Such programs need ModeVDSO.
+// or one that is setuid. Such programs need ModeVDSO. A setuid program loses its extra
+// rights there, unless this process has CAP_SYS_PTRACE: see WithAutoMode.
 var ErrNotInterposable = preload.ErrNotInterposable
 
 // ErrPreloadLoaded is returned (wrapped) by the Attach functions for a process that
@@ -1003,8 +1083,14 @@ func Diagnose(opts diag.Options) diag.Report {
 // refused. "operation not permitted" from a fork/exec otherwise reads like a
 // problem with the program being started.
 func explainPtrace(err error) error {
+	// The kernel mostly answers so when the program runs as another user than this process. A
+	// program that may not be executed gives the same error, but not for a file in /proc.
+	var file *fs.PathError
+	if errors.Is(err, syscall.EACCES) && errors.As(err, &file) && strings.HasPrefix(file.Path, "/proc/") {
+		return fmt.Errorf("%w\n  (this process may not access the memory of the program. For a program that runs as another user it needs CAP_SYS_PTRACE, which a container usually does not have, not even as root: add it (docker run --cap-add SYS_PTRACE), run both as the same user, or use ModePreload, which does not need it. For a process that it did not start, it needs the capability or a kernel.yama.ptrace_scope of 0)", err)
+	}
 	if errors.Is(err, syscall.EPERM) {
-		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child, CAP_SYS_PTRACE or kernel.yama.ptrace_scope of 0 or 1; ModePreload needs none of this; faketime.Diagnose, or `epochd doctor`, shows which applies here)", err)
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child or to trace a program that runs as another user, CAP_SYS_PTRACE (or, for a process of the same user, a kernel.yama.ptrace_scope of 0); ModePreload needs none of this; faketime.Diagnose, or `epochd doctor`, shows which applies here)", err)
 	}
 	return err
 }

@@ -130,9 +130,9 @@ func checkPrivileges(r *Report) {
 		r.add("privileges", OK, who+", CAP_SYS_PTRACE held", "")
 	case geteuid() == 0:
 		r.add("privileges", Warn, who+", but CAP_SYS_PTRACE is dropped",
-			"a container usually drops it: add CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE; securityContext.capabilities.add in Kubernetes). Without it only your own children can be traced")
+			"a container usually drops it: add CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE; securityContext.capabilities.add in Kubernetes). Without it only children of yours that run as the same user can be traced, so not a database that is started as another user because it refuses to run as root; preload mode can do that")
 	default:
-		r.add("privileges", Info, who+", no CAP_SYS_PTRACE (enough to fake the clock of a process you start; attaching to another process needs CAP_SYS_PTRACE or root)", "")
+		r.add("privileges", Info, who+", no CAP_SYS_PTRACE (enough to fake the clock of a process you start as the same user; attaching to another process needs CAP_SYS_PTRACE or root)", "")
 	}
 }
 
