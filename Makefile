@@ -90,7 +90,7 @@ e2e: deploy
 	@echo "Starting port-forward to epochd-controller..."
 	kubectl port-forward svc/epochd-controller 18080:80 -n epochd & \
 	PF_PID=$$!; \
-	sleep 2; \
+	bash scripts/wait-for-url.sh http://localhost:18080/healthz $$PF_PID || { kill $$PF_PID 2>/dev/null; exit 1; }; \
 	EPOCHD_URL=http://localhost:18080 \
 	EPOCHD_TOKEN=$$(kubectl -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d) \
 	go test ./e2e/... -v -tags=e2e -timeout=5m; \
@@ -146,7 +146,7 @@ _integration-inner: images-test
 	@echo "Starting port-forward to epochd-controller in kind-$(TEST_CLUSTER)..."
 	$(TEST_KUBECTL) port-forward svc/epochd-controller 18080:80 -n epochd & \
 	PF_PID=$$!; \
-	sleep 2; \
+	bash scripts/wait-for-url.sh http://localhost:18080/healthz $$PF_PID || { kill $$PF_PID 2>/dev/null; exit 1; }; \
 	export EPOCHD_URL=http://localhost:18080 CLOCKPRINTER_IMAGE=$(CLOCKPRINTER_IMAGE); \
 	export EPOCHD_TOKEN=$$($(TEST_KUBECTL) -n epochd get secret epochd-auth -o jsonpath='{.data.api-token}' | base64 -d); \
 	TEST_EXIT=0; \
