@@ -120,29 +120,3 @@ func TestSharedClockFailureReportedOnce(t *testing.T) {
 		t.Fatalf("want one shared clock error, got %v", err)
 	}
 }
-
-func TestForgetWait(t *testing.T) {
-	needTool(t, "true")
-	s := NewTestSession(t, in2030, WithMode(ModePreload))
-	cmd := exec.Command("true")
-	if err := s.Start(cmd); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	if s.ForgetWait(pid) {
-		t.Fatal("forgot a command before waiting")
-	}
-	if _, err := s.WaitPID(pid); err != nil {
-		t.Fatal(err)
-	}
-	s.Prune()
-	if _, err := s.WaitPID(pid); err != nil {
-		t.Fatalf("Prune discarded the result: %v", err)
-	}
-	if !s.ForgetWait(pid) || s.ForgetWait(pid) {
-		t.Fatal("expected to forget the completed wait exactly once")
-	}
-	if _, err := s.WaitPID(pid); !errors.Is(err, errNotInSession) {
-		t.Fatalf("WaitPID after ForgetWait: %v", err)
-	}
-}

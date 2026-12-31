@@ -83,7 +83,6 @@ s.Advance(time.Hour) // both move together</code></pre>
 <p>To test what happens when a program hangs, pause it with <code>server.Process.Signal(syscall.SIGSTOP)</code>, and send <code>syscall.SIGCONT</code> to let it go on.</p>
 <p>To wait for a program to end, call <code>s.WaitPID(cmd.Process.Pid)</code>. If its output goes to a buffer, call <code>cmd.Wait()</code> after that, and ignore its error, before you read the buffer.</p>
 <p>For an untracked command, check the error from <code>WaitPID</code> even when the program exits successfully. Copying its output can still fail.</p>
-<p>Repeated calls to <code>WaitPID</code> for an untracked command reuse its result, including any error and the data it references. If that holds too much memory in a long-lived session, call <code>s.ForgetWait(pid)</code> after the last wait. Later waits for that command will fail. Use <code>s.Prune()</code> to remove exited processes and finished trackers.</p>
 <p>To run your programs once for all the tests in a package, start them in <code>TestMain</code>:</p>
 <pre><code class="go">var session *faketime.Session
 
