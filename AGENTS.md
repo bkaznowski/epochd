@@ -151,6 +151,12 @@ Say, in your reply and in the pull request:
 - Push, open a pull request, merge or release **only when asked to**.
 - `main` is protected. Changes go through a pull request, which is squash-merged once every check
   has passed.
+- The release notes are made from the titles and labels of pull requests. Write the title for
+  users, in plain words: what was wrong, or what is new. For example, "Fix `scan --at` running an
+  hour off when the clocks change".
+- Give every pull request one label: `bug`, `enhancement`, `documentation`, `ci` or
+  `dependencies`. Use `ignore-for-release` if users would not notice the change, such as one to
+  tests only.
 - Releases are made only by the `Release` workflow, and approved by the maintainer. It needs CI and
   E2E to have passed on the head of `main`, and `main` must not move until it finishes. Never
   create a tag by hand: published versions cannot be changed.
