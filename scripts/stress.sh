@@ -9,6 +9,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Some tests end programs by signals that dump core, such as that of Ctrl-\. Where a program
+# like Ubuntu's apport collects the dumps, repeating them starts so many of it that the
+# machine runs out of memory. A limit of 0 does not keep the kernel from starting it, 1 does.
+prlimit --pid $$ --core=1:1
+
 seconds=${1:-60}
 failures=$PWD/stress-failures
 mkdir -p "$failures"
