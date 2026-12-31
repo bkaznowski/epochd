@@ -182,16 +182,14 @@ func (c *ChildTracker) Freeze(target time.Time) error {
 // Advance shifts the parent's current fake time by d and applies the resulting
 // target to all tracked children. Preserves the current mode of the parent.
 func (c *ChildTracker) Advance(d time.Duration) error {
-	c.Handle.mu.Lock()
-	k := c.Handle.shifted(d)
-	c.Handle.mu.Unlock()
-	_, err := c.applyToTree(k)
+	_, err := c.changeTree(func(k clock) clock { return k.shifted(d) })
 	return err
 }
 
 // Reset restores the parent and all tracked children to real time.
 func (c *ChildTracker) Reset() error {
-	return c.SetTime(time.Now())
+	_, err := c.applyToTree(clock{})
+	return err
 }
 
 // Err returns the first error encountered by the background watch loop, if any.

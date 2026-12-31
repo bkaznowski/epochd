@@ -318,7 +318,7 @@ func (h *Handle) Advance(d time.Duration) error {
 
 // Reset snaps the process back to the real clock. Equivalent to SetTime(time.Now()).
 func (h *Handle) Reset() error {
-	return h.SetTime(time.Now())
+	return h.set(clock{})
 }
 
 // ---------------------------------------------------------------------------
@@ -722,7 +722,10 @@ func (s *Session) Advance(d time.Duration) error {
 
 // Reset snaps all processes back to the real clock.
 func (s *Session) Reset() error {
-	return s.SetTime(time.Now())
+	// Sampling time before taking opMu would turn the wait into a lasting offset.
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.logClockChange("Reset", s.applyLocked(clock{}))
 }
 
 // IsFrozen reports whether the session is currently in frozen mode.
@@ -906,6 +909,9 @@ var errNotInSession = errors.New("not found in this session")
 // result behind a sync.Once so it's just as safe to call concurrently or
 // more than once for the same pid as the tracked path is.
 //
+// For untracked commands, a successful exit can come with an error copying
+// output or waiting for pipes. A nonzero exit is reported in the status.
+//
 // Either way, callers should use WaitPID instead of calling cmd.Wait()
 // directly on a cmd added to this Session via Start.
 //
@@ -970,6 +976,12 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 			return
 		}
 		cw.ws = unix.WaitStatus(sysWS)
+		// The status already describes a nonzero exit. Preserve other failures,
+		// including errors copying output and exec.ErrWaitDelay.
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			cw.err = waitErr
+		}
 	})
 	if cmd != nil {
 		s.forgetCmd(pid, cmd)

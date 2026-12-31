@@ -155,10 +155,7 @@ func WithChildTracker(t *testing.T, cmd *exec.Cmd, target time.Time, fn func(*te
 func WithSession(t *testing.T, target time.Time, setup func(*Session) error, fn func(*testing.T, *Session), opts ...SessionOption) {
 	t.Helper()
 	s := NewSession(target, opts...)
-	if err := setup(s); err != nil {
-		t.Fatalf("faketime.WithSession: setup: %v", err)
-	}
-	t.Cleanup(func() {
+	cleanup := func() {
 		if err := s.Reset(); err != nil {
 			t.Logf("faketime.WithSession: cleanup Reset: %v", err)
 		}
@@ -175,6 +172,15 @@ func WithSession(t *testing.T, target time.Time, setup func(*Session) error, fn 
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 		}
-	})
+	}
+	func() {
+		t.Helper()
+		// Register last so the programs stop before setup's cleanups run,
+		// even when setup fails or calls FailNow.
+		defer t.Cleanup(cleanup)
+		if err := setup(s); err != nil {
+			t.Fatalf("faketime.WithSession: setup: %v", err)
+		}
+	}()
 	fn(t, s)
 }
