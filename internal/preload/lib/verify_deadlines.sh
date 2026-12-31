@@ -8,9 +8,9 @@ state=/tmp/epochd-deadline-state
 cc -O1 -o /tmp/deadline_test /deadline_test.c -lpthread -lrt 2>/dev/null || cc -O1 -o /tmp/deadline_test /deadline_test.c -lpthread
 
 # Layout: offset_sec(8) offset_nsec(8) mask(8) seq(4) attached(4), little endian.
-write_state() { # $1 = 8 octal-escaped bytes of offset_sec, $2 = 8 octal-escaped bytes of mask
+write_state() { # octal-escaped, 8 bytes each: $1 = offset_sec, $2 = mask, $3 = offset_nsec (default 0)
     printf "$1" >"$state"
-    printf '\000\000\000\000\000\000\000\000' >>"$state"
+    printf "${3:-\\000\\000\\000\\000\\000\\000\\000\\000}" >>"$state"
     printf "$2" >>"$state"
     printf '\000\000\000\000\000\000\000\000' >>"$state"
 }
@@ -44,3 +44,11 @@ run "clock frozen in 2096"
 # frozen at 1,000,000,000 (2001) = 0x3B9ACA00 -> 00 CA 9A 3B
 write_state '\000\312\232\073\000\000\000\000' '\003\000\000\000\000\000\000\000'
 run "clock frozen in 2001"
+
+# frozen at 86,400 (2 January 1970) = 0x15180
+write_state '\200\121\001\000\000\000\000\000' '\003\000\000\000\000\000\000\000'
+run "clock frozen in 1970"
+
+# offset_nsec = -999 = 0xFFFFFFFFFFFFFC19 -> 19 FC FF FF FF FF FF FF
+write_state '\200\121\001\000\000\000\000\000' '\001\000\000\000\000\000\000\000' '\031\374\377\377\377\377\377\377'
+run "clock ahead by a day less 999 ns"

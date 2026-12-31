@@ -17,7 +17,13 @@
  *
  * Unlike the trampoline, the advancing path calls the REAL clock_gettime
  * through dlsym(RTLD_NEXT), which still takes libc's vDSO fast path; the
- * trampoline has to issue a real syscall.
+ * trampoline has to issue a real syscall. The exception is a process whose vDSO is
+ * itself hooked by another epochd: see kernel_clock_gettime.
+ *
+ * clock_gettime and time may be called from a signal handler, also one that
+ * interrupted malloc, so nothing on their path may allocate. That is why the build
+ * uses -ftls-model=initial-exec: with the default model, reaching a __thread
+ * variable can call malloc or free after the program has loaded another library.
  *
  * File layout (32 bytes, little endian; same field order as the trampoline):
  *   +0   int64  offset_sec   advancing: added to tv_sec;  frozen: absolute tv_sec
@@ -69,6 +75,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/select.h> /* struct timeval; deliberately not <sys/time.h> */
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <threads.h>
 #include <time.h>
@@ -114,11 +121,57 @@ static int (*real_clock_gettime)(clockid_t, struct timespec *);
 static int (*real_gettimeofday)(struct timeval *, void *);
 static time_t (*real_time)(time_t *);
 
+/* Resolved lazily: another library's constructor can call us before ours runs. */
+static void resolve(void)
+{
+    if (!real_clock_gettime)
+        real_clock_gettime = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, "clock_gettime");
+    if (!real_gettimeofday)
+        real_gettimeofday = (int (*)(struct timeval *, void *))dlsym(RTLD_NEXT, "gettimeofday");
+    if (!real_time)
+        real_time = (time_t (*)(time_t *))dlsym(RTLD_NEXT, "time");
+}
+
+/* Set when this process's vDSO does not give the kernel's time, because another
+ * epochd, further out, has hooked it. */
+static int vdso_faked;
+
+/* The kernel's own clock. The offset in the state file is relative to this one, so
+ * adding it to a time that another epochd has already shifted would give a clock that
+ * is wrong by that much. The system call cannot be hooked, but is slower than the
+ * vDSO, so it is used only where the two differ. */
+static int kernel_clock_gettime(clockid_t clk, struct timespec *ts)
+{
+    if (vdso_faked)
+        return (int)syscall(SYS_clock_gettime, clk, ts);
+    return real_clock_gettime(clk, ts);
+}
+
+static int before(const struct timespec *a, const struct timespec *b)
+{
+    return a->tv_sec != b->tv_sec ? a->tv_sec < b->tv_sec : a->tv_nsec < b->tv_nsec;
+}
+
+/* A vDSO that gives the kernel's time reads between two system calls. If the clock is
+ * stepped just then, the answer is a needless "yes", which costs only speed. The hooks
+ * are there before a program starts, so once is enough; only an outer clock that shows
+ * the real time at this moment, and is moved later, goes unnoticed. */
+static int check_vdso(void)
+{
+    struct timespec a, v, b;
+    if (syscall(SYS_clock_gettime, CLOCK_REALTIME, &a) != 0 ||
+        real_clock_gettime(CLOCK_REALTIME, &v) != 0 ||
+        syscall(SYS_clock_gettime, CLOCK_REALTIME, &b) != 0)
+        return 0;
+    return before(&v, &a) || before(&b, &v);
+}
+
 static void init_state(void)
 {
     if (__atomic_load_n(&init_done, __ATOMIC_ACQUIRE))
         return;
 
+    resolve();
     const char *path = getenv("EPOCHD_STATE_FILE");
     if (path && *path) {
         /* Writable only so this process can be counted; the clock fields are
@@ -141,22 +194,14 @@ static void init_state(void)
         }
     }
 
+    if (state_map)
+        vdso_faked = check_vdso();
+
     if (getenv("EPOCHD_PRELOAD_DEBUG")) {
-        dprintf(2, "[epochd-preload] pid=%d state=%s mapped=%s\n", (int)getpid(),
-                path ? path : "(unset)", state_map ? "yes" : "no");
+        dprintf(2, "[epochd-preload] pid=%d state=%s mapped=%s vdso=%s\n", (int)getpid(),
+                path ? path : "(unset)", state_map ? "yes" : "no", vdso_faked ? "faked" : "real");
     }
     __atomic_store_n(&init_done, 1, __ATOMIC_RELEASE);
-}
-
-/* Resolved lazily: another library's constructor can call us before ours runs. */
-static void resolve(void)
-{
-    if (!real_clock_gettime)
-        real_clock_gettime = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, "clock_gettime");
-    if (!real_gettimeofday)
-        real_gettimeofday = (int (*)(struct timeval *, void *))dlsym(RTLD_NEXT, "gettimeofday");
-    if (!real_time)
-        real_time = (time_t (*)(time_t *))dlsym(RTLD_NEXT, "time");
 }
 
 /* Consistent read of the shared state (seqlock reader). Returns nonzero when
@@ -194,16 +239,31 @@ static int read_state(Snapshot *out)
     return 0;
 }
 
-/* One correction step is enough: the writer keeps offset_nsec in (-1e9, 1e9). */
-static void normalise(int64_t *sec, int64_t *frac, int64_t per_sec)
+/* What the fake clock described by s reads. */
+static int fake_now(clockid_t clk, const Snapshot *s, struct timespec *ts)
 {
-    if (*frac >= per_sec) {
-        *frac -= per_sec;
-        (*sec)++;
-    } else if (*frac < 0) {
-        *frac += per_sec;
-        (*sec)--;
+    if (s->mask & MASK_FROZEN) {
+        ts->tv_sec  = s->sec;
+        ts->tv_nsec = s->nsec;
+        return 0;
     }
+
+    int rc = kernel_clock_gettime(clk, ts);
+    if (rc == 0) {
+        int64_t sec  = ts->tv_sec + s->sec;
+        int64_t nsec = ts->tv_nsec + s->nsec;
+        /* One step is enough: the writer keeps offset_nsec in (-1e9, 1e9). */
+        if (nsec >= 1000000000) {
+            nsec -= 1000000000;
+            sec++;
+        } else if (nsec < 0) {
+            nsec += 1000000000;
+            sec--;
+        }
+        ts->tv_sec  = sec;
+        ts->tv_nsec = nsec;
+    }
+    return rc;
 }
 
 static int fake_clock_gettime(clockid_t clk, struct timespec *ts)
@@ -212,22 +272,7 @@ static int fake_clock_gettime(clockid_t clk, struct timespec *ts)
     Snapshot s;
     if ((clk != CLOCK_REALTIME && clk != CLOCK_REALTIME_COARSE) || !read_state(&s))
         return real_clock_gettime(clk, ts);
-
-    if (s.mask & MASK_FROZEN) {
-        ts->tv_sec  = s.sec;
-        ts->tv_nsec = s.nsec;
-        return 0;
-    }
-
-    int rc = real_clock_gettime(clk, ts);
-    if (rc == 0) {
-        int64_t sec  = ts->tv_sec + s.sec;
-        int64_t nsec = ts->tv_nsec + s.nsec;
-        normalise(&sec, &nsec, 1000000000);
-        ts->tv_sec  = sec;
-        ts->tv_nsec = nsec;
-    }
-    return rc;
+    return fake_now(clk, &s, ts);
 }
 
 int clock_gettime(clockid_t clk, struct timespec *ts)
@@ -235,6 +280,9 @@ int clock_gettime(clockid_t clk, struct timespec *ts)
     return fake_clock_gettime(clk, ts);
 }
 
+/* The microseconds are cut off only after the offset is added, as in the trampoline.
+ * Cutting down the real time and the offset each on its own would put this clock up to
+ * a microsecond ahead of clock_gettime's, or two behind. */
 int gettimeofday(struct timeval *tv, void *tz)
 {
     /* Some glibc headers declare tv nonnull, and the compiler then deletes the
@@ -245,23 +293,20 @@ int gettimeofday(struct timeval *tv, void *tz)
     if (!read_state(&s))
         return real_gettimeofday(tv, tz);
 
-    if (s.mask & MASK_FROZEN) {
-        if (tv) {
-            tv->tv_sec  = s.sec;
-            tv->tv_usec = s.nsec / 1000;
-        }
-        return 0;
+    if (tv) {
+        struct timespec ts;
+        if (fake_now(CLOCK_REALTIME, &s, &ts) != 0)
+            return -1;
+        tv->tv_sec  = ts.tv_sec;
+        tv->tv_usec = ts.tv_nsec / 1000;
     }
-
-    int rc = real_gettimeofday(tv, tz);
-    if (rc == 0 && tv) {
-        int64_t sec  = tv->tv_sec + s.sec;
-        int64_t usec = tv->tv_usec + s.nsec / 1000; /* truncates toward zero, like the trampoline */
-        normalise(&sec, &usec, 1000000);
-        tv->tv_sec  = sec;
-        tv->tv_usec = usec;
+    if (tz) {
+        /* Only the libc knows what belongs in tz. Not every one accepts NULL for the
+         * other argument. */
+        struct timeval unused;
+        return real_gettimeofday(&unused, tz);
     }
-    return rc;
+    return 0;
 }
 
 /* time() derives its answer from clock_gettime rather than the real time():
@@ -272,23 +317,12 @@ time_t time(time_t *out)
 {
     resolve();
     Snapshot s;
-    if (!read_state(&s))
+    struct timespec ts;
+    if (!read_state(&s) || fake_now(CLOCK_REALTIME, &s, &ts) != 0)
         return real_time(out);
-
-    int64_t sec;
-    if (s.mask & MASK_FROZEN) {
-        sec = s.sec;
-    } else {
-        struct timespec ts;
-        if (real_clock_gettime(CLOCK_REALTIME, &ts) != 0)
-            return real_time(out);
-        sec = ts.tv_sec + s.sec;
-        int64_t nsec = ts.tv_nsec + s.nsec;
-        normalise(&sec, &nsec, 1000000000);
-    }
     if (out)
-        *out = sec;
-    return sec;
+        *out = ts.tv_sec;
+    return ts.tv_sec;
 }
 
 /* C11's way to read the clock. The libc's own does not go through the
@@ -340,7 +374,7 @@ static const struct timespec *xl(const struct timespec *in, struct timespec *buf
     if (s.mask & MASK_FROZEN) {
         /* The fake clock never gets there; wait as long as was asked, really. */
         struct timespec now;
-        if (real_clock_gettime(CLOCK_REALTIME, &now) != 0)
+        if (kernel_clock_gettime(CLOCK_REALTIME, &now) != 0)
             return in;
         sec  += now.tv_sec;
         nsec += now.tv_nsec;
@@ -371,14 +405,32 @@ static const struct timespec *xl(const struct timespec *in, struct timespec *buf
     return buf;
 }
 
+static __int128 distance(time_t a, time_t b)
+{
+    __int128 d = (__int128)a - b;
+    return d < 0 ? -d : d;
+}
+
 /* For pthread_cond_timedwait, whose clock is chosen when the condition variable
  * is created and is not visible from here. A monotonic deadline is a number of
  * seconds of uptime, which cannot be as large as a wall-clock timestamp (this is
- * 9.5 years of uptime), so a deadline below it is left alone. */
+ * 9.5 years of uptime), so a deadline below it is left alone.
+ *
+ * Unless the fake clock is itself that early (before July 1979). A small number can
+ * then be either, and is taken to be on the clock that it is nearer to. */
+#define MAX_UPTIME 300000000
+
 static const struct timespec *xl_guess(const struct timespec *in, struct timespec *buf)
 {
-    if (in && in->tv_sec < 300000000)
-        return in;
+    if (in && in->tv_sec < MAX_UPTIME) {
+        Snapshot s;
+        struct timespec fake, mono;
+        if (!read_state(&s) || fake_now(CLOCK_REALTIME, &s, &fake) != 0 || fake.tv_sec >= MAX_UPTIME ||
+            real_clock_gettime(CLOCK_MONOTONIC, &mono) != 0)
+            return in;
+        if (distance(in->tv_sec, mono.tv_sec) <= distance(in->tv_sec, fake.tv_sec))
+            return in;
+    }
     return xl(in, buf);
 }
 
@@ -560,9 +612,10 @@ int clock_nanosleep(clockid_t clk, int flags, const struct timespec *req, struct
 
 /* A timer's clock is chosen at creation and is not asked for again at arming
  * time, so it is remembered. A timerfd that was dup()ed, or created some way
- * that does not pass through here, is not recognised and keeps real deadlines. */
+ * that does not pass through here, is not recognised and keeps real deadlines. So
+ * does a timer when this many more have been created after it. */
 #define MAX_TRACKED_FDS 4096
-#define MAX_TRACKED_TIMERS 64
+#define MAX_TRACKED_TIMERS 1024
 
 static unsigned char fd_is_wall[MAX_TRACKED_FDS];
 
