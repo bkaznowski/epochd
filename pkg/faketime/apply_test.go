@@ -744,11 +744,31 @@ func TestClockChangeDropsWhatHasExited(t *testing.T) {
 
 // Advance moves the clock even if a process cannot be reached. The way to try again without
 // moving it further is Advance(0), and it has to work on a frozen clock and a running one.
-func TestAdvanceZeroReachesWhatWasMissed(t *testing.T) {
+// So is setting the same time again.
+func TestAnotherTryReachesWhatWasMissed(t *testing.T) {
 	needTool(t, "sleep")
 	first := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
-	for _, frozen := range []bool{true, false} {
-		t.Run(fmt.Sprintf("frozen=%t", frozen), func(t *testing.T) {
+	second := first.Add(24 * time.Hour)
+	for _, c := range []struct {
+		name       string
+		frozen     bool
+		try, again func(*Session) error
+	}{
+		{"Advance, frozen", true,
+			func(s *Session) error { return s.Advance(24 * time.Hour) },
+			func(s *Session) error { return s.Advance(0) }},
+		{"Advance, running", false,
+			func(s *Session) error { return s.Advance(24 * time.Hour) },
+			func(s *Session) error { return s.Advance(0) }},
+		{"Freeze", true,
+			func(s *Session) error { return s.Freeze(second) },
+			func(s *Session) error { return s.Freeze(second) }},
+		{"SetTime", false,
+			func(s *Session) error { return s.SetTime(second) },
+			func(s *Session) error { return s.SetTime(second) }},
+	} {
+		frozen := c.frozen
+		t.Run(c.name, func(t *testing.T) {
 			s := NewSession(first)
 			if frozen {
 				if err := s.Freeze(first); err != nil {
@@ -765,21 +785,20 @@ func TestAdvanceZeroReachesWhatWasMissed(t *testing.T) {
 			missed := s.handles[0]
 			pid, works := missed.PID(), missed.h
 			missed.h = &inject.Handle{PID: pid, StateAddr: 1 << 20} // nothing is there
-			if err := s.Advance(24 * time.Hour); err == nil {
-				t.Fatal("Advance reported no error")
+			if err := c.try(s); err == nil {
+				t.Fatal("the first try reported no error")
 			}
 			if now, _ := clockIn(pid); now.Day() != 1 {
 				t.Fatalf("the process that was to be missed is on %v", now)
 			}
 			missed.h = works
-			if err := s.Advance(0); err != nil {
-				t.Errorf("Advance(0): %v", err)
+			if err := c.again(s); err != nil {
+				t.Errorf("the second try: %v", err)
 			}
 
 			if s.IsFrozen() != frozen {
 				t.Errorf("IsFrozen() = %t", !frozen)
 			}
-			second := first.Add(24 * time.Hour)
 			for _, pid := range s.PIDs() {
 				now, ok := clockIn(pid)
 				if late := now.Sub(second); !ok || late < 0 || late > 12*time.Hour || frozen && late != 0 {

@@ -9,14 +9,14 @@ import (
 	"time"
 )
 
-// WithTimeT is a test helper version of WithTime. Like it, WithTimeT waits for every
-// targeted container to confirm the fake time before it calls fn. It fails the test
-// where WithTime returns an error, so also when some of the matching containers could
-// not be put on the fake clock.
+// WithTimeT is a test helper version of WithTime. The containers stay on the fake clock
+// until the test ends, not only until fn returns as with WithTime, so that parallel
+// subtests started by fn run on it too. Use t.Run to fake the time for only part of a
+// test, or twice in one test.
 //
-// The timeshift is deleted when the test ends, not when fn returns, so that parallel
-// subtests started by fn still run on the fake clock. Use t.Run to fake the time for
-// only part of a test, or twice in one test.
+// Like WithTime, WithTimeT waits for every targeted container to confirm the fake time
+// before it calls fn. It fails the test where WithTime returns an error, so also when some
+// of the matching containers could not be put on the fake clock.
 //
 // The timeshift is named after the test, with a few random characters, so that
 // `epochd list` shows where one that was left behind came from.
