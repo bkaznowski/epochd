@@ -121,6 +121,7 @@ if err := client.WaitForActive(ctx, ts.ID); err != nil {
   &quot;appliedTo&quot;: [&quot;my-service-abc/app&quot;, &quot;my-service-def/app&quot;]
 }</code></pre>
 <p><code>time</code> is what the pods read now. Check <code>warnings</code> if it is present. To change a timeshift, send <code>{"time": "…"}</code> or <code>{"duration": "24h"}</code>, not both. With <code>time</code>, a frozen clock runs again unless you also send <code>"freeze": true</code>. With <code>duration</code>, it stays frozen.</p>
+<p>A frozen clock can be set to any year from 0000 to 9999 in UTC. A running clock must stay within about 280 years of now. <code>createdAt</code> and <code>expiresAt</code> include fractional seconds when present.</p>
 
 <h2 id="security">Security</h2>
 <ul>

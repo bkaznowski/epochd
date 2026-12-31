@@ -120,9 +120,9 @@ func (c *controller) handleCreateTimeshift(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	target, err := time.Parse(time.RFC3339, req.Time)
+	target, err := parseTarget(req.Time)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "time must be RFC3339: "+err.Error())
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if !req.Freeze && !shiftInRange(target) {
@@ -195,9 +195,9 @@ func (c *controller) handleUpdateTimeshift(w http.ResponseWriter, r *http.Reques
 		}
 		s, err = c.advanceTimeshift(r.Context(), id, delta, req.Freeze)
 	} else {
-		target, parseErr := time.Parse(time.RFC3339, req.Time)
+		target, parseErr := parseTarget(req.Time)
 		if parseErr != nil {
-			writeError(w, http.StatusBadRequest, "time must be RFC3339: "+parseErr.Error())
+			writeError(w, http.StatusBadRequest, parseErr.Error())
 			return
 		}
 		if !req.Freeze && !shiftInRange(target) {
@@ -361,6 +361,19 @@ func isConflict(err error) bool {
 	var nt *nameTakenError
 	var ee *endingError
 	return errors.As(err, &ce) || errors.As(err, &nt) || errors.As(err, &ee)
+}
+
+// Responses use UTC, where a zone offset can move a four-digit year out of range.
+func parseTarget(value string) (time.Time, error) {
+	target, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, errors.New("time must be RFC3339: " + err.Error())
+	}
+	target = target.UTC()
+	if y := target.Year(); y < 0 || y > 9999 {
+		return time.Time{}, errors.New("time must be in years 0000 to 9999 in UTC")
+	}
+	return target, nil
 }
 
 // maxShift bounds how far from now an advancing timeshift may be. The registry
