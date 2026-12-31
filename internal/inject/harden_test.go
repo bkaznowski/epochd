@@ -16,6 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"github.com/bkaznowski/epochd/internal/vdso"
 )
 
@@ -123,7 +124,7 @@ func injectOrSkip(t *testing.T, pid int, target time.Time) *Handle {
 	h, err := InjectAtTime(pid, target)
 	if err != nil {
 		if errors.Is(err, unix.EPERM) {
-			t.Skipf("ptrace not permitted here: %v", err)
+			ptracetest.Check(t, err)
 		}
 		t.Fatalf("InjectAtTime: %v", err)
 	}
@@ -373,7 +374,7 @@ func TestRemoteSyscallToleratesSignals(t *testing.T) {
 	defer tr.Close()
 	if err := tr.Seize(pid); err != nil {
 		if errors.Is(err, unix.EPERM) {
-			t.Skipf("ptrace not permitted here: %v", err)
+			ptracetest.Check(t, err)
 		}
 		t.Fatal(err)
 	}

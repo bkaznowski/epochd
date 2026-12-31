@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 )
 
 // spawnHelperFresh builds an *exec.Cmd for the test binary with Ptrace: true,
@@ -33,16 +35,11 @@ func spawnHelperFresh(t *testing.T) *exec.Cmd {
 }
 
 func TestInjectAtTimeFollowChild(t *testing.T) {
-	if os.Getenv("EPOCHD_INJECT_E2E") == "" {
-		t.Skip("set EPOCHD_INJECT_E2E=1 to run (Go runtime can consume ptrace exec-stop in CI)")
-	}
 	cmd := spawnHelperFresh(t)
 	target := time.Now().Add(24 * time.Hour)
 
 	h, err := InjectAtTimeFollowChild(cmd, target)
-	if err != nil {
-		t.Fatalf("InjectAtTimeFollowChild: %v", err)
-	}
+	ptracetest.Check(t, err)
 	pid := cmd.Process.Pid
 	if h.PID != pid {
 		t.Errorf("Handle.PID = %d, want %d", h.PID, pid)
@@ -69,16 +66,11 @@ func TestInjectAtTimeFollowChild(t *testing.T) {
 }
 
 func TestInjectFrozenFollowChild(t *testing.T) {
-	if os.Getenv("EPOCHD_INJECT_E2E") == "" {
-		t.Skip("set EPOCHD_INJECT_E2E=1 to run (Go runtime can consume ptrace exec-stop in CI)")
-	}
 	cmd := spawnHelperFresh(t)
 	target := time.Now().Add(24 * time.Hour)
 
 	h, err := InjectFrozenFollowChild(cmd, target)
-	if err != nil {
-		t.Fatalf("InjectFrozenFollowChild: %v", err)
-	}
+	ptracetest.Check(t, err)
 	pid := cmd.Process.Pid
 	if h.PID != pid {
 		t.Errorf("Handle.PID = %d, want %d", h.PID, pid)
@@ -94,16 +86,11 @@ func TestInjectFrozenFollowChild(t *testing.T) {
 }
 
 func TestInjectAtTimeFollowChildKeepTracer(t *testing.T) {
-	if os.Getenv("EPOCHD_INJECT_E2E") == "" {
-		t.Skip("set EPOCHD_INJECT_E2E=1 to run (Go runtime can consume ptrace exec-stop in CI)")
-	}
 	cmd := spawnHelperFresh(t)
 	target := time.Now().Add(24 * time.Hour)
 
 	h, tr, err := InjectAtTimeFollowChildKeepTracer(cmd, target)
-	if err != nil {
-		t.Fatalf("InjectAtTimeFollowChildKeepTracer: %v", err)
-	}
+	ptracetest.Check(t, err)
 	if h == nil {
 		t.Fatal("Handle is nil")
 	}
@@ -124,16 +111,11 @@ func TestInjectAtTimeFollowChildKeepTracer(t *testing.T) {
 }
 
 func TestInjectFrozenFollowChildKeepTracer(t *testing.T) {
-	if os.Getenv("EPOCHD_INJECT_E2E") == "" {
-		t.Skip("set EPOCHD_INJECT_E2E=1 to run (Go runtime can consume ptrace exec-stop in CI)")
-	}
 	cmd := spawnHelperFresh(t)
 	target := time.Now().Add(24 * time.Hour)
 
 	h, tr, err := InjectFrozenFollowChildKeepTracer(cmd, target)
-	if err != nil {
-		t.Fatalf("InjectFrozenFollowChildKeepTracer: %v", err)
-	}
+	ptracetest.Check(t, err)
 	if h == nil {
 		t.Fatal("Handle is nil")
 	}

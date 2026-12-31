@@ -16,6 +16,7 @@ import (
 	"github.com/bkaznowski/epochd/pkg/api"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -27,6 +28,20 @@ import (
 // container at a time.
 const DefaultCallTimeout = 15 * time.Second
 
+// reconnectBackoff is how long to wait between attempts to connect to an agent that is
+// down. Calls fail at once during that wait, so it is also how long they can go on
+// failing after the agent is back. The gRPC default grows to two minutes.
+var reconnectBackoff = backoff.Config{
+	BaseDelay:  time.Second,
+	Multiplier: 1.6,
+	Jitter:     0.2,
+	MaxDelay:   5 * time.Second,
+}
+
+// connectTimeout is the least time one attempt to connect gets. It is the gRPC default,
+// which has to be repeated when the backoff is set.
+const connectTimeout = 20 * time.Second
+
 // Pool manages gRPC connections to node agents, keyed by "nodeIP:port".
 type Pool struct {
 	mu          sync.Mutex
@@ -35,6 +50,7 @@ type Pool struct {
 	token       string
 	tlsConfig   *tls.Config
 	callTimeout time.Duration
+	reconnect   backoff.Config
 }
 
 // PoolOption configures a Pool.
@@ -67,6 +83,7 @@ func NewPool(agentPort string, opts ...PoolOption) *Pool {
 		conns:       make(map[string]*grpc.ClientConn),
 		port:        agentPort,
 		callTimeout: DefaultCallTimeout,
+		reconnect:   reconnectBackoff,
 	}
 	for _, o := range opts {
 		o(p)
@@ -201,9 +218,11 @@ func (p *Pool) clientFor(nodeIP string) (agentpb.AgentServiceClient, error) {
 	return agentpb.NewAgentServiceClient(conn), nil
 }
 
-// dialOptions builds the transport and call credentials for the pool's settings.
+// dialOptions builds the transport, call credentials and backoff for the pool's settings.
 func (p *Pool) dialOptions() []grpc.DialOption {
-	var opts []grpc.DialOption
+	opts := []grpc.DialOption{
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: p.reconnect, MinConnectTimeout: connectTimeout}),
+	}
 	if p.tlsConfig != nil {
 		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(p.tlsConfig)))
 	} else {

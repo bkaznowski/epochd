@@ -15,6 +15,10 @@
 #     when the library is loaded, which is how an LD_PRELOAD library normally
 #     reaches libc anyway.
 #
+# -ftls-model=initial-exec keeps clock_gettime safe in a signal handler (see
+# epochd_preload.c). It suits only a library that is there when the program starts,
+# which a preloaded one is.
+#
 # The checks below fail the build if either regresses, and the verify-* stages
 # load the finished library into a real glibc and a real musl system and check
 # that it moves the clock.
@@ -23,7 +27,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev binutils \
         gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu \
  && rm -rf /var/lib/apt/lists/*
-COPY epochd_preload.c /src/epochd_preload.c
+COPY epochd_preload.c Dockerfile /src/
 # The verify stages run on the build host, so they cover its own architecture;
 # internal/preload's tests load the embedded library on each architecture CI runs on.
 # "|| exit 1" is needed because `set -e` does not act on a command that starts with "!".
@@ -32,7 +36,7 @@ RUN set -eu; mkdir /out; \
       arch=${t%%:*}; cross=${t#*:}; lib=/out/libepochd_preload_$arch.so; \
       ${cross}gcc -std=gnu11 -shared -fPIC -O2 -Wall -Wextra -Werror \
           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
-          -nodefaultlibs \
+          -nodefaultlibs -ftls-model=initial-exec \
           $([ $arch = arm64 ] && echo -mno-outline-atomics) \
           -Wl,--build-id=none -Wl,-z,relro,-z,now -s \
           -o $lib /src/epochd_preload.c; \
@@ -42,8 +46,12 @@ RUN set -eu; mkdir /out; \
       ${cross}nm -D --undefined-only $lib; \
       echo "--- $arch: must not need glibc-only helpers ---"; \
       ! ${cross}nm -D --undefined-only $lib | grep -E '_chk|__stack_chk|GLIBC_' || exit 1; \
-    done
+    done; \
+    cd /src; sha256sum epochd_preload.c Dockerfile > /out/libepochd_preload.sha256; \
+    cd /out; sha256sum libepochd_preload_amd64.so libepochd_preload_arm64.so >> libepochd_preload.sha256
 
+# Besides the libraries, libepochd_preload.sha256: the hashes of what they were built from
+# and of the libraries themselves, so that a test notices an edit without a rebuild.
 FROM scratch AS artifact
 COPY --from=build /out/ /
 

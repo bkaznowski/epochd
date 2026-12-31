@@ -89,6 +89,15 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 	return nil
 }
 
+// parseTime reads the --time value of command.
+func parseTime(command, value string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return t, fmt.Errorf("%s: --time: %q is not a date and time in RFC 3339, such as 2030-01-31T12:00:00Z", command, value)
+	}
+	return t, nil
+}
+
 // parseRef parses the arguments of a command that takes one timeshift ID or name,
 // and returns that. Flags may stand before or after it.
 func parseRef(fs *flag.FlagSet, args []string) (string, error) {
@@ -170,9 +179,9 @@ func cmdCreate(args []string) error {
 	if *timeStr == "" {
 		return fmt.Errorf("create: --time is required")
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("create", *timeStr)
 	if err != nil {
-		return fmt.Errorf("create: --time: %v", err)
+		return err
 	}
 	var ttl time.Duration
 	if *ttlStr != "" {
@@ -291,9 +300,9 @@ func cmdUpdate(args []string) error {
 	if *timeStr == "" {
 		return fmt.Errorf("update: --time is required")
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("update", *timeStr)
 	if err != nil {
-		return fmt.Errorf("update: --time: %v", err)
+		return err
 	}
 	client, err := clientFromURL(*url)
 	if err != nil {
