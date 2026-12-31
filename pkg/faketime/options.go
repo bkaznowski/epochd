@@ -125,8 +125,10 @@ const (
 // "Everything else" includes what cannot be classified: a shell script, which
 // may go on to exec a Go or static binary that preload would leave on real time,
 // and a setuid binary, whose loader ignores LD_PRELOAD. Those get ptrace, which
-// works on all of them; combine with WithTracking so their children are
-// followed. What auto mode cannot see is a dynamic binary that later execs a Go
+// can fake the clock of all of them; combine with WithTracking so their children are
+// followed. But Linux ignores the setuid bit, and file capabilities, of a program that is
+// traced by a process without CAP_SYS_PTRACE. Such a program, sudo for example, then runs
+// without its extra rights, also when a program that is tracked starts it. What auto mode cannot see is a dynamic binary that later execs a Go
 // child: that child stays on real time. If the process tree is known to do that,
 // start it with Session.StartMode(cmd, ModeVDSO).
 //
@@ -289,6 +291,9 @@ var nopLogger = applog.Discard()
 // via fork, vfork, or exec while the session is active. When this option is
 // used, Session.Close must be called when the session is no longer needed to stop the watch goroutine
 // and detach ptrace.
+//
+// Without CAP_SYS_PTRACE, setuid programs that a tracked program starts run without their
+// extra rights: see WithAutoMode.
 //
 // This is a single session-wide on/off switch: every process added via
 // Session.Start/Session.Attach gets tracking. To decide tracking on a

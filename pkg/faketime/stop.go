@@ -27,6 +27,9 @@ var stopTimeout = 10 * time.Second
 // never started, so cleanup code can call it for everything it may have started. It can be
 // called before or after Close, but not at the same time. It stops only the program itself,
 // and not the ones that the program started.
+//
+// Choose the signal that makes the program exit soon. PostgreSQL, for one, waits on SIGTERM
+// until every client has disconnected. Use syscall.SIGINT for it, which does not wait.
 func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil

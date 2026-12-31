@@ -90,7 +90,7 @@ func TestAdviceWithoutTheCapability(t *testing.T) {
 		status Status
 		advice string
 	}{
-		0:    {Warn, "add CAP_SYS_PTRACE"},
+		0:    {Warn, "as another user"},
 		1000: {Info, "attaching to another process"},
 	} {
 		geteuid = func() int { return uid }
