@@ -318,7 +318,7 @@ func tracerOf(pid int) int {
 	if err != nil {
 		return -1
 	}
-	for _, line := range bytes.Split(b, []byte("\n")) {
+	for line := range bytes.SplitSeq(b, []byte("\n")) {
 		if rest, ok := bytes.CutPrefix(line, []byte("TracerPid:")); ok {
 			n, err := strconv.Atoi(string(bytes.TrimSpace(rest)))
 			if err != nil {
@@ -427,7 +427,7 @@ func parentOf(pid int) int {
 	if err != nil {
 		return 0
 	}
-	for _, line := range bytes.Split(b, []byte("\n")) {
+	for line := range bytes.SplitSeq(b, []byte("\n")) {
 		if rest, ok := bytes.CutPrefix(line, []byte("PPid:")); ok {
 			n, _ := strconv.Atoi(string(bytes.TrimSpace(rest)))
 			return n
