@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/inject"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -260,11 +261,7 @@ func TestAttachIncludesTheChildrenThereAre(t *testing.T) {
 			defer testBeforeStrayKnown.Store(nil)
 
 			s := NewTestSession(t, in2030, tracking)
-			if err := s.Attach(cmd.Process.Pid); errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-				t.Skipf("cannot attach here: %v", err)
-			} else if err != nil {
-				t.Fatal(err)
-			}
+			ptracetest.Check(t, s.Attach(cmd.Process.Pid))
 			for _, pid := range below {
 				if now, ok := clockIn(pid); !ok || now.Year() != 2030 {
 					t.Errorf("%s is on %v (hooked: %t), want 2030", processName(pid), now, ok)
@@ -336,11 +333,7 @@ int main(void) {
 	var log lockedBuffer
 	s := NewSession(in2030, WithTracking(), func(s *Session) { s.log = slog.New(slog.NewTextHandler(&log, nil)) })
 	t.Cleanup(func() { s.Close() }) //nolint:errcheck
-	if err := s.Attach(cmd.Process.Pid); errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-		t.Skipf("cannot attach here: %v", err)
-	} else if err != nil {
-		t.Fatal(err)
-	}
+	ptracetest.Check(t, s.Attach(cmd.Process.Pid))
 	warning := fmt.Sprintf(`msg="a child process does not follow the clock" pid=%d`, child)
 	eventually(t, "the warning", func() bool { return strings.Contains(log.String(), warning) })
 	time.Sleep(3 * strayScanInterval)

@@ -5,14 +5,11 @@
 package faketime
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -1059,39 +1056,15 @@ var ErrNotInterposable = preload.ErrNotInterposable
 // the process would read the offset twice.
 var ErrPreloadLoaded = errors.New("faketime: the process already has the epochd preload library loaded, so its clock is faked; attaching would shift it twice")
 
-// checkNotPreloaded reports ErrPreloadLoaded if the library is mapped in pid. A
-// process whose maps cannot be read is let through: the attach will fail by itself
-// if the process is not ours to touch.
+// checkNotPreloaded reports ErrPreloadLoaded if pid has the library loaded.
 func checkNotPreloaded(pid int) error {
-	f, err := os.Open(fmt.Sprintf("/proc/%d/maps", pid))
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	needle := []byte("libepochd_preload.so")
-	for sc.Scan() {
-		if bytes.Contains(sc.Bytes(), needle) {
-			return fmt.Errorf("%w (pid %d)", ErrPreloadLoaded, pid)
-		}
+	if preload.Loaded(pid) {
+		return fmt.Errorf("%w (pid %d)", ErrPreloadLoaded, pid)
 	}
 	return nil
 }
 
-// scrubPreloadEnv removes epochd's preload variables from the environment cmd will
-// run with. A command started in a ptrace mode must not also load the preload
-// library, which it would if the starting process is itself under a preload clock
-// and cmd inherits its environment: the clock would be shifted twice.
-func scrubPreloadEnv(cmd *exec.Cmd) {
-	env := cmd.Env
-	if env == nil {
-		env = cmd.Environ() // what the program would get anyway, with PWD set to cmd.Dir
-	}
-	if out, changed := preload.StripEnv(env); changed {
-		cmd.Env = out
-	}
-}
+func scrubPreloadEnv(cmd *exec.Cmd) { preload.ScrubEnv(cmd) }
 
 // Diagnose checks whether this machine can run the fake clock and returns what it found:
 // the kernel, ptrace_scope, capabilities, seccomp and security modules, the directory the

@@ -1,6 +1,7 @@
 /* internal/preload/lib/deadline_test.c
  *
- * Run under the preload library with the clock faked (see verify_deadlines.sh):
+ * Run under the preload library with the clock faked, by verify_deadlines.sh when the
+ * library is built and by the Go tests of internal/preload:
  * every primitive below is given an absolute deadline 300 ms ahead on the FAKE
  * clock and must really time out after about 300 ms. Without translation the
  * kernel sees a deadline a day away (or a day ago) and the call would block for
@@ -23,6 +24,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
 #include <threads.h>
 #include <time.h>
@@ -109,6 +111,35 @@ static void test_timespec_get(void)
     expect("timespec_get (unknown base)", timespec_get(&got, 12345) == 0, "refused");
 }
 
+/* gettimeofday is clock_gettime cut down to microseconds, never ahead of or behind it.
+ * A few misses are allowed, for a real clock that is stepped back during the test. */
+static void test_gettimeofday(void)
+{
+    enum { N = 50000 };
+    int bad = 0;
+    char why[96];
+    for (int i = 0; i < N; i++) {
+        struct timespec a, b;
+        struct timeval tv;
+        clock_gettime(CLOCK_REALTIME, &a);
+        gettimeofday(&tv, NULL);
+        clock_gettime(CLOCK_REALTIME, &b);
+        long long us = tv.tv_sec * 1000000LL + tv.tv_usec;
+        if (us < a.tv_sec * 1000000LL + a.tv_nsec / 1000 || us > b.tv_sec * 1000000LL + b.tv_nsec / 1000)
+            bad++;
+    }
+    snprintf(why, sizeof why, "%d of %d outside the clock_gettime calls around them", bad, N);
+    expect("gettimeofday", bad <= N / 1000, why);
+
+#ifdef __GLIBC__ /* musl leaves the time zone alone */
+    struct timeval tv;
+    struct timezone tz = {12345, 678};
+    int rc = gettimeofday(&tv, &tz);
+    snprintf(why, sizeof why, "rc=%d, %d,%d", rc, tz.tz_minuteswest, tz.tz_dsttime);
+    expect("gettimeofday, time zone", rc == 0 && tz.tz_minuteswest != 12345 && tz.tz_dsttime != 678, why);
+#endif
+}
+
 static void test_c11_waits(void)
 {
     mtx_t m;
@@ -158,7 +189,7 @@ static void test_message_queue(void)
  * half of the id, and gives numbers that the current functions misread. */
 static void test_timers(void)
 {
-    enum { N = 3 };
+    enum { N = 200 };
     timer_t id[N];
     struct sigevent sev;
     struct itimerspec its, cur;
@@ -166,14 +197,18 @@ static void test_timers(void)
     memset(id, 0xff, sizeof id);
     memset(&sev, 0, sizeof sev);
     sev.sigev_notify = SIGEV_NONE; /* the default would raise SIGALRM when it fires */
+    /* All of them are created before the first is armed. */
+    for (int i = 0; i < N; i++) {
+        if (timer_create(i == 0 ? CLOCK_MONOTONIC : CLOCK_REALTIME, &sev, &id[i]) != 0) {
+            expect("timer_create", 0, strerror(errno));
+            return;
+        }
+    }
+    int before = failures;
     for (int i = 0; i < N; i++) {
         clockid_t clk = i == 0 ? CLOCK_MONOTONIC : CLOCK_REALTIME;
         long want = 1000 * (i + 1);
         snprintf(name, sizeof name, "timer %d of %d", i + 1, N);
-        if (timer_create(clk, &sev, &id[i]) != 0) {
-            expect(name, 0, "timer_create failed");
-            return;
-        }
         memset(&its, 0, sizeof its);
         clock_gettime(clk, &its.it_value);
         its.it_value.tv_sec += want;
@@ -182,12 +217,18 @@ static void test_timers(void)
         int get = timer_gettime(id[i], &cur);
         long left = (long)cur.it_value.tv_sec;
         snprintf(why, sizeof why, "settime %d, gettime %d, %lds left, want about %lds", set, get, left, want);
-        expect(name, set == 0 && get == 0 && left > want - 500 && left <= want, why);
+        if (!(set == 0 && get == 0 && left > want - 500 && left <= want)) {
+            expect(name, 0, why);
+            break;
+        }
     }
     for (int i = 0; i < N; i++) {
         snprintf(name, sizeof name, "timer_delete %d of %d", i + 1, N);
-        expect(name, timer_delete(id[i]) == 0, "");
+        if (timer_delete(id[i]) != 0)
+            expect(name, 0, strerror(errno));
     }
+    snprintf(name, sizeof name, "%d timers", N);
+    expect(name, failures == before, "");
 }
 
 /* One second after 1970: long past, so nothing may wait or call it an error. */
@@ -341,6 +382,7 @@ int main(void)
 #endif
 
     test_timespec_get();
+    test_gettimeofday();
     test_c11_waits();
     test_message_queue();
     test_timers();

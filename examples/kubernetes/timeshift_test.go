@@ -25,8 +25,12 @@ func TestMonthEndOnRunningPods(t *testing.T) {
 			// what your service should do before the month ends, and after it.
 			waitForLog(t, "2030-01-31T23:59")
 
-			if _, err := client.AdvanceTimeshift(context.Background(), ts.ID, 2*time.Minute); err != nil {
+			moved, err := client.AdvanceTimeshift(context.Background(), ts.ID, 2*time.Minute)
+			if err != nil {
 				t.Fatal(err)
+			}
+			if len(moved.Warnings) > 0 {
+				t.Fatalf("not every pod moved to the new time: %q", moved.Warnings)
 			}
 			waitForLog(t, "2030-02-01T00:01")
 		})

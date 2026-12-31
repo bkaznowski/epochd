@@ -9,6 +9,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -1045,6 +1047,8 @@ func TestDeadlines(t *testing.T) {
 		{"40 years ahead", now.AddDate(40, 0, 0), false},
 		{"frozen in 2001", time.Unix(1_000_000_000, 0), true},
 		{"frozen in 2096", time.Unix(4_000_000_000, 999_999_999), true},
+		{"2 January 1970", time.Unix(86400, 0), false},
+		{"frozen in 1970", time.Unix(86400, 0), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -1057,6 +1061,21 @@ func TestDeadlines(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer h.Close()
+			runDeadlineTest(t, h, prog)
+		})
+	}
+	// The offsets with the most to lose if gettimeofday cuts off microseconds too soon.
+	for _, nsec := range []int64{-999, 999} {
+		t.Run(fmt.Sprintf("a day and %dns ahead", nsec), func(t *testing.T) {
+			t.Parallel()
+			h, err := New(now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			if err := h.write(86400, nsec, trampoline.MaskEnabled); err != nil {
+				t.Fatal(err)
+			}
 			runDeadlineTest(t, h, prog)
 		})
 	}
@@ -1091,4 +1110,24 @@ void *dlsym(void *restrict handle, const char *restrict name)
 	}
 	defer h.Close()
 	runDeadlineTest(t, h, prog, "LD_PRELOAD="+old)
+}
+
+// Root often has a umask of 077 or 027, and starts servers as another user.
+func TestFilesAreReadableByOthersWhateverTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	h, err := New(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	for path, want := range map[string]os.FileMode{h.dir: 0o711, h.libPath: 0o755, h.statePath: 0o644} {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fi.Mode().Perm(); got != want {
+			t.Errorf("%s has mode %o, want %o", path, got, want)
+		}
+	}
 }

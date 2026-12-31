@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -647,4 +648,119 @@ func TestAMalformedSelectorIsABadRequest(t *testing.T) {
 			t.Errorf("%s = %d, want 400: %s", req.Method, rec.Code, rec.Body)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Lost injections when their timeshift ends
+// ---------------------------------------------------------------------------
+
+var errDown = grpcstatus.Error(codes.Unavailable, "connection refused")
+
+func TestADeleteLeavesAContainerThatAnotherTimeshiftTook(t *testing.T) {
+	b := bothLabels("b", idB)
+	ctrl, pool, _ := newestController(t, podOf("a", "web", "main="+idA), b)
+	clocks := trackClocks(pool)
+	loseReply(pool, clocks, errDown, idB)
+	first := mustCreate(t, ctrl, "app=web", false)
+	second := mustCreate(t, ctrl, "tier=front", false)
+	if got := second.appliedTo(); !slices.Equal(got, []string{"b/main"}) {
+		t.Fatalf("the second timeshift has %v, want b", got)
+	}
+	if err := ctrl.deleteTimeshift(t.Context(), first.id); err != nil {
+		t.Fatal(err)
+	}
+	if !clocks.faked(idB) {
+		t.Error("deleting one timeshift reset a container of another")
+	}
+}
+
+// Nor may another timeshift take the container while the injection is being undone.
+func TestAContainerIsClaimedWhileItsInjectionIsUndone(t *testing.T) {
+	b := bothLabels("b", idB)
+	ctrl, pool, _ := newestController(t, podOf("a", "web", "main="+idA), b)
+	clocks := trackClocks(pool)
+	loseReply(pool, clocks, errDown, idB)
+	first := mustCreate(t, ctrl, "app=web", false)
+
+	inject := pool.injectFn
+	var tried bool
+	pool.injectFn = func(ctx context.Context, node, id string, target time.Time, freeze bool) (string, error) {
+		if !tried {
+			tried = true
+			var ce *conflictError
+			_, err := ctrl.createTimeshift(ctx, "", "default", "tier=front", time.Now().Add(time.Hour), 0, false)
+			if !errors.As(err, &ce) {
+				t.Errorf("createTimeshift during the undo = %v, want a conflict", err)
+			}
+		}
+		return inject(ctx, node, id, target, freeze)
+	}
+	if err := ctrl.deleteTimeshift(t.Context(), first.id); err != nil {
+		t.Fatal(err)
+	}
+	if !tried {
+		t.Error("the lost injection was not undone")
+	}
+	if len(ctrl.reserved) != 0 {
+		t.Errorf("claims left behind: %v", ctrl.reserved)
+	}
+	mustCreate(t, ctrl, "tier=front", false)
+}
+
+func TestALostInjectionIsRememberedWhenADeleteFails(t *testing.T) {
+	ctrl, pool, _ := newestController(t, podOf("a", "web", "main="+idA), podOf("b", "web", "main="+idB))
+	clocks := trackClocks(pool)
+	loseReply(pool, clocks, errDown, idB)
+	s := mustCreate(t, ctrl, "app=web", false)
+
+	inject, reset := pool.injectFn, pool.resetFn
+	pool.injectFn = func(context.Context, string, string, time.Time, bool) (string, error) { return "", errDown }
+	pool.resetFn = func(context.Context, string, string) error { return errDown }
+	if err := ctrl.deleteTimeshift(t.Context(), s.id); err == nil {
+		t.Fatal("the delete succeeded with the node down")
+	}
+	pool.injectFn, pool.resetFn = inject, reset
+	if err := ctrl.deleteTimeshift(t.Context(), s.id); err != nil {
+		t.Fatal(err)
+	}
+	if clocks.faked(idA) || clocks.faked(idB) {
+		t.Errorf("still faked with the timeshift gone: a %v, b %v", clocks.faked(idA), clocks.faked(idB))
+	}
+}
+
+func TestALostInjectionIsForgottenWithItsPod(t *testing.T) {
+	ctrl, pool, _ := newestController(t, podOf("a", "web", "main="+idA), podOf("b", "web", "main="+idB))
+	loseReply(pool, trackClocks(pool), errDown, idB)
+	s := mustCreate(t, ctrl, "app=web", false)
+	reg, _ := ctrl.lookup(s.id)
+	if len(reg.lost) != 1 {
+		t.Fatalf("%d lost injections, want 1", len(reg.lost))
+	}
+	ctrl.handlePodDeleted(t.Context(), "default", "b")
+	if len(reg.lost) != 0 || len(reg.handles) != 1 {
+		t.Errorf("after b is deleted: %d lost, %d handles, want 0 and 1", len(reg.lost), len(reg.handles))
+	}
+}
+
+// ---------------------------------------------------------------------------
+
+func TestAPodDeletedWhileTheControllerWasDownIsDropped(t *testing.T) {
+	first, pool, k8s := newestController(t, podOf("a", "web", "main="+idA), podOf("b", "web", "main="+idB))
+	withStore(first, k8s)
+	s := mustCreate(t, first, "app=web", false)
+	if err := k8s.CoreV1().Pods("default").Delete(t.Context(), "b", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	again := newController(k8s, pool, newStore(k8s, "epochd"), applog.Discard())
+	if err := again.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	again.startPodWatcher(ctx)
+	eventually(t, "dropping the pod that is gone", func() bool {
+		got, err := again.getTimeshift(s.id)
+		return err == nil && slices.Equal(got.appliedTo(), []string{"a/main"})
+	})
 }

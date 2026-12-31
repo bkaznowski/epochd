@@ -43,7 +43,7 @@ func main() {
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	agentPort := flag.String("agent-port", "9433", "gRPC port of node agents")
 	kubeconfig := flag.String("kubeconfig", os.Getenv("KUBECONFIG"), "path to kubeconfig (empty = in-cluster)")
-	sweepInterval := flag.Duration("sweep-interval", 30*time.Second, "how often to sweep expired skews")
+	sweepInterval := flag.Duration("sweep-interval", 30*time.Second, "how often to remove expired timeshifts, and to check that the agents still hold the others")
 	concurrency := flag.Int("agent-concurrency", defaultConcurrency, "agent calls made at once within one request")
 
 	var api apiConfig
@@ -111,6 +111,7 @@ func main() {
 	}
 	ctrl.startSweeper(ctx, *sweepInterval)
 	ctrl.startPodWatcher(ctx)
+	ctrl.startReconciler(ctx, *sweepInterval)
 
 	// The timeouts keep a slow or stalled client from holding a connection (and a
 	// goroutine) open indefinitely. The write timeout is generous because creating

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/agentpb"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -80,9 +81,7 @@ func TestSyncFakesAProgramStartedLater(t *testing.T) {
 		TargetTime:  timestamppb.New(time.Date(2040, 6, 1, 0, 0, 0, 0, time.UTC)),
 		Freeze:      true,
 	})
-	if err != nil {
-		t.Skipf("cannot inject here: %v", err)
-	}
+	ptracetest.Check(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); svc.syncLoop(ctx, 100*time.Millisecond) }()

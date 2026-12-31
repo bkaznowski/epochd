@@ -29,11 +29,14 @@ func cmdInject(args []string) error {
 	if *timeStr == "" {
 		return fmt.Errorf("inject: --time is required")
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("inject", *timeStr)
 	if err != nil {
-		return fmt.Errorf("inject: --time: %v", err)
+		return err
 	}
 
+	if err := checkNotPreloaded(*pid); err != nil {
+		return fmt.Errorf("inject: pid %d: %w", *pid, err)
+	}
 	var h *inject.Handle
 	if *freeze {
 		h, err = inject.InjectFrozen(*pid, target)
@@ -41,7 +44,7 @@ func cmdInject(args []string) error {
 		h, err = inject.InjectAtTime(*pid, target)
 	}
 	if err != nil {
-		return fmt.Errorf("inject: %v", withDoctorHint(err))
+		return fmt.Errorf("inject: %v", withDoctorHint(explainTraced(*pid, err)))
 	}
 
 	mode := "advancing"
@@ -67,9 +70,12 @@ func cmdReset(args []string) error {
 	if *debug {
 		enableTrace()
 	}
+	if err := checkNotPreloaded(*pid); err != nil {
+		return fmt.Errorf("reset: pid %d: %w", *pid, err)
+	}
 	h, err := inject.InjectAtTime(*pid, time.Now())
 	if err != nil {
-		return fmt.Errorf("reset: %v", withDoctorHint(err))
+		return fmt.Errorf("reset: %v", withDoctorHint(explainTraced(*pid, err)))
 	}
 	fmt.Fprintf(stdout, "pid %d: clock reset to real time (state=0x%x)\n", h.PID, h.StateAddr)
 	return nil

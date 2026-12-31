@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"github.com/bkaznowski/epochd/internal/vdso"
 	"golang.org/x/sys/unix"
 )
@@ -21,9 +22,7 @@ func TestRemoteSyscallThatHangsLeavesTheProgramAsItWas(t *testing.T) {
 	tr := procmem.NewTracer()
 	defer tr.Close()
 	tr.TrapWait = 300 * time.Millisecond
-	if err := tr.Seize(pid); err != nil {
-		t.Skipf("ptrace not permitted here: %v", err)
-	}
+	ptracetest.Check(t, tr.Seize(pid))
 	info, err := vdso.Locate(pid)
 	if err != nil {
 		t.Fatal(err)

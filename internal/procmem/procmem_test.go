@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -318,10 +319,7 @@ func TestTracerAttach(t *testing.T) {
 	pid := cmd.Process.Pid
 	tr := NewTracer()
 
-	if err := tr.Attach(pid); err != nil {
-		// Skip if Yama or permissions prevent PTRACE_ATTACH.
-		t.Skipf("Attach not permitted (ptrace_scope): %v", err)
-	}
+	ptracetest.Check(t, tr.Attach(pid))
 	t.Cleanup(func() { tr.Detach() }) //nolint:errcheck
 
 	// After PTRACE_ATTACH the process is stopped — GetRegs should succeed.
@@ -505,7 +503,7 @@ func TestSeizeStopsEveryThread(t *testing.T) {
 	defer tr.Close()
 	if err := tr.Seize(pid); err != nil {
 		if errors.Is(err, unix.EPERM) {
-			t.Skipf("ptrace not permitted here: %v", err)
+			ptracetest.Check(t, err)
 		}
 		t.Fatalf("Seize: %v", err)
 	}
@@ -548,7 +546,7 @@ func TestStepOutOfMovesThreadsOutOfRange(t *testing.T) {
 	defer tr.Close()
 	if err := tr.Seize(pid); err != nil {
 		if errors.Is(err, unix.EPERM) {
-			t.Skipf("ptrace not permitted here: %v", err)
+			ptracetest.Check(t, err)
 		}
 		t.Fatal(err)
 	}
