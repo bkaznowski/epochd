@@ -968,3 +968,13 @@ func TestCreateWithAName(t *testing.T) {
 		t.Errorf("from an old controller: %+v, %v", ts, err)
 	}
 }
+
+func TestCreateRejectsNegativeTTL(t *testing.T) {
+	client, _ := startFake(t)
+	if _, err := client.CreateTimeshift(t.Context(), "default", "app=svc", time.Now(), -time.Second); err == nil {
+		t.Error("negative TTL accepted")
+	}
+	if list, err := client.ListTimeshifts(t.Context()); err != nil || len(list) != 0 {
+		t.Fatalf("expected no timeshifts, got %v, err %v", list, err)
+	}
+}

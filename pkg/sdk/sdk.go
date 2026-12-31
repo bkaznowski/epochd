@@ -188,13 +188,16 @@ type CreateOptions struct {
 	Namespace     string
 	LabelSelector string
 	Time          time.Time
-	TTL           time.Duration // when it expires; 0 for never
+	TTL           time.Duration // positive duration until expiry, or 0 for never
 	Freeze        bool          // pin the clock at Time instead of letting it run on
 }
 
 // Create creates a new timeshift. It does what CreateTimeshift and
 // CreateFrozenTimeshift do, and can also give the timeshift a name.
 func (c *Client) Create(ctx context.Context, o CreateOptions) (*Timeshift, error) {
+	if o.TTL < 0 {
+		return nil, errors.New("sdk: TTL must be positive or zero for no expiry")
+	}
 	body := api.CreateTimeshiftRequest{
 		Name:          o.Name,
 		Namespace:     o.Namespace,
