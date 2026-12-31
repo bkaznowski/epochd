@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/trampoline"
 )
 
 // buildC compiles a small C program with the system compiler and returns its path.
@@ -755,12 +756,6 @@ func TestReliabilityTrackerWorkloads(t *testing.T) {
 			t.Errorf("only %d of %d faked", f, n)
 		}
 	})
-	t.Run("daemonises: the parent exits, the grandchild execs later", func(t *testing.T) {
-		out, _, target := runTrackedScript(t, `(sleep 0.5; /bin/date -u +%s > "$0.late") & echo started`, 20*time.Second)
-		_ = out
-		time.Sleep(1500 * time.Millisecond)
-		_ = target
-	})
 	t.Run("nested shells and exec chains", func(t *testing.T) {
 		out, _, target := runTrackedScript(t, `/bin/date -u +%s; sh -c '/bin/date -u +%s; sh -c "/bin/date -u +%s; exec /bin/date -u +%s"'; (/bin/date -u +%s)`, 20*time.Second)
 		f, n := countFaked(out, target)
@@ -1035,7 +1030,7 @@ func TestReliabilityIdleTrackedProcessesCostLittle(t *testing.T) {
 	time.Sleep(3 * time.Second)
 	pct := 100 * (cpuSeconds() - c0) / time.Since(w0).Seconds()
 	t.Logf("%d idle tracked processes: %.2f%% of one CPU", n, pct)
-	if pct > 10 { // polling used about 24% here; measured about 4% under -race
+	if pct > 10 { // polling used about 24% here; waiting uses about 5%, and twice that with -race
 		t.Errorf("%d idle tracked processes use %.1f%% of a CPU; they should be waiting, not polling", n, pct)
 	}
 }
@@ -1165,7 +1160,7 @@ func TestReliabilitySetTimeAtScale(t *testing.T) {
 			const n = 150
 			var cmds []*exec.Cmd
 			for i := 0; i < n; i++ {
-				cmd := exec.Command("sleep", "60")
+				cmd := exec.Command("sleep", "600")
 				if err := s.Start(cmd); err != nil {
 					t.Fatalf("Start %d: %v", i, err)
 				}
@@ -1193,8 +1188,49 @@ func TestReliabilitySetTimeAtScale(t *testing.T) {
 			if len(handles) != n {
 				t.Fatalf("%d handles, want %d", len(handles), n)
 			}
+			for i, h := range handles {
+				read := func() (time.Time, bool) { return clockIn(h.PID()) }
+				if mode == ModePreload {
+					read = func() (time.Time, bool) { return preloadClockIn(h) }
+				}
+				// A program may not have loaded the library yet.
+				var now time.Time
+				eventually(t, fmt.Sprintf("process %d has a clock", i), func() (ok bool) { now, ok = read(); return ok })
+				if now.Sub(target).Abs() > time.Hour {
+					t.Errorf("the clock of process %d is at %v, want %v", i, now, target)
+				}
+			}
 		})
 	}
+}
+
+// preloadClockIn reads the clock of a process in preload mode from the state that the
+// library in it has mapped.
+func preloadClockIn(h *Handle) (now time.Time, ok bool) {
+	var file string
+	for _, kv := range h.pre.Env([]string{}) {
+		if v, found := strings.CutPrefix(kv, "EPOCHD_STATE_FILE="); found {
+			file = v
+		}
+	}
+	maps, _ := os.ReadFile(fmt.Sprintf("/proc/%d/maps", h.PID()))
+	for _, line := range strings.Split(string(maps), "\n") {
+		if !strings.HasSuffix(line, " "+file) {
+			continue
+		}
+		start, _, _ := strings.Cut(line, "-")
+		addr, err := strconv.ParseUint(start, 16, 64)
+		if err != nil {
+			return time.Time{}, false
+		}
+		b := make([]byte, trampoline.StateSize)
+		if _, err := procmem.ReadMem(h.PID(), uintptr(addr), b); err != nil {
+			return time.Time{}, false
+		}
+		sec, nsec, _, _, err := trampoline.DecodeState(b)
+		return shift{sec, nsec}.at(time.Now()).UTC(), err == nil
+	}
+	return time.Time{}, false
 }
 
 // kernelView is what the kernel says about pid and its children, for a failure message.
