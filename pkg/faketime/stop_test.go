@@ -219,3 +219,30 @@ func TestStopDuringExec(t *testing.T) {
 		})
 	}
 }
+
+// Close detaches a running program. Concurrent cleanup must still wait only once.
+func TestSessionStopDetached(t *testing.T) {
+	s := NewSession(in2030, WithTracking())
+	cmd := startShell(t, s, "echo ready; exec sleep 60")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 2)
+	for range 2 {
+		go func() { done <- s.Stop(cmd, syscall.SIGTERM) }()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	pid := cmd.Process.Pid
+	if ws, err := s.WaitPID(pid); err != nil || ws.Signal() != syscall.SIGTERM {
+		t.Errorf("WaitPID returned %v, %v, want SIGTERM", ws, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmds[pid] != nil {
+		t.Error("session still holds the detached command")
+	}
+}

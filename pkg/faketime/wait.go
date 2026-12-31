@@ -78,11 +78,19 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 
 func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 	s.mu.Lock()
-	if ct := s.trackerOfLocked(pid); ct != nil {
+	// Stop can take over waiting after Close detaches a live program.
+	// Its waiter then owns the result even while the closed tracker remains.
+	cached := s.cmdWaiters[pid]
+	if ct := s.trackerOfLocked(pid); ct != nil && (cached == nil || !cached.started) {
 		s.mu.Unlock()
 		return ct.Wait()
 	}
 
+	return s.waitCommandLocked(pid, stopping)
+}
+
+// waitCommandLocked waits for an untracked or detached command. It releases s.mu.
+func (s *Session) waitCommandLocked(pid int, stopping bool) (unix.WaitStatus, error) {
 	// A wait already started or finished keeps its result here, after the command itself
 	// has been let go.
 	cw, ok := s.cmdWaiters[pid]

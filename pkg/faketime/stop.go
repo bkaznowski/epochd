@@ -101,10 +101,9 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 	// The tracker was closed while the program ran, and has let go of it. So now it is an
 	// ordinary child process.
 	ct.wg.Wait()
-	if err := cmd.Wait(); cmd.ProcessState == nil && !errors.Is(err, syscall.ECHILD) {
-		return err
-	}
-	return nil
+	s.mu.Lock()
+	_, err := s.waitCommandLocked(cmd.Process.Pid, true)
+	return err
 }
 
 // isPaused reports whether pid is paused, by SIGSTOP for one. It can also report true for a
