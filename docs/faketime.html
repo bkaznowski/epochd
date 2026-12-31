@@ -25,7 +25,7 @@
 </header>
 
 <div class="wrap doc">
-<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#clock">Moving the clock</a><a href="#session">Sessions</a><a href="#skew">Clock skew</a><a href="#parallel">Parallel tests</a><a href="#modes">Modes</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a><a href="#deprecated">Older functions</a></nav>
+<nav class="toc" aria-label="On this page"><span>On this page</span><a href="#quickstart">Quickstart</a><a href="#clock">Moving the clock</a><a href="#session">Sessions</a><a href="#skew">Clock skew</a><a href="#parallel">Parallel tests</a><a href="#modes">Modes</a><a href="#postgresql">PostgreSQL</a><a href="#permissions">Permissions</a><a href="#problems">Troubleshooting</a><a href="#deprecated">Older functions</a></nav>
 <main>
 <h1>faketime</h1>
 <p class="lead">A Go library that fakes the clock of processes on the machine your tests run on. No cluster and no daemon.</p>
@@ -46,7 +46,7 @@
     }
     // ...and now it is 2 January.
 }</code></pre>
-<p>Start as many programs as you need: they share the clock, and so do the processes that they start. When the test ends, even if it fails, they are all stopped. It needs no special permissions.</p>
+<p>Start as many programs as you need: they share the clock, and so do the processes that they start. When the test ends, even if it fails, they are all stopped. If the run takes longer than <code>go test -timeout</code>, Go ends it without this cleanup: <a href="#pdeathsig">set <code>Pdeathsig</code></a> to cover that too. It needs no special permissions, unless you start a program <a href="#permissions">as another user</a>.</p>
 <figure>
 <video class="wide" style="width:100%;height:auto" controls muted playsinline preload="none" width="1560" height="960" poster="demo/faketime.png" src="demo/faketime.mp4" aria-label="A Go test starts a service, starts a 14-day trial, moves the clock 15 days and finds the trial expired"></video>
 <video class="narrow" style="width:100%;height:auto" controls muted playsinline preload="none" width="810" height="1248" poster="demo/faketime-phone.png" src="demo/faketime-phone.mp4" aria-label="A Go test starts a service, starts a 14-day trial, moves the clock 15 days and finds the trial expired"></video>
@@ -57,6 +57,7 @@
 <h2 id="clock">Moving the clock</h2>
 <p>These methods change the clock of every program in the session, while they run:</p>
 <div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>SetTime(t)</code></td><td>Advancing clock starting at <code>t</code></td></tr><tr><td><code>Freeze(t)</code></td><td>Clock pinned at <code>t</code></td></tr><tr><td><code>Advance(d)</code></td><td>Moves the clock by <code>d</code>, which may be negative. A frozen clock stays frozen</td></tr><tr><td><code>Reset()</code></td><td>Back to the real clock</td></tr><tr><td><code>EffectiveTime()</code>, <code>IsFrozen()</code></td><td>What the programs currently read</td></tr></tbody></table></div>
+<p>If <code>SetTime</code>, <code>Freeze</code> or <code>Advance</code> returns an error, the session’s clock has moved all the same, but some programs were not reached. To try those again, call <code>Advance(0)</code>. Do not repeat the <code>Advance</code>, which would move the clock twice.</p>
 <p>To have a program start with its clock frozen, call <code>Freeze</code> before <code>Start</code>.</p>
 <p>To change a program that is already running, use <code>s.Attach(pid)</code> instead of <code>s.Start(cmd)</code>. It needs <a href="#permissions">more permissions</a>. When the test ends, the program goes back to the real clock and keeps running.</p>
 <p>Use <code>s.Start(cmd)</code> for a program that your test starts itself. If a goroutine of your test is in <code>cmd.Wait()</code> for the program, <code>s.Attach</code> does not work.</p>
@@ -64,17 +65,19 @@
 <h2 id="session">Several processes, one clock</h2>
 <p>A <code>Session</code> keeps a group of processes on the same time. <code>NewTestSession</code>, used above, makes one that belongs to a test, with tracking on, and cleans up after it. Outside a test, or to share a session between tests, use <code>NewSession</code>:</p>
 <pre><code class="go">s := faketime.NewSession(target, faketime.WithTracking())
-defer s.Reset()
 defer s.Close()
 
 if err := s.Start(server); err != nil {
-    t.Fatal(err)
+    return err
 }
+defer s.Stop(server, syscall.SIGTERM)
 if err := s.Start(worker); err != nil {
-    t.Fatal(err)
+    return err
 }
+defer s.Stop(worker, syscall.SIGTERM)
 
 s.Advance(time.Hour) // both move together</code></pre>
+<p><code>Close</code> does not stop the programs, so stop each one before it. For a program that should keep running, call <code>s.Reset()</code> before <code>Close</code> to put it back on the real clock.</p>
 <p>With <code>WithTracking()</code>, processes that those programs start get the same clock, including after <code>exec</code>. It follows every thread; for a program that starts threads constantly, <code>WithMainThreadTracking()</code> follows only the main one, and can take 100 ms to find a new process. A tracked program cannot be paused with <code>SIGSTOP</code> or have a debugger attached. Without tracking, forked children keep the time from when they were forked, and programs they <code>exec</code> read real time.</p>
 <p>To stop a program, call <code>s.Stop(cmd, syscall.SIGTERM)</code>. It waits until the program has exited, and kills it if that takes more than 10 seconds. Do not use <code>cmd.Wait()</code> for a tracked program, as the signal can get lost.</p>
 <p>To wait for a program to end, call <code>s.WaitPID(cmd.Process.Pid)</code>. If its output goes to a buffer, call <code>cmd.Wait()</code> after that, and ignore its error, before you read the buffer.</p>
@@ -94,7 +97,7 @@ func TestMain(m *testing.M) {
 
     m.Run() // do not call os.Exit, which would skip the cleanup
 }</code></pre>
-<p><code>Pdeathsig</code> is for a test that panics, or a run that takes longer than <code>go test -timeout</code>. That ends the tests at once, without the cleanup. With <code>Pdeathsig</code>, Linux then kills the service. Without it, the service keeps running, and <code>go test</code> may wait for it. It works in every mode, but not for processes that the service starts itself. In <a href="#modes">preload mode</a>, do not start the service from a goroutine that calls <code>runtime.LockOSThread()</code> and then ends: that kills the service too.</p>
+<p id="pdeathsig"><code>Pdeathsig</code> is for a test that panics, or a run that takes longer than <code>go test -timeout</code>. That ends the tests at once, without the cleanup. With <code>Pdeathsig</code>, Linux then kills the service. Without it, the service keeps running, and <code>go test</code> may wait for it. It works in every mode, but not for processes that the service starts itself. In <a href="#modes">preload mode</a>, do not start the service from a goroutine that calls <code>runtime.LockOSThread()</code> and then ends: that kills the service too.</p>
 <p>Each test finds the clock where the last one left it, so start with <code>session.SetTime</code>. For tests that run at the same time, see <a href="#parallel">Tests in parallel</a>.</p>
 
 <h2 id="skew">Clocks that disagree</h2>
@@ -146,7 +149,16 @@ func TestMain(m *testing.M) {
 <li><strong>Your test starts at most a minute after its date.</strong> The clock keeps running while tests work. If it runs further than that past a date while a test waits to start, it goes back to the date for that test. To allow more than a minute, use <code>sharedclock.WithSlack</code>. After <code>Parallel</code> or <code>Advance</code> it does not go back, so a test that waits for others to finish can find a later time.</li>
 <li><strong>If the date does not matter</strong>, leave out <code>SetTime</code>. If all tests do, the clock never goes back. That is safer: some programs, such as Kafka, can stop working when it does.</li>
 <li><strong>Keep other parallel tests in another package.</strong> With <code>sharedclock.Run</code>, those that call <code>t.Parallel()</code> themselves have no limit.</li>
-<li><strong>A test that is not parallel cannot move the clock</strong> while others wait to start. It fails after 30 seconds and says so.</li>
+<li><strong>A test that is not parallel cannot move the clock</strong> while others wait to start. It fails after 30 seconds and says so. The same goes for its subtests, even if they call <code>clock.Parallel(t)</code>. So in a table test, call <code>t.Parallel()</code> in the outer test as well:
+<pre><code class="go">func TestPlans(t *testing.T) {
+    t.Parallel() // without this, the subtests can fail
+    for _, plan := range plans {
+        t.Run(plan.name, func(t *testing.T) {
+            c := clock.Parallel(t)
+            // ...
+        })
+    }
+}</code></pre></li>
 <li><strong>For slow work that does not depend on the time</strong>, call <code>c.Leave()</code> first, and <code>c = clock.Join(t)</code> after it.</li>
 <li><strong>Use one clock in a test.</strong> Tests that use two shared clocks can end up waiting for each other for ever.</li>
 </ul>
@@ -171,16 +183,35 @@ func TestTrialExpires(t *testing.T) {
 <h2 id="modes">vDSO and preload modes</h2>
 <p>There are two ways to fake the clock. The default works on any binary; the other needs no <code>ptrace</code>.</p>
 <div class="table"><table><thead><tr><th></th><th>vDSO (default)</th><th>Preload</th></tr></thead><tbody><tr><td>How</td><td><code>ptrace</code> and a patched vDSO</td><td>An <code>LD_PRELOAD</code> library</td></tr><tr><td>Works on</td><td>Any binary, including Go and static</td><td>Dynamically linked, non-Go binaries (glibc and musl)</td></tr><tr><td>Child processes</td><td>With <code>WithTracking()</code></td><td>Inherit it through the environment</td></tr><tr><td>Absolute deadlines</td><td>Not translated</td><td>Mostly translated</td></tr></tbody></table></div>
-<p>PostgreSQL works in either mode. It starts a process for each connection: <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/preload_test.go">in preload mode</a> those are covered already, and <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/vdso_test.go">in vDSO mode</a> the session needs <code>WithTracking()</code>.</p>
 <p>Let a session choose for each program:</p>
 <pre><code class="go">s := faketime.NewSession(target, faketime.WithAutoMode())</code></pre>
 <p><code>WithAutoMode</code> uses preload only for a binary it can tell is dynamically linked and not Go. You can also pick per program with <code>Session.StartMode</code> or <code>WithModeFilter</code>.</p>
-<p>Preload mode refuses a launcher that it cannot affect itself, such as a static Python <code>.pex</code> file. Start that with <code>s.StartMode(cmd, faketime.ModePreloadEnv)</code>, and check that it worked with <code>s.PreloadAttached()</code>, which counts the processes that loaded the library.</p>
+<p>Preload mode refuses a launcher that it cannot affect itself, such as a static Python <code>.pex</code> file. Start that with <code>s.StartMode(cmd, faketime.ModePreloadEnv)</code>, and check that it worked with <code>s.PreloadAttached()</code>, which counts the processes that loaded the library. It misses programs that run as another user than your test: they are on the fake clock, but not in the count.</p>
+
+<h2 id="postgresql">PostgreSQL</h2>
+<p>PostgreSQL works in either mode. It starts a process for each connection: <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/preload_test.go">in preload mode</a> those are covered already, and <a href="https://github.com/bkaznowski/epochd/blob/main/pkg/faketime/examples/postgres/vdso_test.go">in vDSO mode</a> the session needs <code>WithTracking()</code>, which <code>NewTestSession</code> has on.</p>
+<pre><code class="go">s := faketime.NewTestSession(t, target)
+if err := s.Start(database); err != nil { // an exec.Cmd that runs postgres
+    t.Fatal(err)
+}
+t.Cleanup(func() { s.Stop(database, syscall.SIGINT) })</code></pre>
+<ul>
+<li><strong>If your test runs as root</strong>, it has to start PostgreSQL as another user, because PostgreSQL refuses to run as root. In vDSO mode that needs <code>CAP_SYS_PTRACE</code>, which most containers do not have. Without it, <code>Start</code> fails with <code>permission denied</code>. Add the capability, run the whole test as the <code>postgres</code> user, or use preload mode.</li>
+<li><strong>Stop it with <code>SIGINT</code></strong>, as above, and close your connections first. <code>NewTestSession</code> itself stops programs with <code>SIGTERM</code>, and PostgreSQL then waits for every connection to close. If one is still open, the test loses 10 seconds and PostgreSQL is killed.</li>
+<li><strong>Its timeouts follow the fake clock.</strong> If you move the clock ahead while a query runs or waits for a lock, <code>statement_timeout</code> or <code>lock_timeout</code> can end it at once. Move the clock while no query is running.</li>
+<li><strong>On a frozen clock its timeouts never fire.</strong> A deadlock is not detected, and <code>pg_sleep</code> does not return, so a test can hang. Use a running clock if you can.</li>
+</ul>
 
 <h2 id="permissions">Permissions</h2>
-<p>Processes your test starts need no special permissions. Attaching to one that is already running needs <code>root</code> or <code>CAP_SYS_PTRACE</code>, and a <code>ptrace_scope</code> of 1 or lower:</p>
+<p>Programs that your test starts as its own user need no special permissions. These need <code>CAP_SYS_PTRACE</code>, which <code>root</code> has, but not in most containers:</p>
+<ul>
+<li>Starting a program as another user, with <code>SysProcAttr.Credential</code>. In preload mode this needs no capability.</li>
+<li>Attaching to a program that is already running. For your own programs, a <code>ptrace_scope</code> of 0 is enough instead.</li>
+</ul>
+<p>To set <code>ptrace_scope</code> to 0 until the next restart:</p>
 <pre><code class="sh">echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope</code></pre>
 <p>In Docker, add <code>--cap-add SYS_PTRACE --security-opt seccomp=unconfined</code>.</p>
+<p>If your test does not have <code>CAP_SYS_PTRACE</code>, programs such as <code>sudo</code>, which get extra rights when they start, run without those rights in a session with tracking. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md#413-sudo-says-effective-uid-is-not-0">debugging guide</a>.</p>
 
 <h2 id="problems">When it does not work</h2>
 <p><code>faketime.Diagnose</code> checks what this machine or container allows, and <code>epochd doctor</code> prints the same report. <code>faketime.WithLogger</code> makes a session log the mode each process got and why. If a program seems to be on the wrong time, add <code>faketime.WithChildWarnings()</code>: it logs a warning about child processes that do not follow the clock because the session does not track them. See the <a href="https://github.com/bkaznowski/epochd/blob/main/DEBUGGING.md">debugging guide</a>.</p>

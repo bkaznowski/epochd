@@ -66,14 +66,17 @@ export EPOCHD_TOKEN=&quot;$(kubectl -n epochd get secret epochd-auth -o jsonpath
         func(t *testing.T, ts *sdk.Timeshift) {
             // Every matching pod is now on the fake clock.
 
-            _, err := client.AdvanceTimeshift(context.Background(), ts.ID, 2*time.Minute)
+            moved, err := client.AdvanceTimeshift(context.Background(), ts.ID, 2*time.Minute)
             if err != nil {
                 t.Fatal(err)
+            }
+            if len(moved.Warnings) &gt; 0 {
+                t.Fatalf(&quot;not every pod moved to the new time: %q&quot;, moved.Warnings)
             }
             // Assert on what happens in the new month.
         })
 }</code></pre>
-<p><code>WithTimeT</code> waits until the containers have the fake time and runs your function. It deletes the timeshift when the test ends, so to use it twice in one test, put each in a <code>t.Run</code>. It skips the test when <code>EPOCHD_URL</code> is not set. The last-but-one argument is a time limit, after which the controller removes the timeshift even if the test process died.</p>
+<p><code>WithTimeT</code> waits until the containers have the fake time and runs your function. If some of the matching containers could not be put on the fake clock, it fails the test and names them, without running your function. It deletes the timeshift when the test ends, so to use it twice in one test, put each in a <code>t.Run</code>. It skips the test when <code>EPOCHD_URL</code> is not set. The last-but-one argument is a time limit, after which the controller removes the timeshift even if the test process died.</p>
 
 <h2 id="sdk">Go SDK</h2>
 <p>The package is <code>github.com/bkaznowski/epochd/pkg/sdk</code>.</p>
@@ -83,11 +86,16 @@ if err != nil {
     t.Fatal(err)
 }
 defer client.DeleteTimeshift(ctx, ts.ID)
+if len(ts.Warnings) &gt; 0 {
+    t.Fatalf(&quot;not every container is on the fake clock: %q&quot;, ts.Warnings)
+}
 
 if err := client.WaitForActive(ctx, ts.ID); err != nil {
     t.Fatal(err)
 }</code></pre>
 <div class="table"><table><thead><tr><th>Method</th><th>Does</th></tr></thead><tbody><tr><td><code>Create</code></td><td>Create a timeshift with a <a href="cli.html#cluster">name</a>, set in <code>CreateOptions</code></td></tr><tr><td><code>UpdateTimeshift</code></td><td>Move to a new time, advancing</td></tr><tr><td><code>FreezeTimeshift</code></td><td>Move to a new time and pin it</td></tr><tr><td><code>AdvanceTimeshift</code></td><td>Move by a duration, keeping the mode</td></tr><tr><td><code>ListTimeshifts</code>, <code>GetTimeshift</code></td><td>See what is active</td></tr><tr><td><code>TimeshiftStatus</code></td><td>Per-container state from the agents</td></tr><tr><td><code>Resolve</code></td><td>Preview which pods a selector matches</td></tr><tr><td><code>WithTime</code>, <code>WithFrozenTime</code></td><td>Helpers for code outside a <code>*testing.T</code></td></tr></tbody></table></div>
+<p>Creating or moving a timeshift returns an error only if no container took the change. If only some did, the result’s <code>Warnings</code> names the ones that were missed. <code>WaitForActive</code> does not see containers that the create missed. <code>WithTime</code>, <code>WithFrozenTime</code> and <code>WithTimeT</code> check this for you when they create the timeshift, but not when you move it.</p>
+<p>Deleting a timeshift returns an error, and keeps the timeshift, if a process could not be put back on the real clock.</p>
 
 <h2 id="api">HTTP API</h2>
 <p>For other languages. Every request except <code>/healthz</code> and <code>/metrics</code> needs <code>Authorization: Bearer &lt;api-token&gt;</code>.</p>
@@ -112,7 +120,7 @@ if err := client.WaitForActive(ctx, ts.ID); err != nil {
   &quot;expiresAt&quot;: &quot;2026-06-21T11:00:00Z&quot;,
   &quot;appliedTo&quot;: [&quot;my-service-abc/app&quot;, &quot;my-service-def/app&quot;]
 }</code></pre>
-<p><code>time</code> is what the pods read now. Check <code>warnings</code> if it is present. To change a timeshift, send <code>{"time": "…"}</code> or <code>{"duration": "24h"}</code>, not both.</p>
+<p><code>time</code> is what the pods read now. Check <code>warnings</code> if it is present. To change a timeshift, send <code>{"time": "…"}</code> or <code>{"duration": "24h"}</code>, not both. With <code>time</code>, a frozen clock runs again unless you also send <code>"freeze": true</code>. With <code>duration</code>, it stays frozen.</p>
 
 <h2 id="security">Security</h2>
 <ul>
@@ -126,6 +134,8 @@ if err := client.WaitForActive(ctx, ts.ID); err != nil {
 <h2 id="operating">Good to know</h2>
 <ul>
 <li>One controller replica. Its state is kept in a ConfigMap, so it survives restarts.</li>
+<li>If an agent restarts, its containers can go back to real time for a short while. The controller checks every 30 seconds (<code>--sweep-interval</code>) and puts them back on their fake clock.</li>
+<li>If a delete cannot reset every container, for example because a node is down, it fails and the timeshift stays. The controller keeps trying, and removes it once every container is on real time.</li>
 <li>Two timeshifts cannot target the same container. The second is refused with <code>409 Conflict</code>.</li>
 <li>Processes started after a timeshift is applied are picked up within about a second, so very short-lived programs can read real time. See <a href="how-it-works.html#children">new processes</a>.</li>
 <li>There is no Helm chart.</li>

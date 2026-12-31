@@ -124,7 +124,7 @@ epochd delete new-year               # back to the real clock
 |---------|--------------|
 | `create --namespace --selector --time [--name] [--ttl] [--freeze]` | Fake the clock of all matching pods. `--name` says what it is for, and works in place of the ID below. `--ttl` deletes the timeshift after that long. |
 | `list`, `get <id>` | Show timeshifts and the time their processes currently see. |
-| `update <id> --time [--freeze]` | Move the clock to a new time. |
+| `update <id> --time [--freeze]` | Move the clock to a new time. A frozen clock runs again without `--freeze`. |
 | `advance <id> --by` | Move it forwards or, with a negative duration, back. |
 | `delete <id>` | Put the pods back on the real clock. |
 | `status <id>` | Ask each node agent for the state in each process. |
@@ -154,8 +154,8 @@ where `latest` is the newest release.
 ## Known limitations
 
 - **Linux on x86-64 and arm64 only.** 32-bit programs are not supported.
-- **Wall clock only.** `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` are left alone, so a
-  program's own timeouts and latency measurements keep using real time.
+- **Wall clock only.** `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` are left alone, so most
+  timeouts and latency measurements keep using real time.
 - **Sleeps and timers are not faked.** Moving the clock does not wake a process that is
   already sleeping. See [the examples](examples/README.md#writing-your-own).
 - **Absolute deadlines can misbehave.** A program that asks the kernel to wait until a
@@ -164,6 +164,8 @@ where `latest` is the newest release.
 - **New processes need tracking.** Without `WithTracking()` or `--track`, a program started
   after the clock was faked reads real time. A tracked program can't be paused with
   `SIGSTOP`, or have a debugger attached.
+- **`sudo` can fail inside epochd.** Without `CAP_SYS_PTRACE`, a program that is traced gets no
+  extra rights from setuid. [What to do](DEBUGGING.md#413-sudo-says-effective-uid-is-not-0).
 - **Short-lived programs on Kubernetes can read real time.** The agent looks for new
   processes every second (`--sync-interval`), so a program that starts and finishes between
   two checks is missed.

@@ -34,7 +34,7 @@
 <p>Computers have two kinds of clock. Most surprises come from mixing them up.</p>
 <div class="pair">
   <div><h3>Wall clock</h3><p>The date and time. It can jump. Expiry dates, logs and schedules use it.</p></div>
-  <div><h3>Monotonic clock</h3><p>Counts up steadily. It never jumps. Timers, sleeps and timeouts use it.</p></div>
+  <div><h3>Monotonic clock</h3><p>Counts up steadily. It never jumps. Most timers, sleeps and timeouts use it.</p></div>
 </div>
 <p>When the date moves, anything that <em>compares dates</em> notices. Anything that is <em>waiting</em> usually does not.</p><div class="table"><table><thead><tr><th>What</th><th>After jumping past the date</th></tr></thead><tbody><tr><td>TLS certificate</td><td>Rejected, if the side <em>checking</em> it moved</td></tr><tr><td>JWT or signed URL</td><td>Rejected, if the service checking it moved</td></tr><tr><td>Database <code>now()</code></td><td>Unchanged, unless the database moved</td></tr><tr><td>Redis key with a TTL</td><td>Expired, if Redis moved</td></tr><tr><td>Sleep or timer already running</td><td>Finishes on real time</td></tr><tr><td>File modification time</td><td>Real time, set by the kernel</td></tr><tr><td>Kubernetes CronJob</td><td>Unchanged; the cluster decides when it runs</td></tr></tbody></table></div>
 
@@ -59,6 +59,7 @@
 <ul>
 <li>Decide which clock your rule depends on, then move that one, or both.</li>
 <li>PostgreSQL runs a process for each session. With <code>faketime</code>, sessions already open when you move only the main process keep the old time, so reconnect or track children.</li>
+<li>PostgreSQL’s own timeouts, such as <code>statement_timeout</code> and <code>lock_timeout</code>, follow the date. We set 30 minutes and jumped a day ahead while a query waited for a lock: it was cancelled within a second. On a <a href="faketime.html#postgresql">frozen clock</a> they never fire, and a deadlock is never detected.</li>
 <li>Rows written during the test carry future dates. Use a database you can throw away.</li>
 </ul>
 
