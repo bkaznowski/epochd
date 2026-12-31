@@ -43,6 +43,7 @@ type question struct {
 //
 //   - An agent that restarted has forgotten its handles, and may have reset its
 //     containers when it stopped. They are injected again.
+//   - A container that an update did not reach is given the clock again.
 //   - A container whose injection got no answer is tried again.
 //   - A delete that could not reset every container is finished.
 //
@@ -52,8 +53,8 @@ type question struct {
 func (c *controller) reconcile(ctx context.Context) {
 	nodes, retry := c.questions()
 
-	var mu sync.Mutex // guards retry and forgotten
-	forgotten := make(map[*timeshift]map[string]bool)
+	var mu sync.Mutex // guards retry and behind
+	behind := make(map[*timeshift]map[string]bool)
 	c.parallel(len(nodes), func(i int) {
 		for _, q := range nodes[i] {
 			askCtx, cancel := context.WithTimeout(ctx, askTimeout)
@@ -72,12 +73,12 @@ func (c *controller) reconcile(ctx context.Context) {
 				if !c.retryLost(context.WithoutCancel(ctx), q) {
 					return
 				}
-			case err != nil && isAgentNotFound(err):
+			case q.h.missed || err != nil && isAgentNotFound(err):
 				mu.Lock()
-				if forgotten[q.s] == nil {
-					forgotten[q.s] = make(map[string]bool)
+				if behind[q.s] == nil {
+					behind[q.s] = make(map[string]bool)
 				}
-				forgotten[q.s][q.h.agentHandle] = true
+				behind[q.s][q.h.agentHandle] = true
 				mu.Unlock()
 			}
 		}
@@ -85,11 +86,11 @@ func (c *controller) reconcile(ctx context.Context) {
 
 	// Like the sweeper: once begun a timeshift is finished, even if the controller is
 	// told to stop.
-	for s, handles := range forgotten {
+	for s, handles := range behind {
 		if ctx.Err() != nil {
 			return
 		}
-		c.reinject(context.WithoutCancel(ctx), s, handles)
+		c.putBack(context.WithoutCancel(ctx), s, handles)
 	}
 	for s := range retry {
 		if ctx.Err() != nil {
@@ -157,9 +158,9 @@ func (c *controller) isRunning(ns string, h containerHandle) bool {
 	return false
 }
 
-// reinject puts the containers of s whose agent has forgotten these handles back on its
-// clock.
-func (c *controller) reinject(ctx context.Context, s *timeshift, forgotten map[string]bool) {
+// putBack puts the containers of s with these agent handles back on its clock. Their agent
+// has forgotten the handle, or an update did not reach them.
+func (c *controller) putBack(ctx context.Context, s *timeshift, behind map[string]bool) {
 	// An update or delete is already working on it; the next pass will see it.
 	if !s.op.TryLock() {
 		return
@@ -176,7 +177,7 @@ func (c *controller) reinject(ctx context.Context, s *timeshift, forgotten map[s
 	var index []int // in s.handles, which does not change while s.op is held
 	var handles []containerHandle
 	for i, h := range s.handles {
-		if forgotten[h.agentHandle] {
+		if behind[h.agentHandle] {
 			index = append(index, i)
 			handles = append(handles, h)
 		}
@@ -191,15 +192,22 @@ func (c *controller) reinject(ctx context.Context, s *timeshift, forgotten map[s
 	n := 0
 	c.mu.Lock()
 	for i, r := range results {
+		if r.err != nil {
+			continue
+		}
+		h := &s.handles[index[i]]
 		if r.newHandle != "" {
-			s.handles[index[i]].agentHandle = r.newHandle
+			h.agentHandle = r.newHandle
+		}
+		if r.newHandle != "" || h.missed {
+			h.missed = false
 			n++
 		}
 	}
 	c.mu.Unlock()
 	if n > 0 {
 		c.persist(ctx)
-		c.log.Info("put containers back on their fake clock after an agent restart",
+		c.log.Info("put containers back on their fake clock",
 			"timeshift_id", shortID(s.id), "timeshift_name", s.name, "containers", n)
 	}
 }

@@ -162,8 +162,8 @@ where `latest` is the newest release.
   time computed from the fake clock waits against the real one. Preload mode
   [translates most of these](docs/local-processes.md#absolute-deadlines).
 - **New processes need tracking.** Without `WithTracking()` or `--track`, a program started
-  after the clock was faked reads real time. A tracked program can't be paused with
-  `SIGSTOP`, or have a debugger attached.
+  after the clock was faked reads real time. A debugger can't attach to
+  a tracked program.
 - **`sudo` can fail inside epochd.** Without `CAP_SYS_PTRACE`, a program that is traced gets no
   extra rights from setuid. [What to do](DEBUGGING.md#413-sudo-says-effective-uid-is-not-0).
 - **Short-lived programs on Kubernetes can read real time.** The agent looks for new

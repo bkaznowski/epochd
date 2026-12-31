@@ -500,14 +500,25 @@ func runWatchLoop(
 	}()
 
 	for {
-		tid, ws, werr := tr.WaitAny()
+		wait := tr.WaitAny
+		if tr.HasPaused() {
+			tr.ContinuePaused()
+			wait = tr.WaitAnyNonBlocking
+		}
+		tid, ws, werr := wait()
 		if werr != nil {
 			if errors.Is(werr, syscall.ECHILD) {
 				return 0, false, nil
 			}
 			return 0, false, fmt.Errorf("wait: %w", werr)
 		}
+		if tid == 0 {
+			time.Sleep(procmem.PauseInterval)
+			continue
+		}
 
+		first := !seen[tid] && ws.Stopped() && ws.StopSignal() == syscall.SIGSTOP
+		leave := !first && tr.JobControl(tid, ws)
 		if ws.Exited() || ws.Signaled() {
 			delete(seen, tid)
 			delete(born, tid)
@@ -516,7 +527,7 @@ func runWatchLoop(
 			}
 			continue
 		}
-		if !ws.Stopped() {
+		if leave {
 			continue
 		}
 
@@ -526,7 +537,7 @@ func runWatchLoop(
 		}
 		sig := 0
 		switch {
-		case !seen[tid] && ws.StopSignal() == syscall.SIGSTOP:
+		case first:
 			// Every new thread and process starts with this stop. It can be reported
 			// before the event of the thread that started it.
 			seen[tid] = true

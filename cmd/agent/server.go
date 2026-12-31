@@ -67,11 +67,12 @@ type handleEntry struct {
 	containerID string // bare container ID, for Status and for finding new processes
 
 	// State for sync, which keeps processes started later on the same clock.
-	appliedAt time.Time   // when lastTarget was written; an advancing clock runs on from there
-	frozen    bool        // lastTarget is a fixed instant
-	onReal    bool        // Reset put the processes back on the real clock
-	stopped   bool        // released, forgotten or superseded: sync leaves it alone
-	failures  map[int]int // consecutive failed hook attempts, by pid
+	appliedAt time.Time    // when lastTarget was written; an advancing clock runs on from there
+	frozen    bool         // lastTarget is a fixed instant
+	onReal    bool         // Reset put the processes back on the real clock
+	stopped   bool         // released, forgotten or superseded: sync leaves it alone
+	failures  map[int]int  // consecutive failed hook attempts, by pid
+	behind    map[int]bool // the processes, by pid, that did not take the last change of the clock
 	// resetFn overrides reset behaviour; nil means set every process to the real time.
 	// Populated by tests to avoid needing a real PID for process_vm_writev.
 	resetFn func() error
@@ -115,7 +116,7 @@ func classify(err error) outcome {
 }
 
 // apply is applyAll for a change that is good enough if some process took it: it
-// returns an error only if none did.
+// returns an error only if none did. sync tries the others again.
 func (e *handleEntry) apply(target time.Time, freeze bool, reinject func(pid int) (hook, error), log *slog.Logger) error {
 	ok, err := e.applyAll(target, freeze, reinject, log)
 	if ok > 0 {
@@ -132,6 +133,7 @@ func (e *handleEntry) apply(target time.Time, freeze bool, reinject func(pid int
 // are alive and did not, or errGone if no process is left at all. The caller holds e.mu.
 func (e *handleEntry) applyAll(target time.Time, freeze bool, reinject func(pid int) (hook, error), log *slog.Logger) (ok int, firstErr error) {
 	kept := e.procs[:0:0]
+	e.behind = nil
 	for _, h := range e.procs {
 		err := set(h, target, freeze)
 		if errors.Is(err, inject.ErrHooksLost) && reinject != nil {
@@ -151,6 +153,10 @@ func (e *handleEntry) applyAll(target time.Time, freeze bool, reinject func(pid 
 			// nothing left to set: forget it
 		default:
 			kept = append(kept, h)
+			if e.behind == nil {
+				e.behind = make(map[int]bool)
+			}
+			e.behind[h.Pid()] = true
 			if firstErr == nil {
 				firstErr = fmt.Errorf("pid %d: %w", h.Pid(), err)
 			}
@@ -577,7 +583,8 @@ func (s *server) syncLoop(ctx context.Context, interval time.Duration) {
 }
 
 // syncAll brings every handle's container up to date: processes forked or
-// exec'd since the last pass are put on the handle's clock. A process that
+// exec'd since the last pass, or that did not take the last change of the clock, are
+// put on the handle's clock. A process that
 // starts and finishes between two passes is missed.
 func (s *server) syncAll(ctx context.Context) {
 	entries := s.snapshot()
@@ -615,7 +622,16 @@ func (s *server) sync(e *handleEntry, lookup func(containerID string) ([]int, er
 	known := make(map[int]bool, len(e.procs))
 	kept := e.procs[:0:0]
 	for _, h := range e.procs {
-		if classify(h.Verify()) == gone {
+		err := h.Verify()
+		if e.behind[h.Pid()] && classify(err) != gone {
+			if err = set(h, e.clock(), e.frozen); err == nil {
+				s.log.Info("a process took the clock at a later attempt", "container", shortID(e.containerID), "pid", h.Pid())
+			}
+		}
+		if classify(err) != failed {
+			delete(e.behind, h.Pid())
+		}
+		if classify(err) == gone {
 			continue
 		}
 		kept = append(kept, h)

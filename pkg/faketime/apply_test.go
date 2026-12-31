@@ -501,8 +501,11 @@ func TestWaitPIDOfAReusedPID(t *testing.T) {
 // exit of the parent, which used to panic with a lock held.
 func TestChildWithThePIDOfTheParent(t *testing.T) {
 	child := &Handle{h: &inject.Handle{PID: 4242}}
+	tr := procmem.NewTracer()
+	defer tr.Close()
 	c := &ChildTracker{
 		Handle:       &Handle{h: &inject.Handle{PID: 4242}},
+		tracer:       tr,
 		parentPID:    4242,
 		parentExitCh: make(chan struct{}),
 		children:     map[int]*Handle{},

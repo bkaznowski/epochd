@@ -262,7 +262,7 @@ func (c *Client) GetTimeshift(ctx context.Context, id string) (*Timeshift, error
 // in advancing mode. If the timeshift was frozen, it becomes advancing.
 //
 // It returns an error only if no container took the new time. Any that kept the old
-// one are listed in the Warnings of the result.
+// one are listed in the Warnings of the result, and the controller tries them again.
 func (c *Client) UpdateTimeshift(ctx context.Context, id string, target time.Time) (*Timeshift, error) {
 	return c.updateTimeshift(ctx, id, target, false)
 }

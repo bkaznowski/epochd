@@ -3,6 +3,7 @@
 package faketime
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -26,7 +27,12 @@ var stopTimeout = 10 * time.Second
 // Stop returns nil for a program that has exited already, and for a cmd that is nil or was
 // never started, so cleanup code can call it for everything it may have started. It can be
 // called before or after Close, but not at the same time. It stops only the program itself,
-// and not the ones that the program started.
+// and not the ones that the program started. A program that is paused is continued, as it
+// would not act on sig otherwise.
+//
+// If exec.CommandContext made cmd, call cmd.Wait once Stop has returned, and ignore its
+// error. With tracking nothing else does, and Go then keeps a goroutine that waits for the
+// context.
 //
 // Choose the signal that makes the program exit soon. PostgreSQL, for one, waits on SIGTERM
 // until every client has disconnected. Use syscall.SIGINT for it, which does not wait.
@@ -48,8 +54,12 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 		return fmt.Errorf("faketime: Session.Stop: pid %d was not started by this session", pid)
 	}
 
+	paused := isPaused(pid)
 	if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("faketime: Session.Stop: pid %d: %w", pid, err)
+	}
+	if paused {
+		cmd.Process.Signal(syscall.SIGCONT) //nolint:errcheck // it may have ended
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.waitStopped(cmd, ct) }()
@@ -90,4 +100,12 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 		return err
 	}
 	return nil
+}
+
+// isPaused reports whether pid is paused, by SIGSTOP for one. It can also report true for a
+// tracked process that is stopped for a moment to report something else.
+func isPaused(pid int) bool {
+	stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)) // it may have ended
+	_, rest, _ := bytes.Cut(stat[bytes.LastIndexByte(stat, ')')+1:], []byte(" "))
+	return len(rest) > 0 && (rest[0] == 'T' || rest[0] == 't')
 }

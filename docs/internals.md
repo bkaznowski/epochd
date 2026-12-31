@@ -293,6 +293,13 @@ as closures over a channel and executed on that pinned thread.
 
 `PTRACE_SEIZE` is used and not `PTRACE_ATTACH` because it sends the target no `SIGSTOP`.
 
+### Paused programs
+
+When a followed program gets `SIGSTOP`, its threads stop for the tracer first, and it would
+undo the pause by resuming them. It leaves them stopped until the program is sent `SIGCONT`,
+which it looks for every 20 ms: the kernel does not tell a tracer of it while every thread is
+stopped. `PTRACE_LISTEN` would, but does not work for a program that the tracer started.
+
 ## Torn reads
 
 **State reads are a seqlock.** A `SetTime` racing with a concurrent `clock_gettime`

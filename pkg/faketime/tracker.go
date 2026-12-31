@@ -418,11 +418,18 @@ func (c *ChildTracker) watchLoop() {
 		// calling thread started or attached to, and each tracker does both on a thread
 		// of its own, which had started nothing before.
 		found := c.drain()
+		next := nextSweep
+		if c.tracer.HasPaused() {
+			c.tracer.ContinuePaused()
+			if soon := time.Now().Add(procmem.PauseInterval); soon.Before(next) {
+				next = soon
+			}
+		}
 
 		if !found {
 			// Nothing pending: sleep until something stops (or the
 			// next stray sweep is due) instead of polling on a timer.
-			c.idle(wake, reliable, nextSweep)
+			c.idle(wake, reliable, next)
 		}
 	}
 }
@@ -452,6 +459,20 @@ func (c *ChildTracker) drain() (found bool) {
 }
 
 func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
+	event := (int(ws) >> 16) & 0xFF
+	sig := ws.StopSignal()
+
+	// Everything new starts with a stop of its own: SIGSTOP, or PTRACE_EVENT_STOP if its
+	// parent was attached to rather than started. A signal can arrive before it. If the
+	// program is being paused at that moment, PTRACE_EVENT_STOP comes with that signal.
+	if ws.Stopped() && (sig == syscall.SIGSTOP || event == unix.PTRACE_EVENT_STOP) {
+		if c.firstStop(tid) && (event == 0 || sig == syscall.SIGTRAP) {
+			c.tracer.ContPID(tid, 0) //nolint:errcheck
+			return
+		}
+	}
+	leave := c.tracer.JobControl(tid, ws)
+
 	if ws.Exited() || ws.Signaled() {
 		c.mu.Lock()
 		if !c.strays[tid] {
@@ -473,20 +494,8 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 		c.mu.Unlock()
 		return
 	}
-	if !ws.Stopped() {
+	if leave {
 		return
-	}
-
-	event := (int(ws) >> 16) & 0xFF
-	sig := ws.StopSignal()
-
-	// Everything new starts with a stop of its own: SIGSTOP, or PTRACE_EVENT_STOP if its
-	// parent was attached to rather than started. A signal can arrive before it.
-	if sig == syscall.SIGSTOP || event == unix.PTRACE_EVENT_STOP {
-		if c.firstStop(tid) {
-			c.tracer.ContPID(tid, 0) //nolint:errcheck
-			return
-		}
 	}
 
 	if sig != syscall.SIGTRAP || event == 0 {

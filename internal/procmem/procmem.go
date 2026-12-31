@@ -63,6 +63,7 @@ type Tracer struct {
 	threads []int        // the other seized threads of tgid, when Seize stopped a whole group
 	held    []heldSignal // signals pulled off threads while we manipulated them; see RequeueSignals
 	deaths  []Death      // exits seen while we manipulated threads; see TakeDeaths
+	paused  pauses       // see pause.go
 
 	// TrapWait bounds how long ContUntilTrap lets injected code run, StepWait a single
 	// PTRACE_SINGLESTEP, and InterruptGrace how long to wait for a thread to stop after it
@@ -1137,7 +1138,7 @@ func (t *Tracer) WaitAny() (int, unix.WaitStatus, error) {
 	var pid int
 	err := t.do(func() error {
 		for {
-			p, e := unix.Wait4(-1, &ws, unix.WNOTHREAD|unix.WALL, nil)
+			p, e := unix.Wait4(-1, &ws, unix.WNOTHREAD|unix.WCONTINUED|unix.WALL, nil)
 			if errors.Is(e, unix.EINTR) {
 				continue
 			}
@@ -1386,9 +1387,9 @@ func detachAllOf(pids []int) error {
 // PTRACE_TRACEME ones (SIGSTOP); see stepDetach.
 func (t *Tracer) InterruptDetach() error {
 	return t.do(func() error {
-		err := detachAllOf([]int{t.pid})
+		rest, err := t.detachPausedLocked([]int{t.pid})
 		t.pid = 0
-		return err
+		return errors.Join(err, detachAllOf(rest))
 	})
 }
 
@@ -1396,7 +1397,10 @@ func (t *Tracer) InterruptDetach() error {
 // child one of them forks while that happens. Processes that no longer exist are
 // skipped.
 func (t *Tracer) DetachAll(pids []int) error {
-	return t.do(func() error { return detachAllOf(pids) })
+	return t.do(func() error {
+		rest, err := t.detachPausedLocked(pids)
+		return errors.Join(err, detachAllOf(rest))
+	})
 }
 
 func isNoProcess(err error) bool {
