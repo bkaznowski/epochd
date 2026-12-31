@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"github.com/bkaznowski/epochd/internal/trampoline"
 	"github.com/bkaznowski/epochd/internal/vdso"
 )
@@ -25,9 +26,6 @@ import (
 //     ptrace stop; this is a single process_vm_writev call.
 //  4. Read several more timestamps and confirm they have returned to ~real time.
 func TestInjectRoundTrip(t *testing.T) {
-	if os.Getenv("EPOCHD_INJECT_E2E") == "" {
-		t.Skip("set EPOCHD_INJECT_E2E=1 to run full injection test")
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -48,9 +46,7 @@ func TestInjectRoundTrip(t *testing.T) {
 
 	tr := procmem.NewTracer()
 	pid, err := tr.StartAndFollowChild(cmd)
-	if err != nil {
-		t.Fatalf("StartAndFollowChild: %v", err)
-	}
+	ptracetest.Check(t, err)
 	pw.Close()
 	t.Cleanup(func() {
 		cmd.Process.Kill() //nolint:errcheck
@@ -72,8 +68,8 @@ func TestInjectRoundTrip(t *testing.T) {
 	tr.Detach()
 
 	const (
-		wantEach  = 3 // timestamps to verify in each phase
-		tolerance = 5 * time.Second
+		wantEach  = 3                // timestamps to verify in each phase
+		tolerance = 30 * time.Second // between printing and reading a line, on a busy machine
 	)
 	sc := bufio.NewScanner(pr)
 

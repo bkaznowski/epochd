@@ -40,6 +40,18 @@ type fakeServer struct {
 	// conflictOnCreate, when true, makes POST /timeshifts return 409 Conflict.
 	conflictOnCreate bool
 
+	// createWarnings is what POST /timeshifts answers as its warnings.
+	createWarnings []string
+
+	// noContainersCount is how often the status has no containers before it has one.
+	noContainersCount atomic.Int32
+
+	// sentReady is set once a status said that the container has the fake time.
+	sentReady atomic.Bool
+
+	// failDelete makes DELETE answer 502 and keep the timeshift.
+	failDelete bool
+
 	// pods is returned by GET /resolve.
 	pods []api.ResolvedPod
 }
@@ -99,7 +111,9 @@ func (fs *fakeServer) handleCreate(w http.ResponseWriter, r *http.Request) {
 		resp.ExpiresAt = time.Now().UTC().Add(ttl).Format(time.RFC3339)
 	}
 	fs.stored = resp
-	writeJSON(w, http.StatusCreated, fs.stored)
+	answer := *resp
+	answer.Warnings = fs.createWarnings // only in this answer, as from the controller
+	writeJSON(w, http.StatusCreated, answer)
 }
 
 func (fs *fakeServer) handleGet(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +155,10 @@ func (fs *fakeServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "not found")
 		return
 	}
+	if fs.failDelete {
+		writeErr(w, http.StatusBadGateway, "node unreachable")
+		return
+	}
 	fs.stored = nil
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -152,6 +170,10 @@ func (fs *fakeServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if fs.noContainersCount.Add(-1) >= 0 {
+		writeJSON(w, http.StatusOK, api.TimeshiftStatusResponse{ID: id, Namespace: fs.stored.Namespace})
+		return
+	}
 	entry := api.ContainerStatusEntry{
 		Pod:       "pod-a",
 		Container: "main",
@@ -164,6 +186,7 @@ func (fs *fakeServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	case fs.statusNotReadyCount.Add(-1) >= 0:
 		// Status nil — injection not yet confirmed; leave Status unset.
 	default:
+		fs.sentReady.Store(true)
 		entry.Status = &api.HandleStatus{
 			Generation: 0,
 			LastTarget: fs.stored.Time,

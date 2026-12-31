@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 )
 
 // startReading starts cmd in s and returns the lines it writes.
@@ -152,9 +154,7 @@ func TestNewTestSessionLeavesAttachedProcessesRunning(t *testing.T) {
 	child := 0
 	t.Run("test", func(t *testing.T) {
 		s := NewTestSession(t, time.Now().Add(24*time.Hour))
-		if err := s.Attach(cmd.Process.Pid); err != nil {
-			t.Skipf("cannot attach here: %v", err)
-		}
+		ptracetest.Check(t, s.Attach(cmd.Process.Pid))
 		in.Write([]byte("\n")) //nolint:errcheck
 		child = readPID(t, bufio.NewScanner(out))
 		time.Sleep(50 * time.Millisecond)

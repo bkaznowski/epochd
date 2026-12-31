@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/preload"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 )
 
 // captureStderr redirects the package-level stderr for the test's duration.
@@ -309,12 +310,7 @@ func TestRunVDSOAdvancing(t *testing.T) {
 	target := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
 	err := run([]string{"run", "--time=" + target.Format(time.RFC3339),
 		"--", "bash", "-c", `printf '%(%s)T\n' -1 > ` + out})
-	if err != nil {
-		if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
-			t.Skipf("no permission to ptrace here: %v", err)
-		}
-		t.Fatalf("run: %v", err)
-	}
+	ptracetest.Check(t, err)
 	if got := readEpoch(t, out); got < target.Unix() || got > target.Unix()+5 {
 		t.Errorf("the command saw %d, want %d..%d", got, target.Unix(), target.Unix()+5)
 	}
@@ -331,12 +327,7 @@ func TestRunVDSOFrozen(t *testing.T) {
 	target := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
 	err := run([]string{"run", "--freeze", "--time=" + target.Format(time.RFC3339),
 		"--", "bash", "-c", `printf '%(%s)T ' -1 > ` + out + `; sleep 2; printf '%(%s)T\n' -1 >> ` + out})
-	if err != nil {
-		if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
-			t.Skipf("no permission to ptrace here: %v", err)
-		}
-		t.Fatalf("run: %v", err)
-	}
+	ptracetest.Check(t, err)
 	b, _ := os.ReadFile(out)
 	want := strconv.FormatInt(target.Unix(), 10)
 	if got := strings.Fields(string(b)); len(got) != 2 || got[0] != want || got[1] != want {
@@ -366,12 +357,7 @@ func TestRunVDSOTrackReachesChildren(t *testing.T) {
 			target := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
 			args := append(args, "--time="+target.Format(time.RFC3339), "--", "sh", "-c", "date -u +%s > "+out)
 			defer func() { t.Logf("exit status %d; log:\n%s", *code, logs.String()) }()
-			if err := run(args); err != nil {
-				if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
-					t.Skipf("no permission to ptrace here: %v", err)
-				}
-				t.Fatalf("run: %v", err)
-			}
+			ptracetest.Check(t, run(args))
 			if got := readEpoch(t, out); got < target.Unix() || got > target.Unix()+5 {
 				t.Errorf("the child saw %d, want %d..%d", got, target.Unix(), target.Unix()+5)
 			}
@@ -388,12 +374,7 @@ func TestRunPropagatesTheExitStatus(t *testing.T) {
 	captureStderr(t)
 	code := captureExit(t)
 	err := run([]string{"run", "--track", "--time=2030-01-01T00:00:00Z", "--", "sh", "-c", "exit 3"})
-	if err != nil {
-		if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
-			t.Skipf("no permission to ptrace here: %v", err)
-		}
-		t.Fatalf("run: %v", err)
-	}
+	ptracetest.Check(t, err)
 	if *code != 3 {
 		t.Errorf("exit status %d, want 3", *code)
 	}

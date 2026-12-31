@@ -456,6 +456,52 @@ func TestResetSetsEveryProcessToRealTime(t *testing.T) {
 	}
 }
 
+// The controller forgets a container once it is reset, so a process that is still on the
+// fake clock must fail the call.
+func TestResetFailsWhileAProcessIsStillOnTheFakeClock(t *testing.T) {
+	inj := newFakeInjector()
+	inj.setContainer(testContainer, 100, 101)
+	c, svc := startServerWith(t, inj)
+	id := injectContainer(t, c, false)
+	reset := func() error {
+		_, err := c.Reset(context.Background(), &agentpb.ResetRequest{HandleId: id})
+		return err
+	}
+
+	stuck := inj.hook(101)
+	stuck.setErr = errors.New("bad address")
+	wantCode(t, "Reset that missed a process", reset(), codes.Internal)
+	wantRealTime(t, "the other process", inj.hook(100))
+
+	// A process that starts before the next attempt must not get the fake time.
+	inj.setContainer(testContainer, 100, 101, 200)
+	svc.syncAll(context.Background())
+	if inj.hook(200) != nil {
+		t.Error("a new process was hooked after the failed Reset")
+	}
+
+	stuck.setErr = nil
+	if err := reset(); err != nil {
+		t.Fatalf("the second Reset: %v", err)
+	}
+	wantRealTime(t, "the process that was missed", stuck)
+}
+
+// A process that exec'd is on the real clock already, whether or not it can be hooked.
+func TestResetDoesNotNeedAProcessThatExecd(t *testing.T) {
+	inj := newFakeInjector()
+	inj.setContainer(testContainer, 100, 101)
+	c, _ := startServerWith(t, inj)
+	id := injectContainer(t, c, false)
+
+	inj.hook(101).setErr = inject.ErrHooksLost
+	inj.injectErr[101] = errors.New("cannot be hooked")
+	if _, err := c.Reset(context.Background(), &agentpb.ResetRequest{HandleId: id}); err != nil {
+		t.Errorf("Reset: %v", err)
+	}
+	wantRealTime(t, "the other process", inj.hook(100))
+}
+
 // ---------------------------------------------------------------------------
 // Release
 // ---------------------------------------------------------------------------
