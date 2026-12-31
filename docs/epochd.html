@@ -120,6 +120,7 @@ if err := client.WaitForActive(ctx, ts.ID); err != nil {
   &quot;expiresAt&quot;: &quot;2026-06-21T11:00:00Z&quot;,
   &quot;appliedTo&quot;: [&quot;my-service-abc/app&quot;, &quot;my-service-def/app&quot;]
 }</code></pre>
+<p>The UTC year must be between 0000 and 9999, including after a change to the clock. <code>createdAt</code> and <code>expiresAt</code> include fractional seconds when present.</p>
 <p><code>time</code> is what the pods read now. Check <code>warnings</code> if it is present. To change a timeshift, send <code>{"time": "…"}</code> or <code>{"duration": "24h"}</code>, not both. With <code>time</code>, a frozen clock runs again unless you also send <code>"freeze": true</code>. With <code>duration</code>, it stays frozen.</p>
 
 <h2 id="security">Security</h2>

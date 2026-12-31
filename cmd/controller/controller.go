@@ -213,12 +213,12 @@ func (s *timeshift) toResponse() api.TimeshiftResponse {
 		LabelSelector: s.labelSelector,
 		Time:          s.effectiveTime().UTC().Format(layout),
 		Frozen:        s.frozen,
-		CreatedAt:     s.createdAt.UTC().Format(time.RFC3339),
+		CreatedAt:     s.createdAt.UTC().Format(time.RFC3339Nano),
 		AppliedTo:     s.appliedTo(),
 		Warnings:      s.warnings,
 	}
 	if !s.expiresAt.IsZero() {
-		r.ExpiresAt = s.expiresAt.UTC().Format(time.RFC3339)
+		r.ExpiresAt = s.expiresAt.UTC().Format(time.RFC3339Nano)
 	}
 	return r
 }
@@ -816,7 +816,7 @@ func (c *controller) advanceTimeshift(ctx context.Context, id string, delta time
 	target := clk.effectiveTime().Add(delta)
 	if freeze || clk.frozen {
 		// The store and the API write the time as RFC 3339, which has four-digit years.
-		if y := target.Year(); y < 0 || y > 9999 {
+		if y := target.UTC().Year(); y < 0 || y > 9999 {
 			return nil, &invalidError{"the shifted time is outside the years 0 to 9999"}
 		}
 		return c.updateLocked(ctx, s, newClock(target, true))
