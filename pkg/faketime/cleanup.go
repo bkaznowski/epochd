@@ -66,10 +66,14 @@ var exitSeenTimeout = time.Second
 // A zombie still needs WaitPID, and a session wait may still be copying output.
 // The caller holds s.mu.
 func (s *Session) forgetWaitedLocked(pid int, cmd *exec.Cmd) bool {
-	if s.cmdWaiters[pid] != nil || !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+	if cw := s.cmdWaiters[pid]; cw != nil && cw.started {
+		return false
+	}
+	if !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
 		return false
 	}
 	delete(s.cmds, pid)
+	delete(s.cmdWaiters, pid)
 	return true
 }
 
