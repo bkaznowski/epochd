@@ -5,8 +5,11 @@ package faketime
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -58,6 +61,18 @@ func (s *Session) Close() error {
 // exited. They need a moment. One that follows only the main thread may never notice.
 var exitSeenTimeout = time.Second
 
+// forgetWaitedLocked releases commands reaped directly by cmd.Wait. Signal(0)
+// checks the Go process handle without racing a write to cmd.ProcessState.
+// A zombie still needs WaitPID, and a session wait may still be copying output.
+// The caller holds s.mu.
+func (s *Session) forgetWaitedLocked(pid int, cmd *exec.Cmd) bool {
+	if s.cmdWaiters[pid] != nil || !errors.Is(cmd.Process.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+		return false
+	}
+	delete(s.cmds, pid)
+	return true
+}
+
 // Prune removes handles for processes that are no longer alive and returns the
 // number of handles removed. For sessions created with WithTracking, trackers
 // whose parent process has exited are also closed and removed, unless they still
@@ -65,6 +80,7 @@ var exitSeenTimeout = time.Second
 // their tracker goes with the first Prune after they have exited. A preload handle
 // process that has exited is dropped like any other: the clock belongs to the
 // session, so descendants it left behind stay on it and still follow SetTime.
+// Prune also releases commands waited for directly with cmd.Wait.
 func (s *Session) Prune() int {
 	s.mu.Lock()
 	var kept, done []*ChildTracker
@@ -84,6 +100,9 @@ func (s *Session) Prune() int {
 		}
 	}
 	s.trackers = kept
+	for pid, cmd := range s.cmds {
+		s.forgetWaitedLocked(pid, cmd)
+	}
 	s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool {
 		if gone, tracked := parentGone[h]; tracked {
 			return gone // counted above
