@@ -84,13 +84,15 @@ func TestNewTestSessionCleansUp(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			var child, parent int
 			var ended time.Time
-			t.Run("test", func(t *testing.T) {
+			if !t.Run("test", func(t *testing.T) {
 				s := NewTestSession(t, time.Now().Add(24*time.Hour))
 				lines := startReading(t, s, exec.Command("sh", "-c", script))
 				child, parent = readPID(t, lines), readPID(t, lines)
 				time.Sleep(50 * time.Millisecond)
 				ended = time.Now()
-			})
+			}) {
+				return
+			}
 			if took := time.Since(ended); took > leftoverTimeout+3*time.Second {
 				t.Errorf("cleanup took %v", took)
 			}
@@ -124,13 +126,15 @@ func TestNewTestSessionStopsChildrenItDoesNotTrack(t *testing.T) {
 func TestNewTestSessionLetsAProgramShutDown(t *testing.T) {
 	needTool(t, "sh", "sleep")
 	var lines *bufio.Scanner
-	t.Run("test", func(t *testing.T) {
+	if !t.Run("test", func(t *testing.T) {
 		s := NewTestSession(t, time.Now().Add(24*time.Hour))
 		lines = startReading(t, s, exec.Command("sh", "-c", "trap 'echo bye; exit' TERM; echo ready; while :; do sleep 0.05; done"))
 		if !lines.Scan() {
 			t.Fatal("the program wrote nothing")
 		}
-	})
+	}) {
+		return
+	}
 	if lines.Scan(); lines.Text() != "bye" {
 		t.Errorf("the program was not asked to stop: it wrote %q", lines.Text())
 	}

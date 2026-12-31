@@ -283,9 +283,14 @@ func TestAttachDoesNotWaitForAStuckChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	var child int
 	eventually(t, "the child", func() bool {
 		c := childrenOf(cmd.Process.Pid)
-		return len(c) == 1 && processName(c[0]) == "sleep"
+		if len(c) != 1 || processName(c[0]) != "sleep" {
+			return false
+		}
+		child = c[0]
+		return true
 	})
 	stuck := make(chan struct{})
 	hold := func(int) { <-stuck }
@@ -306,7 +311,6 @@ func TestAttachDoesNotWaitForAStuckChild(t *testing.T) {
 		<-attached
 		t.Fatal("Attach waits for a child that cannot be hooked")
 	}
-	child := childrenOf(cmd.Process.Pid)[0]
 	eventually(t, "the child to follow later", func() bool {
 		now, ok := clockIn(child)
 		return ok && now.Year() == 2030
@@ -364,7 +368,11 @@ int main(void) {
 	if _, err := fmt.Fscanln(out, new(string)); err != nil {
 		t.Fatal(err)
 	}
-	child := childrenOf(cmd.Process.Pid)[0]
+	children := childrenOf(cmd.Process.Pid)
+	if len(children) != 1 {
+		t.Fatalf("expected one child of pid %d in /proc, got %v (a kernel without CONFIG_PROC_CHILDREN lists none)", cmd.Process.Pid, children)
+	}
+	child := children[0]
 	if _, err := inject.Adopt(child); err == nil || errors.Is(err, inject.ErrNotInjected) {
 		t.Skipf("the child still has its vDSO: %v", err)
 	}
