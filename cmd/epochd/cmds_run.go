@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,6 +46,43 @@ func withDoctorHint(err error) error {
 	return err
 }
 
+// explainTraced adds to err, from ptracing pid, that another program traces pid already, if
+// one does. The kernel gives the same EPERM for that as for ptrace not being permitted. The
+// result no longer wraps it, so that withDoctorHint does not blame the machine.
+func explainTraced(pid int, err error) error {
+	if !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	status, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)) // it may have exited
+	for line := range strings.Lines(string(status)) {
+		field, ok := strings.CutPrefix(line, "TracerPid:")
+		if !ok {
+			continue
+		}
+		thread, _ := strconv.Atoi(strings.TrimSpace(field))
+		if thread == 0 {
+			break
+		}
+		tracer := procmem.ThreadGroup(thread)
+		if tracer == os.Getpid() {
+			break
+		}
+		name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", tracer))
+		return fmt.Errorf("%v\n  (pid %d is already traced by pid %d (%s), and a process can have only one tracer)",
+			err, pid, tracer, strings.TrimSpace(string(name)))
+	}
+	return err
+}
+
+// checkNotPreloaded returns an error if pid runs with the preload library. The clock that
+// ptrace sets would come on top of the library's.
+func checkNotPreloaded(pid int) error {
+	if !preload.Loaded(pid) {
+		return nil
+	}
+	return errors.New("its clock is faked by epochd's preload library, as run --mode=preload does, and cannot be changed from outside")
+}
+
 const (
 	statusCannotRun = 126
 	statusNotFound  = 127
@@ -67,6 +106,16 @@ func execFailed(err error, errno syscall.Errno) bool {
 	return errors.As(err, &start) && start.Op == "fork/exec" && errors.Is(start.Err, errno)
 }
 
+// closedPipe takes the SIGPIPEs that outliveReader catches. Nobody reads it.
+var closedPipe = make(chan os.Signal, 1)
+
+// outliveReader keeps epochd running once nobody reads what it prints, as in
+// `epochd run --track ... 2>&1 | head`. Go would end it by SIGPIPE at its next message,
+// and nobody would resume the command's new processes, or put a container's clock back.
+//
+// The signal is caught, not ignored: the command would inherit that.
+func outliveReader() { signal.Notify(closedPipe, syscall.SIGPIPE) }
+
 // signalRelay passes the signals sent to epochd on to the command run starts. Without
 // it the signal would stop epochd and leave the command running: `docker stop` sends
 // SIGTERM to PID 1, and epochd is PID 1 when it is a container's entry point.
@@ -79,8 +128,9 @@ type signalRelay struct {
 // catchSignals starts holding signals. Call it before starting the command, so that
 // one arriving in between is not lost.
 func catchSignals() *signalRelay {
+	outliveReader()
 	r := &signalRelay{ch: make(chan os.Signal, 16), done: make(chan struct{}), interrupted: make(chan struct{})}
-	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2} {
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH} {
 		// The command inherits what is ignored, by nohup for one, but not once it is
 		// caught here.
 		if !signal.Ignored(sig) {
@@ -133,19 +183,20 @@ func (r *signalRelay) exit(code int, ws unix.WaitStatus) {
 	exitFunc(code)
 }
 
-// sentByTerminal reports whether the command has had sig already. Ctrl-C and Ctrl-\ go
-// to every process in the terminal's foreground group, which is epochd's own and so the
-// command's. Relaying them would deliver them twice, which many programs read as "force
-// quit".
+// sentByTerminal reports whether the command has had sig already. Ctrl-C, Ctrl-\ and a
+// change of the window's size go to every process in the terminal's foreground group, which
+// is epochd's own and so the command's. Relaying them would deliver them twice, which many
+// programs read as "force quit".
 //
 // A signal sent with kill looks the same from here, and is dropped as well while epochd
 // is in the foreground. As PID 1 it is more likely that `docker stop` sent SIGQUIT, which
-// some images ask for, than that somebody pressed Ctrl-\.
+// some images ask for, than that somebody pressed Ctrl-\. Others ask for SIGWINCH, and a
+// second one of those does no harm.
 func sentByTerminal(sig os.Signal) bool {
 	switch sig {
 	case syscall.SIGINT:
 		return inForeground()
-	case syscall.SIGQUIT:
+	case syscall.SIGQUIT, syscall.SIGWINCH:
 		return os.Getpid() != 1 && inForeground()
 	}
 	return false
@@ -194,9 +245,9 @@ func cmdRun(args []string) error {
 	if *modeName != modeVDSO && *modeName != modePreload {
 		return fmt.Errorf("run: --mode must be %q or %q, got %q", modeVDSO, modePreload, *modeName)
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("run", *timeStr)
 	if err != nil {
-		return fmt.Errorf("run: --time: %v", err)
+		return err
 	}
 	if *modeName == modePreload {
 		return runPreload(cmdArgs, target, *freeze, info)
@@ -218,6 +269,7 @@ func cmdRun(args []string) error {
 		cmd.Stdout, cmd.Stderr = note.output, note.output
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	preload.ScrubEnv(cmd)
 
 	signals := catchSignals()
 	defer signals.stop()
