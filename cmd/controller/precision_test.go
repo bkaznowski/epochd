@@ -73,3 +73,17 @@ func TestTimeshiftExpiryKeepsFraction(t *testing.T) {
 		t.Errorf("created %s, expires %s", r.CreatedAt, r.ExpiresAt)
 	}
 }
+
+// Older controllers could persist frozen times with a non-UTC offset.
+func TestAdvanceChecksUTCYearOfStoredClock(t *testing.T) {
+	ctrl, _, _ := newestController(t, podOf("web-1", "web", "app=container-web"))
+	target := time.Date(9999, 12, 31, 22, 30, 0, 0, time.FixedZone("west", -3600))
+	s, err := ctrl.createTimeshift(t.Context(), "", "default", "app=web", target, 0, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := do(t, ctrl, http.MethodPatch, "/timeshifts/"+s.id, `{"duration":"1h"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("advance into UTC year 10000 returned %d, want 400", w.Code)
+	}
+}
