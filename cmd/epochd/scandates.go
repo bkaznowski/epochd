@@ -31,10 +31,15 @@ func scanDates(now time.Time) []scanDate {
 	}
 	newYear := time.Date(now.Year()+1, time.January, 1, 0, 0, 0, 0, loc)
 
+	eve := newYear.Add(-5 * time.Second)
+	if !eve.After(now) {
+		eve = newYear.AddDate(1, 0, 0).Add(-5 * time.Second)
+	}
+
 	dates := []scanDate{
 		{"month-end", monthEnd, "the 31st of a month"},
-		{"new-year-eve", newYear.Add(-5 * time.Second), "5 seconds before the new year"},
-		{"new-year", newYear.Add(12 * time.Hour), "1 January"},
+		{"new-year-eve", eve, "5 seconds before the new year"},
+		{"new-year", noon(now.Year()+1, time.January, 1), "1 January"},
 		{"leap-day", leap, "29 February"},
 	}
 
@@ -85,8 +90,8 @@ func pickDates(dates []scanDate, names string) ([]scanDate, error) {
 
 // parseScanDate reads an --at value: a date, taken at noon in loc, or RFC 3339.
 func parseScanDate(s string, loc *time.Location) (scanDate, error) {
-	if t, err := time.ParseInLocation(time.DateOnly, s, loc); err == nil {
-		return scanDate{s, t.Add(12 * time.Hour), "chosen with --at"}, nil
+	if t, err := time.Parse(time.DateOnly, s); err == nil {
+		return scanDate{s, time.Date(t.Year(), t.Month(), t.Day(), 12, 0, 0, 0, loc), "chosen with --at"}, nil
 	}
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {

@@ -74,3 +74,27 @@ func TestPickAndParseDates(t *testing.T) {
 		t.Error("an unreadable date must be an error")
 	}
 }
+
+func TestScanDateAtLocalNoon(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, date := range []string{"2030-03-10", "2030-11-03"} {
+		d, err := parseScanDate(date, loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.Time.In(loc).Format(time.DateTime); got != date+" 12:00:00" {
+			t.Errorf("%s: got %s, want local noon", date, got)
+		}
+	}
+}
+
+func TestScanDatesAtYearEnd(t *testing.T) {
+	now := time.Date(2030, 12, 31, 23, 59, 55, 0, time.UTC)
+	got := datesByName(t, now)
+	if !got["new-year-eve"].Equal(now.AddDate(1, 0, 0)) || !got["new-year"].Equal(time.Date(2031, 1, 1, 12, 0, 0, 0, time.UTC)) {
+		t.Errorf("unexpected New Year dates: %v", got)
+	}
+}
