@@ -83,13 +83,16 @@ func (c *ChildTracker) sweepStrays() {
 		}
 	}
 
-	for _, parent := range c.trackedPIDs() {
-		for _, child := range childrenOf(parent) {
+	parents := c.trackedPIDs()
+	for i := 0; i < len(parents); i++ {
+		for _, child := range childrenOf(parents[i]) {
 			if known[child] || tracerOf(child) != 0 {
 				continue
 			}
-			c.adoptStray(child, parent)
 			known[child] = true
+			if c.adoptStray(child, parents[i]) {
+				parents = append(parents, child) // its own children are strays too
+			}
 		}
 	}
 }
@@ -162,16 +165,18 @@ func hookStray(pid int, from *Handle) (*inject.Handle, clock, error) {
 }
 
 // adoptStray hooks child, which parent forked without a ptrace event to say so,
-// and gives it parent's clock as it stands now.
-func (c *ChildTracker) adoptStray(child, parent int) {
+// and gives it parent's clock as it stands now. It reports whether that worked.
+func (c *ChildTracker) adoptStray(child, parent int) bool {
 	parentH := c.handleOf(parent)
 	if parentH == nil {
-		return
+		return false
 	}
 	ih, k, err := hookStray(child, parentH)
 	if err != nil {
-		return // gone already, or not ours to touch; the next sweep will try again
+		c.strayFailed(child, err)
+		return false // gone already, or not ours to touch; the next sweep will try again
 	}
+	delete(c.strayFails, child)
 	if f := testBeforeStrayKnown.Load(); f != nil {
 		(*f)(child)
 	}
@@ -190,6 +195,23 @@ func (c *ChildTracker) adoptStray(child, parent int) {
 	if h.clock != k {
 		h.writeLocked(h.clock) //nolint:errcheck // it has exec'd or gone, which the next sweep notices
 	}
+	return true
+}
+
+// strayFailed logs, once, that child stays on the wrong time. The first failure can be one
+// that passes, such as a child in the middle of an exec, so it takes a second one.
+func (c *ChildTracker) strayFailed(child int, err error) {
+	if !processRunning(child) {
+		delete(c.strayFails, child)
+		return
+	}
+	c.strayFails[child]++
+	log := c.log.Load()
+	if c.strayFails[child] < 2 || log == nil || c.strayLogged[child] {
+		return
+	}
+	c.strayLogged[child] = true
+	log.Warn("a child process does not follow the clock", "pid", child, "path", readBinaryPath(child), "err", err)
 }
 
 // testBeforeStrayKnown, if a test set it, runs when a stray has been hooked and before it
@@ -272,21 +294,77 @@ func processName(pid int) string {
 }
 
 // processRunning reports whether pid exists and is not a zombie, which is gone
-// as far as a clock is concerned but still answers kill(pid, 0).
+// as far as a clock is concerned but still answers kill(pid, 0). The main thread alone can
+// be a zombie, and the process run on without it: see liveThread.
 func processRunning(pid int) bool {
 	if syscall.Kill(pid, 0) != nil {
 		return false
 	}
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	main, ok := readTask("/proc/" + strconv.Itoa(pid) + "/stat")
+	return ok && (!main.zombie || liveThread(pid) != 0)
+}
+
+// maxThreads bounds the searches that start over whenever a thread has ended.
+const maxThreads = 10000
+
+// liveThread returns the id of a thread of pid that has not ended and is not about to, or 0
+// if there is none.
+//
+// While the kernel ends threads, as it does for an exec, the list of them in /proc can stop
+// short of those that live on. And the thread that calls exec takes over the id of the main
+// thread, so it can be missed under both. So nothing is concluded from a list in which a
+// thread is missing: the search starts over.
+func liveThread(pid int) int {
+	dir := "/proc/" + strconv.Itoa(pid)
+	for range maxThreads {
+		main, ok := readTask(dir + "/stat")
+		if !ok {
+			return 0
+		}
+		tasks, err := os.ReadDir(dir + "/task")
+		if err != nil {
+			return 0
+		}
+		complete := main.threads > 0 && len(tasks) >= main.threads
+		for _, entry := range tasks {
+			t, ok := readTask(dir + "/task/" + entry.Name() + "/stat")
+			if !ok {
+				complete = false
+			} else if !t.zombie && !t.exiting {
+				tid, _ := strconv.Atoi(entry.Name())
+				return tid
+			}
+		}
+		if complete {
+			return 0
+		}
+	}
+	return 0
+}
+
+// task is what the stat file of a thread, or of a process, says about it.
+type task struct {
+	zombie  bool // it has ended
+	exiting bool // it has begun to end, or ended
+	threads int  // how many threads its process has, or 0 if the thread has just been taken off the list
+}
+
+// readTask reads a stat file. ok is false if there is no such thread.
+func readTask(file string) (t task, ok bool) {
+	b, err := os.ReadFile(file)
 	if err != nil {
-		return false
+		return task{}, false
 	}
-	// "pid (comm) S ...": comm may hold spaces and parentheses, so look after the last ')'.
-	i := bytes.LastIndexByte(b, ')')
-	if i < 0 || i+2 >= len(b) {
-		return false
+	// "pid (comm) state ppid pgrp session tty tpgid flags ...": comm may hold spaces and
+	// parentheses, so look after the last ')'. See proc_pid_stat(5) for the rest.
+	f := bytes.Fields(b[bytes.LastIndexByte(b, ')')+1:])
+	if len(f) < 18 {
+		return task{}, false
 	}
-	return b[i+2] != 'Z' && b[i+2] != 'X'
+	const pfExiting = 0x4
+	flags, _ := strconv.ParseUint(string(f[6]), 10, 64)
+	threads, _ := strconv.Atoi(string(f[17]))
+	return task{f[0][0] == 'Z' || f[0][0] == 'X', flags&pfExiting != 0, threads}, true
 }
 
 // parentOf returns the pid of the process that started pid, or 0 if it cannot be read.

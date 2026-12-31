@@ -28,6 +28,10 @@ import (
 //
 // A process in the middle of an exec cannot be written to. It is stopped until handleExec
 // has hooked it again, which gives it the clock that its handle has by then.
+//
+// Nor can a process whose main thread has ended be written to by its pid, though its other
+// threads run on. A C program can end it on purpose, and the kernel ends it at the start of
+// an exec that another thread calls. The write then goes through one of the other threads.
 
 // record notes the clock that h is to be put on; sync writes it.
 func (h *Handle) record(k clock) {
@@ -43,18 +47,36 @@ func (h *Handle) sync() error {
 	return h.writeLocked(h.clock)
 }
 
-// writeLocked writes k to the process. The caller holds h.mu.
+// writeLocked writes k to the process. The caller holds h.mu. An error that wraps ESRCH
+// means that no thread of the process is left.
 func (h *Handle) writeLocked(k clock) error {
-	switch now := k.effectiveTime(); {
-	case h.pre != nil && k.frozen:
-		return h.pre.Freeze(now)
-	case h.pre != nil:
-		return h.pre.SetTime(now)
-	case k.frozen:
-		return h.h.Freeze(now)
-	default:
-		return h.h.SetTime(now)
+	if h.pre != nil {
+		if k.frozen {
+			return h.pre.Freeze(k.effectiveTime())
+		}
+		return h.pre.SetTime(k.effectiveTime())
 	}
+	err := writeTo(h.h, k)
+	// The thread found here can end before it is used. When the kernel ends them all, for an
+	// exec, that happens again and again, but only once for each.
+	for range maxThreads {
+		if !errors.Is(err, unix.ESRCH) {
+			return err
+		}
+		tid := liveThread(h.h.PID)
+		if tid == 0 {
+			return err
+		}
+		err = writeTo(inject.ChildHandle(h.h, tid), k) // the threads share their memory
+	}
+	return err
+}
+
+func writeTo(ih *inject.Handle, k clock) error {
+	if k.frozen {
+		return ih.Freeze(k.effectiveTime())
+	}
+	return ih.SetTime(k.effectiveTime())
 }
 
 // set puts one process on clock k. If that fails, the handle keeps the clock it had.
@@ -122,12 +144,16 @@ func (c *ChildTracker) applyToTree(k clock) (parentGone bool, err error) {
 		lost := errors.Is(errs[i], inject.ErrHooksLost)
 		switch {
 		case errors.Is(errs[i], unix.ESRCH) || !h.IsAlive():
-			if h == c.Handle {
+			errs[i] = nil
+			switch {
+			case c.awaitsExit(h):
+				// The tracker will be told if it has gone. Should it be in the middle of an
+				// exec after all, it must stay in the books to be hooked again.
+			case h == c.Handle:
 				parentGone = true
-			} else {
+			default:
 				c.forgetChild(h)
 			}
-			errs[i] = nil
 		case lost && c.forgetStray(h):
 			// It has exec'd, and as it was never ptrace-attached, no event says so. The
 			// next sweep finds it afresh.
@@ -139,6 +165,20 @@ func (c *ChildTracker) applyToTree(k clock) (parentGone bool, err error) {
 		}
 	}
 	return parentGone, errors.Join(errs...)
+}
+
+// awaitsExit reports whether h's process still has its pid, and the tracker will get an
+// event when it exits: it is attached to all of its threads.
+func (c *ChildTracker) awaitsExit(h *Handle) bool {
+	select {
+	case <-c.done:
+		return false
+	default:
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pid := h.PID()
+	return !c.mainThreadOnly && c.handleOfLocked(pid) == h && !c.strays[pid] && unix.Kill(pid, 0) == nil
 }
 
 // rehooks reports whether the tracker hooks h's process again after an exec. It does not
@@ -210,9 +250,17 @@ func (s *Session) applyLocked(k clock) error {
 	}
 	wg.Wait()
 
-	s.mu.Lock()
-	s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return slices.Contains(gone, h) })
-	s.mu.Unlock()
+	dropped := make(map[*Handle]bool)
+	for _, h := range gone {
+		if h != nil {
+			dropped[h] = true
+		}
+	}
+	if len(dropped) > 0 {
+		s.mu.Lock()
+		s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return dropped[h] })
+		s.mu.Unlock()
+	}
 
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("faketime: applyAll: %w", err)

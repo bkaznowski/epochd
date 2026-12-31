@@ -5,6 +5,7 @@ package faketime
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"slices"
 	"sync"
@@ -50,6 +51,11 @@ type ChildTracker struct {
 	loopErr      error
 
 	mainThreadOnly bool // only the main thread of each process is attached to
+
+	swept       chan struct{} // closed after the first sweep
+	log         atomic.Pointer[slog.Logger]
+	strayFails  map[int]int  // how often each child could not be hooked; only the watch loop uses this and the next
+	strayLogged map[int]bool // those that the log names
 
 	// Guarded by the session's mu.
 	pidReused bool // the parent has exited, and the session has started another program with its pid
@@ -212,7 +218,8 @@ func (c *ChildTracker) Close() error {
 // processes the target spawns via fork or vfork. Use the returned
 // ChildTracker's Wait method to learn when pid exits — see ChildTracker.Wait's
 // doc comment for why any other wait-family call for pid should be avoided.
-// Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
+// Requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
+// kernel.yama.ptrace_scope of 0 (or no Yama).
 //
 // Deprecated: use a Session with WithTracking, and Session.Attach. It will be removed before v1.0.0.
 func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
@@ -223,7 +230,8 @@ func AttachWithTracking(pid int, target time.Time) (*ChildTracker, error) {
 // clock frozen at target and returns a ChildTracker for its descendants. Use
 // the returned ChildTracker's Wait method to learn when pid exits — see
 // ChildTracker.Wait's doc comment for why.
-// Requires CAP_SYS_PTRACE and ptrace_scope <= 1.
+// Requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
+// kernel.yama.ptrace_scope of 0 (or no Yama).
 //
 // Deprecated: use a Session with WithTracking, and call Session.Freeze before
 // Session.Attach. It will be removed before v1.0.0.
@@ -277,7 +285,9 @@ func attachTracked(name string, pid int, k clock, mainThreadOnly bool) (*ChildTr
 	if err != nil {
 		return nil, fmt.Errorf("faketime: %s pid %d: %w", name, pid, explainPtrace(err))
 	}
-	return newChildTracker(newHandle(ih, k), tr, pid, threads, false, mainThreadOnly), nil
+	ct := newChildTracker(newHandle(ih, k), tr, pid, threads, false, mainThreadOnly)
+	<-ct.swept // the children it has already are on the clock too when this returns
+	return ct, nil
 }
 
 // startTracked is StartWithTracking and its variants; name is the one to blame in errors.
@@ -326,6 +336,10 @@ func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int
 		done:         make(chan struct{}),
 
 		mainThreadOnly: mainThreadOnly,
+
+		swept:       make(chan struct{}),
+		strayFails:  make(map[int]int),
+		strayLogged: make(map[int]bool),
 	}
 	for _, tid := range threads {
 		ct.threads[tid] = parentPID
@@ -360,6 +374,9 @@ func (c *ChildTracker) watchLoop() {
 	wake, unsubscribe, reliable := hub.subscribe()
 	defer unsubscribe()
 
+	firstSweep := sync.OnceFunc(func() { close(c.swept) })
+	defer firstSweep()
+
 	var nextSweep time.Time
 	for {
 		select {
@@ -373,6 +390,7 @@ func (c *ChildTracker) watchLoop() {
 		if !time.Now().Before(nextSweep) {
 			began := time.Now()
 			c.sweepStrays()
+			firstSweep()
 			wait := 10 * time.Since(began)
 			if wait < strayScanInterval {
 				wait = strayScanInterval
@@ -645,18 +663,25 @@ func (c *ChildTracker) handleExec(pid int) {
 }
 
 func (c *ChildTracker) cleanup() {
+	// From here on nothing follows the children, so take them out of the books first: a
+	// change of the clock, now or later, must not put them back on fake time.
+	c.mu.Lock()
+	children := c.children
+	c.children = make(map[int]*Handle)
+	c.mu.Unlock()
+
 	// Reset all child handles to the real clock (best effort).
-	for _, h := range c.Children() {
+	for _, h := range children {
 		h.Reset() //nolint:errcheck
 	}
 
 	// Detach from children and threads, then the parent.
 	c.mu.Lock()
-	childPIDs := make([]int, 0, len(c.children)+len(c.threads))
+	childPIDs := make([]int, 0, len(children)+len(c.threads))
 	for tid := range c.threads {
 		childPIDs = append(childPIDs, tid)
 	}
-	for pid := range c.children {
+	for pid := range children {
 		if !c.strays[pid] { // strays were never attached
 			childPIDs = append(childPIDs, pid)
 		}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -609,8 +610,17 @@ func TestExplainPtrace(t *testing.T) {
 	if !strings.Contains(err.Error(), "ptrace") || !errors.Is(err, syscall.EPERM) {
 		t.Errorf("hint missing or the error no longer wraps EPERM: %v", err)
 	}
-	plain := fmt.Errorf("no such file: %w", syscall.ENOENT)
-	if explainPtrace(plain) != plain {
-		t.Errorf("an unrelated error was changed")
+	// What a program that runs as another user gives.
+	err = explainPtrace(fmt.Errorf("opening mem: %w", &fs.PathError{Op: "open", Path: "/proc/1/mem", Err: syscall.EACCES}))
+	if !strings.Contains(err.Error(), "another user") || !strings.Contains(err.Error(), "CAP_SYS_PTRACE") || !errors.Is(err, syscall.EACCES) {
+		t.Errorf("hint missing or the error no longer wraps EACCES: %v", err)
+	}
+	for _, plain := range []error{
+		fmt.Errorf("no such file: %w", syscall.ENOENT),
+		&fs.PathError{Op: "fork/exec", Path: "/etc/passwd", Err: syscall.EACCES}, // not executable
+	} {
+		if explainPtrace(plain) != plain {
+			t.Errorf("an unrelated error was changed: %v", plain)
+		}
 	}
 }
