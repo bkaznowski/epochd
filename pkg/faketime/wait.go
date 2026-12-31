@@ -85,11 +85,6 @@ func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 		return ct.Wait()
 	}
 
-	return s.waitCommandLocked(pid, stopping)
-}
-
-// waitCommandLocked waits for an untracked or detached command. It releases s.mu.
-func (s *Session) waitCommandLocked(pid int, stopping bool) (unix.WaitStatus, error) {
 	// A wait already started or finished keeps its result here, after the command itself
 	// has been let go.
 	cw, ok := s.cmdWaiters[pid]

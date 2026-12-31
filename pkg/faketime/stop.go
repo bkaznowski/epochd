@@ -86,7 +86,7 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 
 // waitStopped waits for cmd to exit. ct is its tracker, if it has one.
 func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
-	if ct == nil {
+	if ct == nil || !s.waitTracked(ct) {
 		// The session lets go of a tracked program some time after it has exited. Before
 		// that there is no child left to wait for, and after it the pid is unknown.
 		_, err := s.waitPID(cmd.Process.Pid, true)
@@ -95,16 +95,21 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 		}
 		return err
 	}
-	if _, err := ct.Wait(); err == nil {
-		return nil
+	return nil
+}
+
+// waitTracked reports whether the tracker collected the exit status.
+func (s *Session) waitTracked(ct *ChildTracker) bool {
+	if ct.waitParent() {
+		return true
 	}
-	// The tracker was closed while the program ran, and has let go of it. So now it is an
-	// ordinary child process.
+	// Once the tracker has detached, Stop and WaitPID share the ordinary
+	// command waiter, even if the closed tracker is still in the session.
 	ct.wg.Wait()
 	s.mu.Lock()
 	ct.waitTaken = true
-	_, err := s.waitCommandLocked(cmd.Process.Pid, true)
-	return err
+	s.mu.Unlock()
+	return false
 }
 
 // isPaused reports whether pid is paused, by SIGSTOP for one. It can also report true for a
