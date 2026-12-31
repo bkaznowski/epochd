@@ -656,7 +656,7 @@ func (s *Session) attachProcess(pid int) error {
 }
 
 // SetTime updates the fake time for all processes in the session concurrently.
-// Per-process errors are collected and returned joined, each naming the process.
+// If it does not reach every process, the error is a *MissedError, which lists them.
 //
 // The session's own clock is moved to target whether or not every process could
 // be reached, so that it, the shared preload clock and every process that was
@@ -813,16 +813,13 @@ func (s *Session) Close() error {
 	return errors.Join(append(errs, preErrs...)...)
 }
 
-// describe names the program behind h for an error message: the path it was
-// started with if known, otherwise what the process is running now.
-func (h *Handle) describe() string {
+// program names the program behind h for an error message: the path it was started with if
+// known, otherwise what the process is running now, or nothing if that is not known either.
+func (h *Handle) program() string {
 	if h.path != "" {
 		return h.path
 	}
-	if p := readBinaryPath(h.PID()); p != "" {
-		return p
-	}
-	return "unknown program"
+	return readBinaryPath(h.PID())
 }
 
 // exitSeenTimeout is how long Prune waits for trackers to notice that their programs have

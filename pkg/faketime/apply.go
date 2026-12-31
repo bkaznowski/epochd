@@ -111,7 +111,7 @@ func (h *Handle) apply(k clock) (gone bool, err error) {
 
 // blame adds the process to an error.
 func (h *Handle) blame(err error) error {
-	return fmt.Errorf("pid %d (%s): %w", h.PID(), h.describe(), err)
+	return &processError{MissedProcess{h.PID(), h.program(), err}}
 }
 
 // applyToTree puts the parent and every child the tracker follows on clock k, all at once.
@@ -263,7 +263,7 @@ func (s *Session) applyLocked(k clock) error {
 	}
 
 	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("faketime: applyAll: %w", err)
+		return withMissed(fmt.Errorf("faketime: applyAll: %w", err))
 	}
 	return nil
 }

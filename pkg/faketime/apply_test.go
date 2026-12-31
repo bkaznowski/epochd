@@ -785,8 +785,19 @@ func TestAnotherTryReachesWhatWasMissed(t *testing.T) {
 			missed := s.handles[0]
 			pid, works := missed.PID(), missed.h
 			missed.h = &inject.Handle{PID: pid, StateAddr: 1 << 20} // nothing is there
-			if err := c.try(s); err == nil {
-				t.Fatal("the first try reported no error")
+			err := c.try(s)
+			var m *MissedError
+			if !errors.As(err, &m) {
+				t.Fatalf("the error of the first try is %v, want a MissedError", err)
+			}
+			if len(m.Processes) != 1 || m.Processes[0].PID != pid || m.Processes[0].Program == "" {
+				t.Errorf("missed %+v, want only process %d", m.Processes, pid)
+			}
+			if why := m.Processes[0].Err; why == nil || !errors.Is(err, why) {
+				t.Errorf("%v does not wrap the reason %v", err, why)
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("pid %d (%s): ", pid, m.Processes[0].Program)) {
+				t.Errorf("the message %q does not name the process", err)
 			}
 			if now, _ := clockIn(pid); now.Day() != 1 {
 				t.Fatalf("the process that was to be missed is on %v", now)
