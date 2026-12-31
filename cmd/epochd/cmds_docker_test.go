@@ -539,6 +539,58 @@ func TestDockerWatchOutlivesTheReaderOfItsMessages(t *testing.T) {
 	}
 }
 
+// A service can have several containers. All are changed, even if nobody reads the line
+// about the first, as in `epochd docker reset web | head -1`.
+func TestDockerReachesEveryContainerWithoutAReader(t *testing.T) {
+	needRoot(t)
+	if ids := os.Getenv("STAND_IN_FOR_SERVICE"); ids != "" {
+		lookupPIDs = func(id string) ([]int, error) {
+			first, second, _ := strings.Cut(ids, " ")
+			pid, err := strconv.Atoi(map[string]string{"aaa": first, "bbb": second}[id])
+			return []int{pid}, err
+		}
+		if err := run(strings.Fields(os.Getenv("STAND_IN_ARGS"))); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(3)
+		}
+		os.Exit(0)
+	}
+
+	fakeDocker(t, map[string]string{
+		"/containers/json":     `[{"Id":"aaa","Labels":{}},{"Id":"bbb","Labels":{}}]`,
+		"/containers/aaa/json": `{"Id":"aaa","Name":"/web-1","State":{"Pid":11}}`,
+		"/containers/bbb/json": `{"Id":"bbb","Name":"/web-2","State":{"Pid":12}}`,
+	})
+	pids := []int{startSleeper(t), startSleeper(t)}
+	for _, step := range []struct {
+		args  string
+		faked bool
+	}{
+		{"docker set web --time=2040-06-01T00:00:00Z", true},
+		{"docker reset web", false},
+	} {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Close() //nolint:errcheck
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), "STAND_IN_ARGS="+step.args, fmt.Sprintf("STAND_IN_FOR_SERVICE=%d %d", pids[0], pids[1]))
+		var errOut bytes.Buffer
+		cmd.Stdout, cmd.Stderr = w, &errOut
+		err = cmd.Run()
+		w.Close() //nolint:errcheck
+		if err != nil {
+			t.Errorf("%s: %v\n%s", step.args, err, errOut.String())
+		}
+		for i, pid := range pids {
+			if _, err := inject.Adopt(pid); (err == nil) != step.faked {
+				t.Errorf("after %s, container %d: faked is %v, want %v (%v)", step.args, i+1, err == nil, step.faked, err)
+			}
+		}
+	}
+}
+
 func TestDockerTakesTheContainerBetweenFlags(t *testing.T) {
 	needRoot(t)
 	sleeper := startSleeper(t)

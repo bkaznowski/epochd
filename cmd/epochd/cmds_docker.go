@@ -80,9 +80,7 @@ func cmdDockerSet(args []string) error {
 		enableTrace()
 	}
 
-	if *watch {
-		outliveReader()
-	}
+	outliveReader()
 	ends := []os.Signal{os.Interrupt, syscall.SIGTERM}
 	if !signal.Ignored(syscall.SIGHUP) { // as it is under nohup, to outlive the terminal
 		ends = append(ends, syscall.SIGHUP)
@@ -133,6 +131,7 @@ func cmdDockerReset(args []string) error {
 	if *debug {
 		enableTrace()
 	}
+	outliveReader()
 	_, found, err := findContainers(context.Background(), name)
 	if err != nil {
 		return fmt.Errorf("docker reset: %w", err)
