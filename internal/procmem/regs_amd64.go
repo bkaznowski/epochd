@@ -67,3 +67,9 @@ func returnsInto(pid int, sp uintptr, ranges []AddrRange) bool {
 	}
 	return false
 }
+
+// trapInsn is the instruction that makes a thread stop with a SIGTRAP. The instruction
+// pointer is trapAdvance bytes further on then.
+var trapInsn = []byte{0xcc} // int3
+
+const trapAdvance = 1
