@@ -59,6 +59,7 @@ type ChildTracker struct {
 
 	// Guarded by the session's mu.
 	pidReused bool // the parent has exited, and the session has started another program with its pid
+	waitTaken bool // Stop took over waiting after Close detached the parent, guarded by Session.mu
 	pruned    bool // Prune has counted the parent
 }
 

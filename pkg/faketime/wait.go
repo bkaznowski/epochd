@@ -79,7 +79,9 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 
 func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 	s.mu.Lock()
-	if ct := s.trackerOfLocked(pid); ct != nil {
+	// Stop can take over waiting after Close detaches a live program.
+	// Its waiter then owns the result even while the closed tracker remains.
+	if ct := s.trackerOfLocked(pid); ct != nil && !ct.waitTaken {
 		s.mu.Unlock()
 		return ct.Wait()
 	}
@@ -165,7 +167,7 @@ func observeCancel(cmd *exec.Cmd) *cmdWaiter {
 	return cw
 }
 
-func (s *Session) addUntrackedLocked(cmd *exec.Cmd, cw *cmdWaiter) {
+func (s *Session) recordStartLocked(cmd *exec.Cmd, cw *cmdWaiter) {
 	s.addCmdLocked(cmd)
 	if cw != nil {
 		if s.cmdWaiters == nil {
@@ -202,6 +204,10 @@ func (s *Session) forgetCmd(pid int, cmd *exec.Cmd) {
 	s.mu.Lock()
 	if s.cmds[pid] == cmd {
 		delete(s.cmds, pid)
+		// A tracker that reaped the command never needed the cancellation observer.
+		if cw := s.cmdWaiters[pid]; cw != nil && !cw.started {
+			delete(s.cmdWaiters, pid)
+		}
 	}
 	s.mu.Unlock()
 }
