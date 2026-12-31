@@ -102,6 +102,7 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 	// ordinary child process.
 	ct.wg.Wait()
 	s.mu.Lock()
+	ct.waitTaken = true
 	_, err := s.waitCommandLocked(cmd.Process.Pid, true)
 	return err
 }

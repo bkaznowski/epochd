@@ -80,8 +80,7 @@ func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 	s.mu.Lock()
 	// Stop can take over waiting after Close detaches a live program.
 	// Its waiter then owns the result even while the closed tracker remains.
-	cached := s.cmdWaiters[pid]
-	if ct := s.trackerOfLocked(pid); ct != nil && (cached == nil || !cached.started) {
+	if ct := s.trackerOfLocked(pid); ct != nil && !ct.waitTaken {
 		s.mu.Unlock()
 		return ct.Wait()
 	}
