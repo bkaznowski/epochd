@@ -581,6 +581,9 @@ func TestWithTimeWaitsForActive(t *testing.T) {
 	err := sdk.WithTime(context.Background(), client, "default", "app=svc", target, time.Hour,
 		func(ctx context.Context, ts *sdk.Timeshift) error {
 			called = true
+			if !fs.sentReady.Load() {
+				t.Error("fn ran before the containers had the fake time")
+			}
 			return nil
 		},
 	)

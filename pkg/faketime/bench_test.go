@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/internal/inject"
 )
 
 // TestFaketimeClockBenchHelper is the in-process clock benchmark target.
@@ -98,6 +100,40 @@ func BenchmarkClockGettime(b *testing.B) {
 				total += measureClockInChild(b, tc.fake)
 			}
 			b.ReportMetric(float64(total)/float64(b.N), "ns/clock_gettime")
+		})
+	}
+}
+
+// BenchmarkDropWhatHasExited changes the clock of 1000 processes of which some have exited,
+// to see what finding and dropping those costs. The others are all this process, on a
+// shared preload clock, so that little else is measured.
+func BenchmarkDropWhatHasExited(b *testing.B) {
+	const processes, noPID = 1000, 1 << 30
+	for _, exited := range []int{0, 1, processes} {
+		b.Run(fmt.Sprint(exited), func(b *testing.B) {
+			s := NewSession(in2030, WithMode(ModePreload))
+			defer s.Close() //nolint:errcheck
+			pre, err := s.sharedPreload()
+			if err != nil {
+				b.Fatal(err)
+			}
+			all := make([]*Handle, processes)
+			for i := range all {
+				all[i] = newPreloadHandle(pre, os.Getpid(), s.clock)
+				if i < exited {
+					all[i] = newHandle(&inject.Handle{PID: noPID, StateAddr: 1 << 20}, s.clock)
+				}
+			}
+			for b.Loop() {
+				s.handles = append(s.handles[:0:0], all...)
+				if err := s.SetTime(in2040); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if n := len(s.handles); n != processes-exited {
+				b.Fatalf("%d processes left, want %d", n, processes-exited)
+			}
+			s.handles = nil
 		})
 	}
 }

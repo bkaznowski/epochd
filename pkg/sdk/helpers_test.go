@@ -65,6 +65,47 @@ func TestWithTimeTWaitsForActive(t *testing.T) {
 	}
 }
 
+// WithTime puts the clock back when fn returns, WithTimeT when the test ends.
+func TestHowLongTheFakeTimeLasts(t *testing.T) {
+	t.Setenv("EPOCHD_URL", "http://fake")
+	client, fs := startFake(t)
+	if err := sdk.WithTime(context.Background(), client, "default", "app=svc", time.Now(), time.Hour,
+		func(context.Context, *sdk.Timeshift) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fs.stored != nil {
+		t.Error("the timeshift outlived fn of WithTime")
+	}
+	t.Run("inner", func(t *testing.T) {
+		sdk.WithTimeT(t, client, "default", "app=svc", time.Now(), time.Hour, func(*testing.T, *sdk.Timeshift) {})
+		if fs.stored == nil {
+			t.Error("the timeshift went before the test of WithTimeT ended")
+		}
+	})
+	if fs.stored != nil {
+		t.Error("the timeshift outlived the test of WithTimeT")
+	}
+}
+
+// Without a container there is nothing that fn could be right about.
+func TestWithTimeDoesNotRunFnWithoutContainers(t *testing.T) {
+	client, fs := startFake(t)
+	fs.noContainersCount.Store(1 << 30)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := sdk.WithTime(ctx, client, "default", "app=svc", time.Now(), time.Hour,
+		func(context.Context, *sdk.Timeshift) error {
+			t.Error("fn ran although the timeshift has no containers")
+			return nil
+		})
+	if err == nil || !strings.Contains(err.Error(), "no containers") {
+		t.Errorf("WithTime: %v, want an error that there are no containers", err)
+	}
+	if fs.stored != nil {
+		t.Error("the timeshift was left behind")
+	}
+}
+
 // All pods of a timeshift can go while it is waited for. That is not success.
 func TestWaitForActiveNeedsAContainer(t *testing.T) {
 	client, fs := startFake(t)
