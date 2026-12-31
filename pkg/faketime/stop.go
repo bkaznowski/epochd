@@ -24,7 +24,9 @@ var stopTimeout = 10 * time.Second
 // before or after. A program that is still running after 10 seconds is killed, and then
 // Stop returns an error.
 //
-// Stop returns nil for a program that has exited already, and for a cmd that is nil or was
+// If Stop waits for output from an untracked program or one detached by Close,
+// it reports errors copying output or waiting for pipes, including exec.ErrWaitDelay.
+// Otherwise Stop returns nil for a program that has exited already, and for a cmd that is nil or was
 // never started, so cleanup code can call it for everything it may have started. It can be
 // called before or after Close, but not at the same time. It stops only the program itself,
 // and not the ones that the program started. A program that is paused is continued, as it
@@ -86,7 +88,7 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 
 // waitStopped waits for cmd to exit. ct is its tracker, if it has one.
 func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
-	if ct == nil || !s.waitTracked(ct) {
+	if ct == nil || !s.waitTracked(cmd, ct) {
 		// The session lets go of a tracked program some time after it has exited. Before
 		// that there is no child left to wait for, and after it the pid is unknown.
 		_, err := s.waitPID(cmd.Process.Pid, true)
@@ -98,8 +100,8 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 	return nil
 }
 
-// waitTracked reports whether the tracker collected the exit status.
-func (s *Session) waitTracked(ct *ChildTracker) bool {
+// waitTracked reports whether the tracker or a direct cmd.Wait collected the exit status.
+func (s *Session) waitTracked(cmd *exec.Cmd, ct *ChildTracker) bool {
 	if ct.waitParent() {
 		return true
 	}
@@ -107,8 +109,20 @@ func (s *Session) waitTracked(ct *ChildTracker) bool {
 	// command waiter, even if the closed tracker is still in the session.
 	ct.wg.Wait()
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	pid := ct.parentPID
+	if !ct.started && !ct.waitTaken && s.cmds[pid] != cmd {
+		// Attach only received a PID. Stop supplies the command for the first time.
+		if s.cmds == nil {
+			s.cmds = make(map[int]*exec.Cmd)
+		}
+		s.cmds[pid] = cmd
+		delete(s.cmdWaiters, pid) // a previous program may have had this PID
+	}
+	if s.forgetWaitedLocked(pid, cmd) {
+		return true
+	}
 	ct.waitTaken = true
-	s.mu.Unlock()
 	return false
 }
 

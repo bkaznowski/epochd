@@ -3,11 +3,15 @@
 package faketime
 
 import (
+	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 )
 
 // stopModes are the ways a session can hold a program.
@@ -244,5 +248,96 @@ func TestSessionStopDetached(t *testing.T) {
 	defer s.mu.Unlock()
 	if s.cmds[pid] != nil {
 		t.Error("session still holds the detached command")
+	}
+}
+
+func TestSessionStopDetachedAttach(t *testing.T) {
+	needTool(t, "sh", "sleep")
+	s := NewSession(in2030, WithTracking())
+	defer s.Close() //nolint:errcheck
+	cmd := exec.Command("sh", "-c", `trap 'sleep 0.5; exit 0' TERM; echo ready; while :; do :; done`)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }() //nolint:errcheck
+	if _, err := out.Read(make([]byte, 100)); err != nil {
+		t.Fatal(err)
+	}
+	ptracetest.Check(t, s.Attach(cmd.Process.Pid))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if isRunning(cmd.Process.Pid) {
+		t.Error("Stop returned before the attached program exited")
+	}
+}
+
+func TestSessionStopDetachedDirectWait(t *testing.T) {
+	s := NewSession(in2030, WithTracking())
+	cmd := startShell(t, s, `trap 'exit 0' TERM; echo ready; while :; do :; done`)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSessionStopDetachedCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := NewSession(in2030, WithTracking())
+	defer s.Close() //nolint:errcheck
+	cmd := exec.CommandContext(ctx, "sh", "-c", `trap 'exit 0' TERM; echo ready; while :; do :; done`)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	lines := startReading(t, s, cmd)
+	defer cmd.Process.Kill() //nolint:errcheck
+	if !lines.Scan() {
+		t.Fatal("program did not become ready")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	eventually(t, "program to exit", func() bool { return !processRunning(cmd.Process.Pid) })
+	if err := s.Stop(cmd, syscall.SIGTERM); err != nil {
+		t.Error(err)
+	}
+	if ws, err := s.WaitPID(cmd.Process.Pid); ws.ExitStatus() != 0 || !errors.Is(err, context.Canceled) {
+		t.Errorf("WaitPID returned %v, %v", ws, err)
+	}
+}
+
+// A writer can return the same error as a canceled command, even with a live context.
+func TestSessionStopDetachedWriter(t *testing.T) {
+	s := NewSession(in2030, WithTracking())
+	defer s.Close() //nolint:errcheck
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", `trap 'echo output >&2; exit 0' TERM; echo ready; while :; do :; done`)
+	cmd.Stderr = failedOutput{context.Canceled}
+	lines := startReading(t, s, cmd)
+	defer cmd.Process.Kill() //nolint:errcheck
+	if !lines.Scan() {
+		t.Fatal("program did not become ready")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Stop(cmd, syscall.SIGTERM); !errors.Is(err, context.Canceled) {
+		t.Errorf("Stop returned %v, want the writer error", err)
 	}
 }

@@ -180,7 +180,7 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 			return fmt.Errorf("faketime: Session.Start: %w", err)
 		}
 		s.mu.Lock()
-		s.addUntrackedLocked(cmd, cw)
+		s.recordStartLocked(cmd, cw)
 		s.mu.Unlock()
 		return nil
 	}
@@ -201,7 +201,7 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		}
 		h.path = cmd.Path
 		return s.publish(gen0, cmd.Process.Pid, func() {
-			s.addUntrackedLocked(cmd, cw)
+			s.recordStartLocked(cmd, cw)
 			s.handles = append(s.handles, h)
 		}, h.apply)
 	}
@@ -211,6 +211,8 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		tracking = s.trackingFilter(cmd.Path)
 	}
 
+	// A tracked command can outlive Close and then be waited on by Stop.
+	cw := observeCancel(cmd)
 	if tracking {
 		ct, err := startTracked("Session.Start", cmd, k, s.mainThreadOnly)
 		if err != nil {
@@ -219,7 +221,7 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		ct.Handle.path = cmd.Path
 		ct.started = true
 		return s.publish(gen0, cmd.Process.Pid, func() {
-			s.addCmdLocked(cmd)
+			s.recordStartLocked(cmd, cw)
 			s.handles = append(s.handles, ct.Handle)
 			s.trackers = append(s.trackers, ct)
 			ct.log.Store(s.log)
@@ -230,14 +232,13 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		}, ct.applyToTree)
 	}
 
-	cw := observeCancel(cmd)
 	h, err := startUntracked(cmd, k)
 	if err != nil {
 		return err
 	}
 	h.path = cmd.Path
 	return s.publish(gen0, cmd.Process.Pid, func() {
-		s.addUntrackedLocked(cmd, cw)
+		s.recordStartLocked(cmd, cw)
 		s.handles = append(s.handles, h)
 	}, h.apply)
 }
