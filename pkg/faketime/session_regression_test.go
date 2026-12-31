@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -44,6 +45,9 @@ func TestWaitPIDReportsCopyError(t *testing.T) {
 		if status.ExitStatus() != 0 || !errors.Is(err, io.ErrClosedPipe) {
 			t.Errorf("exit %v, error %v, want success and a copy error", status, err)
 		}
+	}
+	if err := s.Stop(cmd, syscall.SIGTERM); !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("Stop lost the copy error: %v", err)
 	}
 }
 
