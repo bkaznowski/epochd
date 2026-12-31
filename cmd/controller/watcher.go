@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -92,8 +94,19 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 		DeleteFunc: enqueue,
 	})
 
+	c.pods = podInformer.GetStore()
 	factory.Start(ctx.Done())
 	cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced)
+
+	// A pod deleted while the controller was down causes no event, but a restored
+	// timeshift may still list it.
+	c.mu.RLock()
+	for _, s := range c.timeshifts {
+		for _, h := range s.handles {
+			queue.add(s.namespace + "/" + h.pod)
+		}
+	}
+	c.mu.RUnlock()
 
 	for i := 0; i < podWorkers; i++ {
 		c.background.Go(func() {
@@ -104,7 +117,7 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 				}
 				// Once begun a pod is finished, even if the controller is told to stop:
 				// a call cut short may leave a container on a clock nobody recorded.
-				c.processPodKey(context.WithoutCancel(ctx), podInformer.GetStore(), key)
+				c.processPodKey(context.WithoutCancel(ctx), c.pods, key)
 			}
 		})
 	}
@@ -293,11 +306,10 @@ func (c *controller) handlePodDeleted(ctx context.Context, ns, name string) {
 		if s.namespace != ns {
 			continue
 		}
-		for _, h := range s.handles {
-			if h.pod == name {
-				affected = append(affected, s)
-				break
-			}
+		ofPod := func(h containerHandle) bool { return h.pod == name }
+		lost := slices.Collect(maps.Values(s.lost))
+		if slices.ContainsFunc(s.handles, ofPod) || slices.ContainsFunc(lost, ofPod) {
+			affected = append(affected, s)
 		}
 	}
 	c.mu.RUnlock()
@@ -317,6 +329,7 @@ func (c *controller) handlePodDeleted(ctx context.Context, ns, name string) {
 			if len(gone) > 0 {
 				s.handles = kept
 			}
+			maps.DeleteFunc(s.lost, func(_ string, h containerHandle) bool { return h.pod == name })
 		}
 		c.mu.Unlock()
 		s.op.Unlock()
