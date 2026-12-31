@@ -91,7 +91,8 @@ func TestB(t *testing.T) { test(t, 1) }
 // day it started on.
 func TestScanFindsTheDayIfTheRunGoesOnPastMidnight(t *testing.T) {
 	t.Setenv("TZ", "UTC")
-	wait := `while [ "$(date +%H)" = 23 ]; do sleep 0.1; done; `
+	// Only on the fake date: the real time can be past 23:00 too.
+	wait := `while [ "$(date +%F-%H)" = 2030-12-31-23 ]; do sleep 0.1; done; `
 	for name, c := range map[string]struct{ command, args, want string }{
 		"new year":              {`[ "$(date +%Y)" -lt 2031 ]`, "", "2031-01-01"},
 		"the day it started on": {`[ "$(date +%s)" -lt "$(date -d 2030-12-31 +%s)" ]`, "", "2030-12-31"},
