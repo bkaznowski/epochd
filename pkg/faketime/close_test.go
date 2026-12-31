@@ -306,11 +306,20 @@ func TestAttachDoesNotWaitForAStuckChild(t *testing.T) {
 		<-attached
 		t.Fatal("Attach waits for a child that cannot be hooked")
 	}
-	child := childrenOf(cmd.Process.Pid)[0]
+	child := onlyChild(t, cmd.Process.Pid)
 	eventually(t, "the child to follow later", func() bool {
 		now, ok := clockIn(child)
 		return ok && now.Year() == 2030
 	})
+}
+
+func onlyChild(t *testing.T, pid int) int {
+	t.Helper()
+	children := childrenOf(pid)
+	if len(children) != 1 {
+		t.Fatalf("expected one child of pid %d in /proc, got %v", pid, children)
+	}
+	return children[0]
 }
 
 // lockedBuffer is a buffer that a logger can write to while a test reads it.
@@ -364,7 +373,7 @@ int main(void) {
 	if _, err := fmt.Fscanln(out, new(string)); err != nil {
 		t.Fatal(err)
 	}
-	child := childrenOf(cmd.Process.Pid)[0]
+	child := onlyChild(t, cmd.Process.Pid)
 	if _, err := inject.Adopt(child); err == nil || errors.Is(err, inject.ErrNotInjected) {
 		t.Skipf("the child still has its vDSO: %v", err)
 	}
