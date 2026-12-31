@@ -813,13 +813,9 @@ func TestReliabilityTrackerDaemonizeOutput(t *testing.T) {
 // ---------------------------------------------------------------------------
 func defunctChildren() []string {
 	var z []string
-	tasks, _ := os.ReadDir("/proc/self/task")
-	for _, tk := range tasks {
-		b, _ := os.ReadFile("/proc/self/task/" + tk.Name() + "/children")
-		for _, p := range strings.Fields(string(b)) {
-			if pid, _ := strconv.Atoi(p); pid > 0 && processState(pid) == 'Z' {
-				z = append(z, p)
-			}
+	for _, pid := range childrenOf(os.Getpid()) {
+		if processState(pid) == 'Z' {
+			z = append(z, strconv.Itoa(pid))
 		}
 	}
 	return z

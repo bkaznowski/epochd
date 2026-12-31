@@ -370,7 +370,7 @@ int main(void) {
 	}
 	children := childrenOf(cmd.Process.Pid)
 	if len(children) != 1 {
-		t.Fatalf("expected one child of pid %d in /proc, got %v (a kernel without CONFIG_PROC_CHILDREN lists none)", cmd.Process.Pid, children)
+		t.Fatalf("expected one child of pid %d in /proc, got %v", cmd.Process.Pid, children)
 	}
 	child := children[0]
 	if _, err := inject.Adopt(child); err == nil || errors.Is(err, inject.ErrNotInjected) {

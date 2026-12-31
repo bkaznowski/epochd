@@ -82,9 +82,10 @@ func (s *Session) cleanUpTest(tb testing.TB) {
 	// Nothing keeps a list of the other programs' children, and once a program has exited
 	// its children can no longer be found through it.
 	var children []int
+	childrenOf := childLister()
 	for _, cmd := range cmds {
 		if pid := cmd.Process.Pid; !tracked[pid] {
-			children = openDescendants(pid, children)
+			children = openDescendants(pid, childrenOf, children)
 		}
 	}
 	defer func() {
@@ -121,7 +122,7 @@ func (s *Session) cleanUpTest(tb testing.TB) {
 // openDescendants adds a pidfd to fds for each process below pid. A pidfd stays with its
 // process, where a pid can be given to another once the process has exited. It finds none on
 // a kernel without pidfds (before 5.3).
-func openDescendants(pid int, fds []int) []int {
+func openDescendants(pid int, childrenOf func(int) []int, fds []int) []int {
 	for _, child := range childrenOf(pid) {
 		fd, err := unix.PidfdOpen(child, 0)
 		if err != nil {
@@ -131,7 +132,7 @@ func openDescendants(pid int, fds []int) []int {
 			unix.Close(fd) //nolint:errcheck
 			continue
 		}
-		fds = openDescendants(child, append(fds, fd))
+		fds = openDescendants(child, childrenOf, append(fds, fd))
 	}
 	return fds
 }
