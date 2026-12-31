@@ -98,3 +98,25 @@ func TestWithSessionSetupFailure(t *testing.T) {
 		return errors.New("deliberate setup failure")
 	}, nil, WithMode(ModePreload))
 }
+
+// A shared clock failure belongs to the session, not to individual processes.
+func TestSharedClockFailureReportedOnce(t *testing.T) {
+	s := NewSession(in2030)
+	pre, err := s.sharedPreload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h := newPreloadHandle(pre, os.Getpid(), s.clock)
+		h.shared = true
+		s.handles = append(s.handles, h)
+	}
+	if err := pre.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = s.Advance(time.Hour)
+	var missed *MissedError
+	if err == nil || errors.As(err, &missed) {
+		t.Fatalf("want one shared clock error, got %v", err)
+	}
+}

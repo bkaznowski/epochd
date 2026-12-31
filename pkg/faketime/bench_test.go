@@ -137,3 +137,28 @@ func BenchmarkDropWhatHasExited(b *testing.B) {
 		})
 	}
 }
+
+// Measure the shared clock independently of process startup.
+func BenchmarkSharedPreloadAdvance(b *testing.B) {
+	for _, n := range []int{1, 64, 512} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			s := NewSession(in2030)
+			defer s.Close() //nolint:errcheck
+			pre, err := s.sharedPreload()
+			if err != nil {
+				b.Fatal(err)
+			}
+			for range n {
+				h := newPreloadHandle(pre, os.Getpid(), s.clock)
+				h.shared = true
+				s.handles = append(s.handles, h)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := s.Advance(time.Second); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

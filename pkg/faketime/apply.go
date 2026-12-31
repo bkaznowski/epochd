@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/bkaznowski/epochd/internal/inject"
+	"github.com/bkaznowski/epochd/internal/preload"
 	"golang.org/x/sys/unix"
 )
 
@@ -224,13 +225,7 @@ func (s *Session) applyLocked(k clock) error {
 	trackers := slices.Clone(s.trackers)
 	s.mu.Unlock()
 
-	// Those of trackers are reached through the tracker, which may outlive its handle here.
-	tracked := make(map[*Handle]bool, len(trackers))
-	for _, ct := range trackers {
-		tracked[ct.Handle] = true
-	}
-	handles = slices.DeleteFunc(handles, func(h *Handle) bool { return tracked[h] })
-
+	handles = individualUpdates(handles, trackers, pre, k)
 	errs := make([]error, len(handles)+len(trackers)+1)
 	gone := make([]*Handle, len(errs)) // nil for one that is still there
 	var wg sync.WaitGroup
@@ -259,6 +254,33 @@ func (s *Session) applyLocked(k clock) error {
 	}
 	wg.Wait()
 
+	s.dropGone(gone)
+	if err := errors.Join(errs...); err != nil {
+		return withMissed(fmt.Errorf("faketime: applyAll: %w", err))
+	}
+	return nil
+}
+
+// individualUpdates filters the snapshot to processes needing their own writes.
+func individualUpdates(handles []*Handle, trackers []*ChildTracker, pre *preload.Handle, k clock) []*Handle {
+	// Those of trackers are reached through the tracker, which may outlive its handle here.
+	tracked := make(map[*Handle]bool, len(trackers))
+	for _, ct := range trackers {
+		tracked[ct.Handle] = true
+	}
+	return slices.DeleteFunc(handles, func(h *Handle) bool {
+		// Only the active shared clock is updated below. Handles from a
+		// previous Close still need the usual dead-process check.
+		if h.shared && h.pre == pre {
+			h.record(k)
+			return true
+		}
+		return tracked[h]
+	})
+
+}
+
+func (s *Session) dropGone(gone []*Handle) {
 	dropped := make(map[*Handle]bool)
 	for _, h := range gone {
 		if h != nil {
@@ -271,8 +293,4 @@ func (s *Session) applyLocked(k clock) error {
 		s.mu.Unlock()
 	}
 
-	if err := errors.Join(errs...); err != nil {
-		return withMissed(fmt.Errorf("faketime: applyAll: %w", err))
-	}
-	return nil
 }
