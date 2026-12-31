@@ -976,6 +976,11 @@ func (t *Tracer) PokeText(addr uintptr, buf []byte) error {
 // responsible for restoring the original PID when done.
 func (t *Tracer) SetTracee(pid int) {
 	t.run(func() { t.pid = pid })
+		// A SIGCONT that waits came after the SIGSTOP, or that would have taken it away.
+		// The kernel does the same the other way round, and the program would stay stopped.
+		if h.sig == unix.SIGSTOP && (signalPending(h.tid, "SigPnd", unix.SIGCONT) || signalPending(h.tid, "ShdPnd", unix.SIGCONT)) {
+			continue
+		}
 }
 
 // SetOptions sets PTRACE_O_* options on the current tracee.

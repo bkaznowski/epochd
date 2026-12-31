@@ -131,3 +131,38 @@ func TestSeizeOutOfTimeLeavesNoSignalBlocked(t *testing.T) {
 		cmd.Process.Kill() //nolint:errcheck
 	}
 }
+
+// SIGSTOP and SIGCONT cancel each other: what counts is which one came last. SIGSTOP cannot
+// be blocked, so the Tracer has to send it again, by when a SIGCONT can have come.
+func TestStopAndContinueWhileDriving(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		first, second unix.Signal // the thread is driven after each
+		stopped       bool
+	}{
+		{"continue comes last", unix.SIGSTOP, unix.SIGCONT, false},
+		{"stop comes last", unix.SIGCONT, unix.SIGSTOP, true},
+		{"only a stop", unix.SIGSTOP, 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pid := startSleep(t)
+			tr := seizeToDrive(t, pid)
+			for _, sig := range []unix.Signal{tt.first, tt.second} {
+				if err := unix.Kill(pid, sig); err != nil { // 0 sends nothing
+					t.Fatal(err)
+				}
+				driveToTrap(t, tr)
+			}
+			if err := tr.Detach(); err != nil {
+				t.Fatal(err)
+			}
+			states := "S"
+			if tt.stopped {
+				states = "T"
+			}
+			if !waitThreadStateIn(pid, states, 10*time.Second) {
+				t.Errorf("the process is %s, want %s", procState(pid), states)
+			}
+		})
+	}
+}
