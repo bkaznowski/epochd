@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -110,9 +112,9 @@ type timeshift struct {
 	ending bool
 
 	// lost holds, by pod and container, the injections whose outcome is unknown
-	// because the agent's reply never came. They are undone when the timeshift ends,
-	// unless the pod watcher has injected the container since. Not stored: after a
-	// restart the watcher looks at every pod again.
+	// because the agent's reply never came. reconcile tries them again, and what is
+	// left is undone when the timeshift ends. Not stored: after a restart the pod
+	// watcher looks at every pod again.
 	lost map[string]containerHandle
 
 	// resetFailures counts sweeps (or deletes) that could not reset every
@@ -242,6 +244,7 @@ type controller struct {
 	met         *metrics
 	log         *slog.Logger
 	recorder    record.EventRecorder // nil = no events posted
+	pods        cache.Store          // the pod watcher's; set by startPodWatcher
 }
 
 func newController(k8s kubernetes.Interface, agents AgentPool, st *store, logger *slog.Logger) *controller {
@@ -447,16 +450,19 @@ const undoTimeout = 5 * time.Second
 
 // undoLost puts containers whose injection got no reply on the real clock, in case
 // the agent did inject them. There is no handle to reset, so it injects "now", which
-// takes over any hook that is there, and removes that. Best effort: all it can do
-// about a container it does not reach is to say so in the log.
-func (c *controller) undoLost(ctx context.Context, lost []containerHandle) {
+// takes over any hook that is there, and removes that. Best effort: a container it does
+// not reach is logged, and returned. The caller must have claimed the containers, or this
+// could undo the work of whoever injects one in the meantime.
+func (c *controller) undoLost(ctx context.Context, lost []containerHandle) (left []containerHandle) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), undoTimeout)
 	defer cancel()
+	failed := make([]bool, len(lost))
 	c.parallel(len(lost), func(i int) {
 		h := lost[i]
 		hid, err := c.agents.Inject(ctx, h.nodeIP, h.containerID, time.Now(), false)
 		if err != nil {
 			if !isAgentNotFound(err) {
+				failed[i] = true
 				c.log.Warn("the agent did not answer an injection and cannot be reached to undo it; the container may be on a fake clock",
 					"pod", h.pod, "container", h.container, "err", err)
 			}
@@ -464,6 +470,12 @@ func (c *controller) undoLost(ctx context.Context, lost []containerHandle) {
 		}
 		c.discard(ctx, containerHandle{nodeIP: h.nodeIP, agentHandle: hid})
 	})
+	for i, h := range lost {
+		if failed[i] {
+			left = append(left, h)
+		}
+	}
+	return left
 }
 
 // injectFailedError is returned by createTimeshift when every injection failed.
@@ -825,16 +837,30 @@ func (c *controller) end(ctx context.Context, s *timeshift) (before *timeshift, 
 	s.ending = true
 	before = s.clone()
 	var lost []containerHandle
-	for _, h := range s.lost {
+	for key, h := range s.lost {
+		if c.ownedByOtherLocked(s, h) {
+			delete(s.lost, key) // that timeshift's injection replaced this one
+			continue
+		}
+		claim := containerKey(s.namespace, h.pod, h.container)
+		if c.reserved[claim] {
+			continue // the request that has it is about to replace it
+		}
+		c.reserved[claim] = true
 		lost = append(lost, h)
 	}
-	s.lost = nil
 	c.mu.Unlock()
 
 	failed = c.releaseHandles(ctx, before.namespace, before.handles)
-	c.undoLost(ctx, lost)
+	left := c.undoLost(ctx, lost)
 
 	c.mu.Lock()
+	for _, h := range lost {
+		delete(c.reserved, containerKey(s.namespace, h.pod, h.container))
+		if !slices.Contains(left, h) {
+			delete(s.lost, h.pod+"/"+h.container)
+		}
+	}
 	if len(failed) == 0 {
 		delete(c.timeshifts, s.id)
 		c.met.timeshiftsActive.Dec()
@@ -845,6 +871,22 @@ func (c *controller) end(ctx context.Context, s *timeshift) (before *timeshift, 
 	c.mu.Unlock()
 	c.persist(ctx)
 	return before, failed
+}
+
+// ownedByOtherLocked reports whether a timeshift other than s has a handle for the very
+// container that h is about. c.mu must be held.
+func (c *controller) ownedByOtherLocked(s *timeshift, h containerHandle) bool {
+	for _, other := range c.timeshifts {
+		if other == s || other.namespace != s.namespace {
+			continue
+		}
+		for _, o := range other.handles {
+			if o.pod == h.pod && o.container == h.container && o.containerID == h.containerID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // failedRelease is a container that could not be reset, and why.
@@ -1080,7 +1122,7 @@ func (e *invalidError) Error() string { return e.msg }
 type endingError struct{ timeshift string }
 
 func (e *endingError) Error() string {
-	return fmt.Sprintf("timeshift %s is being removed, but some containers could not be reset to real time yet; delete it again to retry", e.timeshift)
+	return fmt.Sprintf("timeshift %s is being removed, but some containers could not be reset to real time yet; this is tried again regularly, or delete it again to retry now", e.timeshift)
 }
 
 // conflictError is returned by createTimeshift when one or more of the

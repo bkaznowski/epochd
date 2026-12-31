@@ -9,13 +9,10 @@ import (
 	"time"
 )
 
-// activeTimeout bounds how long WithTimeT waits for the containers, which normally
-// have the fake time as soon as the timeshift is created.
-const activeTimeout = time.Minute
-
 // WithTimeT is a test helper version of WithTime. Like it, WithTimeT waits for every
 // targeted container to confirm the fake time before it calls fn. It fails the test
-// where WithTime returns an error.
+// where WithTime returns an error, so also when some of the matching containers could
+// not be put on the fake clock.
 //
 // The timeshift is deleted when the test ends, not when fn returns, so that parallel
 // subtests started by fn still run on the fake clock. Use t.Run to fake the time for
@@ -51,7 +48,7 @@ func WithTimeT(
 		t.Fatal("sdk: WithTimeT requires a positive ttl")
 	}
 
-	ts, err := c.Create(context.Background(), CreateOptions{
+	ts, err := c.Create(t.Context(), CreateOptions{
 		Name: nameForTest(t.Name()), Namespace: ns, LabelSelector: labelSelector, Time: target, TTL: ttl,
 	})
 	if err != nil {
@@ -59,17 +56,12 @@ func WithTimeT(
 	}
 
 	t.Cleanup(func() {
-		if err := c.DeleteTimeshift(context.Background(), ts.ID); err != nil && !IsNotFound(err) {
+		if err := c.cleanup(context.Background(), ts.ID); err != nil && !IsNotFound(err) {
 			t.Errorf("sdk: WithTimeT cleanup delete %s: %v", ts.ID, err)
 		}
 	})
 
-	for _, w := range ts.Warnings {
-		t.Logf("sdk: WithTimeT: a container is not on the fake clock: %s", w)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), activeTimeout)
-	defer cancel()
-	if err := c.WaitForActive(ctx, ts.ID); err != nil {
+	if err := c.confirm(t.Context(), ts); err != nil {
 		t.Fatalf("sdk: WithTimeT: %v", err)
 	}
 

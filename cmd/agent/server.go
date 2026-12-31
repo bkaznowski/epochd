@@ -89,7 +89,8 @@ func (e *handleEntry) resetNow() error {
 	if e.resetFn != nil {
 		return e.resetFn()
 	}
-	return e.apply(time.Now(), false, nil, nil)
+	_, err := e.applyAll(time.Now(), false, nil, nil)
+	return err
 }
 
 // outcome of applying a change to one process.
@@ -113,19 +114,24 @@ func classify(err error) outcome {
 	}
 }
 
-// apply sets every process of the handle to target (frozen or advancing).
+// apply is applyAll for a change that is good enough if some process took it: it
+// returns an error only if none did.
+func (e *handleEntry) apply(target time.Time, freeze bool, reinject func(pid int) (hook, error), log *slog.Logger) error {
+	ok, err := e.applyAll(target, freeze, reinject, log)
+	if ok > 0 {
+		return nil
+	}
+	return err
+}
+
+// applyAll sets every process of the handle to target (frozen or advancing).
 // Processes that have exited are dropped. A process that has exec'd, so no
 // longer carries the hooks, is hooked afresh through reinject when one is given,
 // and dropped otherwise: it reads the real clock.
-// It returns an error only if no process took the change, and errGone if no
-// process is left at all. The caller holds e.mu.
-func (e *handleEntry) apply(target time.Time, freeze bool, reinject func(pid int) (hook, error), log *slog.Logger) error {
-	if len(e.procs) == 0 {
-		return errGone
-	}
+// It returns how many processes took the change, and the first error of those that
+// are alive and did not, or errGone if no process is left at all. The caller holds e.mu.
+func (e *handleEntry) applyAll(target time.Time, freeze bool, reinject func(pid int) (hook, error), log *slog.Logger) (ok int, firstErr error) {
 	kept := e.procs[:0:0]
-	var ok, bad int
-	var firstErr error
 	for _, h := range e.procs {
 		err := set(h, target, freeze)
 		if errors.Is(err, inject.ErrHooksLost) && reinject != nil {
@@ -144,7 +150,6 @@ func (e *handleEntry) apply(target time.Time, freeze bool, reinject func(pid int
 		case gone:
 			// nothing left to set: forget it
 		default:
-			bad++
 			kept = append(kept, h)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("pid %d: %w", h.Pid(), err)
@@ -155,13 +160,10 @@ func (e *handleEntry) apply(target time.Time, freeze bool, reinject func(pid int
 		}
 	}
 	e.procs = kept
-	switch {
-	case len(e.procs) == 0:
-		return errGone
-	case ok == 0 && bad > 0:
-		return firstErr
+	if len(e.procs) == 0 {
+		return 0, errGone
 	}
-	return nil
+	return ok, firstErr
 }
 
 func set(h hook, target time.Time, freeze bool) error {
@@ -445,7 +447,8 @@ func (s *server) SetTime(ctx context.Context, req *agentpb.SetTimeRequest) (*age
 	return &agentpb.SetTimeResponse{}, nil
 }
 
-// Reset snaps the target processes back to the real clock.
+// Reset snaps the target processes back to the real clock. It fails if any of them
+// stays on the fake one, so that the caller tries again.
 func (s *server) Reset(ctx context.Context, req *agentpb.ResetRequest) (*agentpb.ResetResponse, error) {
 	if req.HandleId == "" {
 		return nil, status.Error(codes.InvalidArgument, "handle_id is required")
@@ -459,10 +462,14 @@ func (s *server) Reset(ctx context.Context, req *agentpb.ResetRequest) (*agentpb
 	now := time.Now()
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if err := entry.apply(now, false, s.reinjector(entry.containerID, now, false), s.log); err != nil {
+	// Also if this fails part of the way: until it is tried again, sync must not put
+	// anything on the fake clock.
+	entry.lastTarget, entry.appliedAt, entry.frozen, entry.onReal = now, now, false, true
+	// A process that exec'd reads the real clock already. Hooking it again would gain
+	// nothing, and would fail the reset if it cannot be hooked.
+	if _, err := entry.applyAll(now, false, nil, s.log); err != nil {
 		return nil, s.applyError(req.HandleId, "Reset", err)
 	}
-	entry.lastTarget, entry.appliedAt, entry.frozen, entry.onReal = now, now, false, true
 
 	s.log.Info("reset", "handle", req.HandleId[:8], "pids", pidList(entry.procs))
 	return &agentpb.ResetResponse{}, nil
