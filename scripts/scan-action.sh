@@ -58,6 +58,11 @@ for date in ${SCAN_AT:-}; do flags+=("--at=$date"); done
 # A YAML block ends with a newline. More lines than one would be ignored, so refuse them.
 command=${SCAN_COMMAND%"${SCAN_COMMAND##*[![:space:]]}"}
 [[ "$command" != *$'\n'* ]] || error "the command input must be one line. To run several commands, use a script"
+# So would be what comes after the first of several commands on one line. Look for that
+# outside of quotes and $(...), and not at the & of a redirection such as 2>&1.
+code=$(sed -E "s/\\\\.|'[^']*'|\"([^\"\\\\]|\\\\.)*\"/_/g; s/\\$\([^()]*\)|\`[^\`]*\`//g; s/(^|[[:space:]])#.*//; s/[<>]&|&>//g; s/[;[:space:]]+\$//" <<<"$command")
+[[ "$code" != *[\&\;]* && "$code" != *"||"* ]] ||
+  error "the command input must be one command, as only the first would be scanned. To run several, use a script, or sh -c '...'"
 fail=${SCAN_FAIL:-true}
 unset "${!SCAN_@}" # the command does not need them
 mkdir "$tmp/github"

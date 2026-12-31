@@ -21,13 +21,17 @@ import (
 // test binaries fail. See scanNote.
 const scanStateEnv = "EPOCHD_SCAN_STATE"
 
+// scanGoFlagsEnv tells them the user's own GOFLAGS, if set. In place of that they get the
+// scan's, which make go start them.
+const scanGoFlagsEnv = "EPOCHD_SCAN_GOFLAGS"
+
 // scanNote is how one run of a test binary, in a scan of go test, talks to the scan. It
 // goes through files in the directory that scanStateEnv names:
 //
 //	only      the package directories to test; the others are skipped
 //	skip      those to skip, if there is no only
 //	tests     tests to leave out: a directory, a tab, and their names with | in between
-//	record    exists if the output is wanted
+//	record    exists if the output is wanted, and holds "marks" if with marks; see withMarks
 //	failed-N  the directory of a package that failed; N is a process id
 //	passed-N  the same for one that passed
 //	output-N  what the binary printed, if record exists
@@ -37,6 +41,8 @@ type scanNote struct {
 	skip   bool     // the scan is not interested in this package
 	tests  string   // the tests to leave out
 	output *os.File // where the binary's output goes, if it is recorded
+	marks  bool     // with marks
+	asked  string   // what the user has set the binary's -test.v to, if with marks
 }
 
 // newScanNote is called by run before it starts its command, in the package's directory.
@@ -49,6 +55,14 @@ func newScanNote() (*scanNote, error) {
 		return n, nil
 	}
 	os.Unsetenv(scanStateEnv) //nolint:errcheck // the command may run epochd too
+	// It may run go as well. With the scan's GOFLAGS, that go would start one more run, which
+	// cannot fake a clock in here, as the programs in here are traced already.
+	if own, ok := os.LookupEnv(scanGoFlagsEnv); ok {
+		os.Setenv("GOFLAGS", own)   //nolint:errcheck // it was set before
+		os.Unsetenv(scanGoFlagsEnv) //nolint:errcheck
+	} else {
+		os.Unsetenv("GOFLAGS") //nolint:errcheck
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return nil, err
@@ -71,7 +85,8 @@ func newScanNote() (*scanNote, error) {
 			n.tests = names
 		}
 	}
-	if _, ok := lines("record"); ok {
+	if record, ok := lines("record"); ok {
+		n.marks = record[0] == "marks"
 		if n.output, err = os.Create(n.file("output")); err != nil {
 			return nil, err
 		}
@@ -81,9 +96,13 @@ func newScanNote() (*scanNote, error) {
 
 func (n *scanNote) file(kind string) string { return filepath.Join(n.state, kind+"-"+n.pid) }
 
-// args adds the tests to leave out to the command line of a test binary.
+// args changes the command line of a test binary for the scan.
 func (n *scanNote) args(args []string) []string {
 	isTest := slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-test.") })
+	n.marks = n.marks && isTest && canMark(args[0])
+	if n.marks {
+		args, n.asked = withMarks(args)
+	}
 	if n.tests == "" || !isTest {
 		return args
 	}
@@ -105,7 +124,12 @@ func (n *scanNote) done(passed bool) {
 		return
 	}
 	if n.output != nil {
-		if _, err := n.output.Seek(0, io.SeekStart); err == nil {
+		if _, err := n.output.Seek(0, io.SeekStart); err != nil {
+			fmt.Fprintln(stderr, "epochd: cannot show the output:", err)
+		} else if n.marks && n.asked != "test2json" {
+			b, _ := io.ReadAll(n.output)
+			io.WriteString(os.Stdout, readableOutput(string(b), n.asked == "true")) //nolint:errcheck
+		} else {
 			io.Copy(os.Stdout, n.output) //nolint:errcheck
 		}
 		n.output.Close() //nolint:errcheck
@@ -133,8 +157,8 @@ func (s *scanner) setOnly(dirs []string) error {
 			return err
 		}
 	}
-	if s.record {
-		if err := os.WriteFile(filepath.Join(s.state, "record"), nil, 0o600); err != nil {
+	if s.record != "" {
+		if err := os.WriteFile(filepath.Join(s.state, "record"), []byte(s.record), 0o600); err != nil {
 			return err
 		}
 	}
@@ -160,35 +184,67 @@ func (s *scanner) noted(result string) []string {
 	return slices.Compact(dirs)
 }
 
-// runAt runs the command at t, only for the packages in dirs if there are any, and
-// returns the packages that failed. Those are unknown, and nil, if the command is not
-// the go tool or failed for another reason than a test.
-func (s *scanner) runAt(ctx context.Context, t time.Time, dirs []string) (ok bool, failed []string, output string, err error) {
+// runAt runs the command at t, only for the packages in dirs if there are any.
+func (s *scanner) runAt(ctx context.Context, t time.Time, dirs []string) (r scanRun, err error) {
 	if err := s.setOnly(dirs); err != nil {
-		return false, nil, "", err
+		return r, err
 	}
-	ok, output, err = s.try(ctx, s.commandAt(ctx, t))
-	if !ok {
-		failed = s.noted("failed")
-		// If go already failed today, say because a package does not build, its exit
-		// status tells nothing. What counts is that every test expected to pass did.
-		if want := s.passing; len(failed) == 0 && len(want) > 0 {
-			if len(dirs) > 0 {
-				want = dirs
+	began := time.Now()
+	r.ok, r.output, err = s.try(ctx, s.commandAt(ctx, t))
+	r.took, r.only = time.Since(began), dirs
+	if err != nil {
+		return r, err
+	}
+	r.passed = s.noted("passed")
+	if !r.ok {
+		failed := s.noted("failed")
+		if len(failed) == 0 {
+			// If go already failed today, say because a package does not build, its exit
+			// status tells nothing. What counts is that every test expected to pass did.
+			want := dirs
+			if len(want) == 0 {
+				want = s.passing
 			}
-			passed := s.noted("passed")
-			ok = !slices.ContainsFunc(want, func(d string) bool { return !slices.Contains(passed, d) })
+			for _, d := range want {
+				if !slices.Contains(r.passed, d) {
+					failed = append(failed, d)
+				}
+			}
+			r.ok = len(want) > 0 && len(failed) == 0
+		}
+		if len(failed) == 0 && !r.ok {
+			r.failed = []scanFailed{{}}
+		}
+		outputs := s.outputs()
+		r.outputs = map[string]testOutput{}
+		for d, o := range outputs {
+			r.outputs[d] = readOutput(o)
+		}
+		for _, d := range failed {
+			tests := failedIn(outputs, []string{d})
+			if len(tests) == 0 {
+				tests = []scanFailed{{dir: d, why: crashIn(outputs[d])}}
+			}
+			r.failed = append(r.failed, tests...)
 		}
 	}
-	return ok, failed, output, err
+	for _, b := range s.bombs {
+		if r.works(b) {
+			s.worked = append(s.worked, scanPass{t, []scanFailed{b}})
+		}
+	}
+	return r, nil
+}
+
+// recordAt is runAt with the names of the tests that fail, and of those that work.
+func (s *scanner) recordAt(ctx context.Context, t time.Time, dirs []string) (scanRun, error) {
+	s.record = "marks"
+	defer func() { s.record = "" }()
+	return s.runAt(ctx, t, dirs)
 }
 
 // unbuilt matches the lines in which go test reports a package it could not test.
 var unbuilt = regexp.MustCompile(`(?m)^FAIL\t(\S+) \[(?:build|setup) failed\]$`)
-
-// failedTest matches the line for a failed test, though not for a subtest. The first
-// character is how the testing package marks its own lines for go test -json.
-var failedTest = regexp.MustCompile(`(?m)^\x16?--- FAIL: ([^\s/]+) \(`)
 
 // maxLeaveOutRounds bounds how often leaveOut runs a package to find what fails in it.
 const maxLeaveOutRounds = 5
@@ -198,28 +254,26 @@ const maxLeaveOutRounds = 5
 // help. It reports whether anything is left to scan.
 func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) (bool, error) {
 	passing := s.noted("passed")
+	someFailed := len(failed) > 0
 	s.tests = map[string][]string{}
 	// Run what failed again until it passes, each time without the tests that failed the
 	// time before. One that failed by chance the first time is kept that way. It takes
 	// more than one round if a test ends the whole binary.
 	for round := 0; round < maxLeaveOutRounds && len(failed) > 0 && !s.quick; round++ {
-		s.record = true
-		_, _, _, err := s.runAt(ctx, time.Now(), failed)
-		s.record = false
+		r, err := s.recordAt(ctx, time.Now(), failed)
 		if err != nil {
 			return false, err
 		}
-		passed := s.noted("passed")
 		outputs := s.outputs()
 		var again []string
 		progress := false
 		for _, d := range failed {
 			switch {
-			case !slices.Contains(passed, d):
+			case !slices.Contains(r.passed, d):
 				again = append(again, d)
-				for _, m := range failedTest.FindAllStringSubmatch(outputs[d], -1) {
-					if !slices.Contains(s.tests[d], m[1]) {
-						s.tests[d] = append(s.tests[d], m[1])
+				for _, t := range failedIn(outputs, []string{d}) {
+					if !slices.Contains(s.tests[d], t.name) {
+						s.tests[d] = append(s.tests[d], t.name)
 						progress = true
 					}
 				}
@@ -262,8 +316,16 @@ func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) 
 		s.leftOut = append(s.leftOut, scanLeftOut{m[1], "", "does not build"})
 		whole++
 	}
-	if len(names) == 0 {
+	if len(names) == 0 && someFailed {
 		fmt.Fprintln(s.out, "works, but not every time")
+		return true, nil
+	}
+	if len(names) == 0 {
+		// Every test that ran passed, and nothing that go printed says what did not run.
+		fmt.Fprintln(s.out, "fails, though every test that ran passed. Only those are scanned.")
+		s.show(output)
+		s.left = "part of the command"
+		s.leftOut = append(s.leftOut, scanLeftOut{"", "", "the command fails today, though every test that ran passed"})
 		return true, nil
 	}
 	var left []string
@@ -281,7 +343,8 @@ func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) 
 	return true, nil
 }
 
-// outputs returns what the test binaries of the last run printed, by package directory.
+// outputs returns what the test binaries of the last run printed, by package directory. That
+// is more than one for a package if gotestsum runs failed tests again.
 func (s *scanner) outputs() map[string]string {
 	out := map[string]string{}
 	files, _ := filepath.Glob(filepath.Join(s.state, "output-*"))
@@ -294,7 +357,7 @@ func (s *scanner) outputs() map[string]string {
 			}
 		}
 		if b, err := os.ReadFile(f); err == nil {
-			out[string(dir)] = string(b)
+			out[string(dir)] += string(b)
 		}
 	}
 	return out
@@ -316,50 +379,107 @@ func count(n int, what string) string {
 	return strconv.Itoa(n) + " " + what + "s"
 }
 
-// confirm runs a command that failed at t again, at t and at today's date. The date is
-// only to blame if it fails there and works here. It returns the packages this holds
-// for, nil if they are unknown.
-func (s *scanner) confirm(ctx context.Context, t time.Time, dirs []string) (confirmed bool, bad []string, tests []scanFailed, err error) {
-	s.record = true // for the names of the tests
-	ok, bad, _, err := s.runAt(ctx, t, dirs)
-	s.record = false
-	if err != nil || ok {
-		return false, nil, nil, err
+const (
+	// sureFailures is how often a test has to fail at a date, if it could also be another
+	// one that is to blame.
+	sureFailures = 3
+	// maxConfirmRuns bounds how often confirm runs the command at that date.
+	maxConfirmRuns = 5
+)
+
+// confirm returns the failures at t that are due to the date. r is a run there in which
+// something failed. The date is to blame for a test that keeps failing there and works today.
+//
+// Each test is judged on its own, as one that fails by chance can be in the same package as
+// one that fails because of the date. searching says that the command is not known to fail at
+// t for certain, and that tests in s.flaky are not worth a look.
+func (s *scanner) confirm(ctx context.Context, t time.Time, r scanRun, searching bool) (bad []scanFailed, err error) {
+	var suspects, works []scanFailed
+	failures := map[scanFailed]int{} // without the reason
+	for run := 1; ; run++ {
+		for _, f := range r.failed {
+			if searching && hasTest(s.flaky, f) {
+				continue
+			}
+			if !hasTest(suspects, f) {
+				suspects = append(suspects, f)
+			}
+			failures[scanFailed{dir: f.dir, name: f.name}]++
+		}
+		for _, f := range suspects {
+			if r.works(f) && !hasTest(works, f) {
+				works = append(works, f)
+			}
+		}
+		bad = withoutTests(suspects, works)
+		inDir := map[string]int{}
+		for _, f := range bad {
+			inDir[f.dir]++
+		}
+		var unsure []scanFailed
+		for _, f := range bad {
+			// The package has failed there before. If only one test can be the cause, that
+			// makes two failures.
+			alone := !searching && inDir[f.dir] == 1 && !r.cutShort(f.dir)
+			if !alone && failures[scanFailed{dir: f.dir, name: f.name}] < sureFailures {
+				unsure = append(unsure, f)
+			}
+		}
+		if len(unsure) == 0 || run == maxConfirmRuns {
+			break
+		}
+		if r, err = s.recordAt(ctx, t, dirsOf(unsure)); err != nil {
+			return nil, err
+		}
 	}
-	tests = failedIn(s.outputs(), bad)
-	ok, today, _, err := s.runAt(ctx, time.Now(), bad)
-	if err != nil {
-		return false, nil, nil, err
+	s.addFlaky(works)
+	if len(bad) == 0 {
+		return nil, nil
 	}
-	if ok {
-		return true, bad, tests, nil
+	if r, err = s.recordAt(ctx, time.Now(), dirsOf(bad)); err != nil {
+		return nil, err
 	}
-	if len(today) == 0 {
-		return false, nil, nil, nil
-	}
-	bad = slices.DeleteFunc(bad, func(d string) bool { return slices.Contains(today, d) })
-	tests = slices.DeleteFunc(tests, func(t scanFailed) bool { return slices.Contains(today, t.dir) })
-	return len(bad) > 0, bad, tests, nil
+	// One that did not get its turn worked when the scan began.
+	s.addFlaky(r.failed)
+	bad = withoutTests(bad, r.failed)
+	s.flaky = withoutTests(s.flaky, bad)
+	s.bombs = append(s.bombs, withoutTests(bad, s.bombs)...)
+	return bad, nil
 }
 
-// scanFailure is a date the command fails at, and the packages to blame, if known.
+// addFlaky notes tests that failed, but not because of the date. One that is known to fail
+// because of it can do so by chance as well, and stays a time bomb.
+func (s *scanner) addFlaky(tests []scanFailed) {
+	s.flaky = append(s.flaky, withoutTests(tests, slices.Concat(s.flaky, s.bombs))...)
+}
+
+// scanFailure is a date the command fails at, and the tests to blame.
 type scanFailure struct {
 	date  scanDate
-	dirs  []string
-	tests []scanFailed // if known
+	fails time.Time // that date, or the day after if the command was still running then
+	tests []scanFailed
 }
 
-// without returns f without the packages in dirs, and their tests.
+// failsAt returns when a run that started at t and took so long failed, to the day. Its
+// clock may have started later, but that it fails by the end of the run is always true.
+func failsAt(t time.Time, took time.Duration) time.Time {
+	if end := t.Add(took); end.Format(time.DateOnly) != t.Format(time.DateOnly) {
+		return end
+	}
+	return t
+}
+
+// without returns f without the packages in dirs.
 func (f scanFailure) without(dirs []string) scanFailure {
-	f.dirs = slices.DeleteFunc(slices.Clone(f.dirs), func(d string) bool { return slices.Contains(dirs, d) })
 	f.tests = slices.DeleteFunc(slices.Clone(f.tests), func(t scanFailed) bool { return slices.Contains(dirs, t.dir) })
 	return f
 }
 
-// scanPass is a time the command works at: all of it, or only the packages in dirs.
+// scanPass is a time at which tests work: all of the command, or only those given. One
+// without a name stands for its whole package.
 type scanPass struct {
-	at   time.Time
-	dirs []string
+	at    time.Time
+	tests []scanFailed
 }
 
 // covers reports whether the packages in all include those in dirs. None means unknown,
@@ -374,18 +494,60 @@ func covers(all, dirs []string) bool {
 // scanStart is when a failure starts: the last time found to work, and the first to fail.
 type scanStart struct {
 	works, fails time.Time
-	worksAgain   bool // a day later
-	dirs         []string
-	tests        []scanFailed // that fail on the first day, if known
+	worksAgain   bool         // a day later
+	tests        []scanFailed // that fail on the first day
 }
 
 var errUnsteady = errors.New("the command does not give the same result twice at the same date")
 
-// findStart looks for the day on which the command starts to fail, between works and
-// fails, by halving the days in between.
+// maxJudgeRuns bounds how often badAt runs the command to see how each test does.
+const maxJudgeRuns = 3
+
+// badAt returns the time bombs that fail at t, in the packages of tests, and the run that
+// shows it. A failure that is not known yet is confirmed first, as it may be chance.
+func (s *scanner) badAt(ctx context.Context, t time.Time, tests []scanFailed) (bad []scanFailed, r scanRun, err error) {
+	for range maxJudgeRuns {
+		if r, err = s.recordAt(ctx, t, dirsOf(tests)); err != nil || r.ok {
+			return nil, r, err
+		}
+		bad = slices.DeleteFunc(slices.Clone(r.failed), func(f scanFailed) bool { return !hasTest(s.bombs, f) })
+		if len(bad) == 0 && len(withoutTests(r.failed, s.flaky)) > 0 {
+			if bad, err = s.confirm(ctx, t, r, true); err != nil {
+				return nil, r, err
+			}
+		}
+		// Those that failed by chance may have kept the others from running.
+		if len(bad) > 0 || !slices.ContainsFunc(tests, func(t scanFailed) bool { return !r.works(t) || r.cutShort(t.dir) }) {
+			return bad, r, nil
+		}
+	}
+	return nil, r, errUnsteady
+}
+
+// findStart looks for the day on which one of the tests starts to fail, between works, when
+// all work, and fails, when all fail.
 //
-// If it changes its mind several times in between, this finds one of the changes.
-func (s *scanner) findStart(ctx context.Context, works, fails time.Time, dirs []string) (scanStart, error) {
+// A test found to work and to fail at the same date has misled the search, so it starts
+// again without that one.
+func (s *scanner) findStart(ctx context.Context, works, fails time.Time, tests []scanFailed) (scanStart, error) {
+	for {
+		tests = withoutTests(tests, s.flaky)
+		if len(tests) == 0 {
+			return scanStart{}, errUnsteady
+		}
+		found, wrong, err := s.tryFindStart(ctx, works, fails, tests)
+		if err != nil || len(wrong) == 0 {
+			return found, err
+		}
+		s.bombs = withoutTests(s.bombs, wrong)
+		s.addFlaky(wrong)
+	}
+}
+
+// tryFindStart does so by halving the days in between. wrong are the tests that misled it.
+//
+// If a test changes its mind several times in between, this finds one of the changes.
+func (s *scanner) tryFindStart(ctx context.Context, works, fails time.Time, tests []scanFailed) (found scanStart, wrong []scanFailed, err error) {
 	day := func(k int) time.Time { return fails.AddDate(0, 0, -k) }
 	// It fails on day(bad), and works on day(good), or at works if that is good == n.
 	bad, n := 0, 1
@@ -399,47 +561,86 @@ func (s *scanner) findStart(ctx context.Context, works, fails time.Time, dirs []
 		}
 		return day(k)
 	}
+	failing := tests // on day(bad)
 	for good-bad > 1 {
 		mid := bad + (good-bad)/2
-		ok, _, _, err := s.runAt(ctx, day(mid), dirs)
+		f, _, err := s.badAt(ctx, day(mid), tests)
 		if err != nil {
-			return scanStart{}, err
+			return found, nil, err
 		}
-		if ok {
+		if len(f) == 0 {
 			good = mid
 		} else {
-			bad = mid
+			bad, failing = mid, f
 		}
 	}
-	found := scanStart{works: at(good), fails: at(bad), dirs: dirs}
+	found = scanStart{works: at(good), fails: at(bad)}
 
 	// One wrong answer on the way leads to a wrong day, so check the result.
-	for _, c := range []struct {
-		at   time.Time
-		want bool
-	}{{found.works, true}, {found.fails, false}} {
-		s.record = !c.want // for the names of the tests
-		ok, failed, _, err := s.runAt(ctx, c.at, dirs)
-		s.record = false
-		if err != nil {
-			return scanStart{}, err
+	if wrong, _, err = s.badAt(ctx, found.works, tests); err != nil || len(wrong) > 0 {
+		return found, wrong, err
+	}
+	again, r, err := s.badAt(ctx, found.fails, tests)
+	if err != nil {
+		return found, nil, err
+	}
+	both := func(a, b []scanFailed) []scanFailed { return withoutTests(a, withoutTests(a, b)) }
+	if found.tests = both(again, failing); len(found.tests) == 0 {
+		if len(again) == 0 {
+			return found, failing, nil
 		}
-		if ok != c.want {
-			return scanStart{}, errUnsteady
+		// They are other tests than before. That is a contradiction if those of before work
+		// now, but not if it is chance which one ends the binary first.
+		if worked := slices.DeleteFunc(slices.Clone(failing), func(t scanFailed) bool { return !r.works(t) }); len(worked) > 0 {
+			return found, worked, nil
 		}
-		if !ok && len(failed) > 0 {
-			found.dirs = failed // the others start later
-			found.tests = failedIn(s.outputs(), failed)
+		found.tests = again
+	}
+	// Those that are not in found.tests start later.
+
+	// A run just before midnight may have failed because of the next day.
+	if !failsAt(found.fails, r.took).Equal(found.fails) {
+		y, m, d := found.fails.Date()
+		noon := time.Date(y, m, d, 12, 0, 0, 0, found.fails.Location())
+		var before []scanFailed
+		if noon.After(found.works) {
+			if before, _, err = s.badAt(ctx, noon, tests); err != nil {
+				return found, nil, err
+			}
+		} else {
+			noon = found.works
+		}
+		if len(before) == 0 {
+			next := time.Date(y, m, d+1, 12, 0, 0, 0, found.fails.Location())
+			after, _, err := s.badAt(ctx, next, tests)
+			if err != nil {
+				return found, nil, err
+			}
+			if same := both(after, found.tests); len(same) > 0 {
+				found.works, found.fails, found.tests = noon, next, same
+			}
 		}
 	}
-	var err error
-	found.worksAgain, _, _, err = s.runAt(ctx, found.fails.AddDate(0, 0, 1), found.dirs)
-	return found, err
+
+	next, _, err := s.badAt(ctx, found.fails.AddDate(0, 0, 1), found.tests)
+	if errors.Is(err, errUnsteady) {
+		return found, nil, nil // the day is right all the same
+	}
+	found.worksAgain = len(next) == 0
+	return found, nil, err
 }
 
-// findStarts finds out when each failure starts, and prints it. It returns how many
-// start by s.limit. One whose start is not found counts, as it may be soon.
-func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes []scanPass) (near int, err error) {
+// finding returns what is common to all kinds of findings.
+func finding(fails time.Time, tests []scanFailed) scanFinding {
+	f := scanFinding{fails: fails, dirs: dirsOf(tests)}
+	if len(f.dirs) > 0 {
+		f.tests = tests
+	}
+	return f
+}
+
+// findStarts finds out when each failure starts, and prints it.
+func (s *scanner) findStarts(ctx context.Context, failures []scanFailure) error {
 	slices.SortStableFunc(failures, func(a, b scanFailure) int { return a.date.Time.Compare(b.date.Time) })
 	failures = slices.Clone(failures) // it grows below, which must not change the caller's
 	fmt.Fprintf(s.out, "\nLooking for the day it starts to fail:\n")
@@ -448,60 +649,65 @@ func (s *scanner) findStarts(ctx context.Context, failures []scanFailure, passes
 	for i := 0; i < len(failures); i++ {
 		f := failures[i]
 		fmt.Fprintf(s.out, "  %-15s ", f.date.Name) // first, as the rest takes a while
-		f, since := unexplained(f, found, passes)
-		if len(since) > 0 && len(f.dirs) == 0 {
+		f, since := unexplained(f, found, s.passes)
+		if len(since) > 0 && len(dirsOf(f.tests)) == 0 {
 			fmt.Fprintf(s.out, "still fails since %s\n", strings.Join(since, " and "))
 			continue
 		}
-		works := lastPass(passes, f)
+		works := lastPass(s.passes, f)
 		if works.IsZero() {
 			fmt.Fprintf(s.out, "it is in the past, so there is no earlier day to compare with\n")
-			near++
-			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, tests: f.tests, note: "with no earlier day to compare with"})
+			past := finding(f.fails, f.tests)
+			past.note = "with no earlier day to compare with"
+			s.findings = append(s.findings, past)
 			continue
 		}
-		start, err := s.findStart(ctx, works, f.date.Time, f.dirs)
+		start, err := s.findStart(ctx, works, f.date.Time, f.tests)
 		if errors.Is(err, errUnsteady) {
 			fmt.Fprintf(s.out, "not found: %v\n", err)
-			near++
-			s.findings = append(s.findings, scanFinding{fails: f.date.Time, dirs: f.dirs, tests: f.tests, note: "or earlier: the result changes from run to run"})
+			unsteady := finding(f.fails, f.tests)
+			unsteady.note = "or earlier: the result changes from run to run"
+			s.findings = append(s.findings, unsteady)
 			continue
 		}
 		if err != nil {
 			fmt.Fprintln(s.out)
-			return near, err
+			return err
 		}
 		found = append(found, start)
-		passes = append(passes, scanPass{start.works, start.dirs})
+		dirs := dirsOf(start.tests)
+		var whole []scanFailed
+		for _, d := range dirs {
+			whole = append(whole, scanFailed{dir: d})
+		}
+		s.passes = append(s.passes, scanPass{start.works, whole})
 		const layout = "2006-01-02 15:04"
 		more := ""
 		if start.worksAgain {
-			passes = append(passes, scanPass{start.fails.AddDate(0, 0, 1), start.dirs})
+			s.passes = append(s.passes, scanPass{start.fails.AddDate(0, 0, 1), whole})
 			more = ", and works again a day later"
 		}
 		if s.late(start.fails) {
 			more += " (later than --within)"
-		} else {
-			near++
 		}
-		s.findings = append(s.findings, scanFinding{
-			fails: start.fails, works: start.works, once: start.worksAgain, late: s.late(start.fails), dirs: start.dirs, tests: start.tests,
-		})
+		first := finding(start.fails, start.tests)
+		first.works, first.once, first.late = start.works, start.worksAgain, s.late(start.fails)
+		s.findings = append(s.findings, first)
 		fmt.Fprintf(s.out, "works at %s, fails at %s%s\n", start.works.Format(layout), start.fails.Format(layout), more)
-		for _, d := range start.dirs {
+		for _, d := range dirs {
 			fmt.Fprintf(s.out, "  %-15s   in %s\n", "", relative(d))
 		}
-		if later := f.without(start.dirs); len(later.dirs) > 0 {
+		if later := f.without(dirs); len(dirsOf(later.tests)) > 0 {
 			failures = slices.Insert(failures, i+1, later)
 		}
 	}
-	return near, nil
+	return nil
 }
 
 // lastPass returns the last time before f at which its packages work, or zero.
 func lastPass(passes []scanPass, f scanFailure) (works time.Time) {
 	for _, p := range passes {
-		if covers(p.dirs, f.dirs) && p.at.Before(f.date.Time) && p.at.After(works) {
+		if covers(dirsOf(p.tests), dirsOf(f.tests)) && p.at.Before(f.date.Time) && p.at.After(works) {
 			works = p.at
 		}
 	}
@@ -514,20 +720,21 @@ func lastPass(passes []scanPass, f scanFailure) (works time.Time) {
 func unexplained(f scanFailure, found []scanStart, passes []scanPass) (rest scanFailure, since []string) {
 	// One at a time, as they may have started to fail on different days. If they are not
 	// known, this goes round once, for all that the command runs.
-	each := [][]string{nil}
-	if len(f.dirs) > 0 {
-		each = slices.Collect(slices.Chunk(f.dirs, 1))
+	each := []string{""}
+	if dirs := dirsOf(f.tests); len(dirs) > 0 {
+		each = dirs
 	}
 	rest = f
-	for _, dirs := range each {
-		works := lastPass(passes, scanFailure{date: f.date, dirs: dirs})
+	for _, dir := range each {
+		in := []scanFailed{{dir: dir}}
+		works := lastPass(passes, scanFailure{date: f.date, tests: in})
 		k := slices.IndexFunc(found, func(e scanStart) bool {
-			return !e.worksAgain && !e.fails.Before(works) && !e.fails.After(f.date.Time) && covers(e.dirs, dirs)
+			return !e.worksAgain && !e.fails.Before(works) && !e.fails.After(f.date.Time) && covers(dirsOf(e.tests), dirsOf(in))
 		})
 		if k < 0 {
 			continue
 		}
-		rest = rest.without(dirs)
+		rest = rest.without([]string{dir})
 		if day := found[k].fails.Format("2 January 2006"); !slices.Contains(since, day) {
 			since = append(since, day)
 		}
