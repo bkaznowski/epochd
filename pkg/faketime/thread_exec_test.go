@@ -212,11 +212,10 @@ func TestClockChangeLeavesExitsToTheTracker(t *testing.T) {
 	eventually(t, "the tracker to drop the child", func() bool { return ct.handleOf(child) == nil })
 }
 
-// The thread that calls exec takes over the id of the main thread. A look at the threads
-// that falls in that moment must not find that they have all ended.
-func TestLiveThreadDuringAnExec(t *testing.T) {
-	needTool(t, "sleep")
-	bin := buildC(t, "threadexec", `
+// buildThreadExec builds a program that runs sleep in its place, from a thread that is not
+// the main one, after 2 milliseconds.
+func buildThreadExec(t *testing.T) string {
+	return buildC(t, "threadexec", `
 #include <pthread.h>
 #include <unistd.h>
 static void *other(void *arg) {
@@ -230,6 +229,13 @@ int main(void) {
     for (;;) pause();
 }
 `, "-pthread")
+}
+
+// The thread that calls exec takes over the id of the main thread. A look at the threads
+// that falls in that moment must not find that they have all ended.
+func TestLiveThreadDuringAnExec(t *testing.T) {
+	needTool(t, "sleep")
+	bin := buildThreadExec(t)
 	execs := 0
 	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); execs++ {
 		cmd := exec.Command(bin)
@@ -244,6 +250,32 @@ int main(void) {
 		cmd.Wait()         //nolint:errcheck
 		if ended {
 			t.Fatalf("after %d execs, a running program was taken for one that has ended", execs)
+		}
+	}
+}
+
+// If only the main thread is followed, no event will tell that the program has gone, so a
+// change of the clock decides by itself. At that moment /proc can lack the process.
+func TestClockChangeDuringAnExecWithMainThreadTracking(t *testing.T) {
+	needTool(t, "sleep")
+	bin := buildThreadExec(t)
+	execs := 0
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); execs++ {
+		s := NewSession(in2030, WithMainThreadTracking())
+		cmd := exec.Command(bin)
+		if err := s.Start(cmd); err != nil {
+			t.Fatal(err)
+		}
+		pid := cmd.Process.Pid
+		for began := time.Now(); processName(pid) != "sleep" && time.Since(began) < 10*time.Second; {
+			s.SetTime(in2030) //nolint:errcheck // what counts is that the program stays
+		}
+		n := len(s.PIDs())
+		syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
+		s.Close()                          //nolint:errcheck
+		cmd.Wait()                         //nolint:errcheck
+		if n != 1 {
+			t.Fatalf("after %d execs, the session dropped a running program", execs)
 		}
 	}
 }

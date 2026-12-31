@@ -301,7 +301,7 @@ func processRunning(pid int) bool {
 		return false
 	}
 	main, ok := readTask("/proc/" + strconv.Itoa(pid) + "/stat")
-	return ok && (!main.zombie || liveThread(pid) != 0)
+	return ok && !main.zombie || liveThread(pid) != 0
 }
 
 // maxThreads bounds the searches that start over whenever a thread has ended.
@@ -315,18 +315,20 @@ const maxThreads = 10000
 // thread, so it can be missed under both. So nothing is concluded from a list in which a
 // thread is missing: the search starts over. The list can also be complete and still
 // mislead, if the thread took over the id after the main thread was looked at. The next
-// look then finds it, so it takes two of them to say that no thread is left.
+// look then finds it, so it takes two of them to say that no thread is left. And in between
+// the files of the process can be missing, while kill still finds it.
 func liveThread(pid int) int {
 	dir := "/proc/" + strconv.Itoa(pid)
 	allEnded := 0 // how many looks in a row have found that
 	for range maxThreads {
 		main, ok := readTask(dir + "/stat")
-		if !ok {
-			return 0
-		}
 		tasks, err := os.ReadDir(dir + "/task")
-		if err != nil {
-			return 0
+		if !ok || err != nil {
+			if syscall.Kill(pid, 0) == syscall.ESRCH { //nolint:errorlint // it is never wrapped
+				return 0
+			}
+			allEnded = 0
+			continue
 		}
 		complete := main.threads > 0 && len(tasks) >= main.threads
 		for _, entry := range tasks {
