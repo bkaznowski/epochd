@@ -90,7 +90,7 @@ func TestAdviceWithoutTheCapability(t *testing.T) {
 		status Status
 		advice string
 	}{
-		0:    {Warn, "as another user"},
+		0:    {Warn, "add CAP_SYS_PTRACE"},
 		1000: {Info, "attaching to another process"},
 	} {
 		geteuid = func() int { return uid }
@@ -101,6 +101,9 @@ func TestAdviceWithoutTheCapability(t *testing.T) {
 		}
 		if !strings.Contains(r.String(), want.advice) {
 			t.Errorf("uid %d: the printed report does not say %q:\n%s", uid, want.advice, r)
+		}
+		if !strings.Contains(r.String(), "as the same user") {
+			t.Errorf("uid %d: the printed report does not say whose processes can be traced:\n%s", uid, r)
 		}
 	}
 }
