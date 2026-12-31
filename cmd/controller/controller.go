@@ -249,6 +249,7 @@ type controller struct {
 	log         *slog.Logger
 	recorder    record.EventRecorder // nil = no events posted
 	pods        cache.Store          // the pod watcher's; set by startPodWatcher
+	podQueue    *podQueue            // the same
 }
 
 func newController(k8s kubernetes.Interface, agents AgentPool, st *store, logger *slog.Logger) *controller {
@@ -393,11 +394,30 @@ type injectTask struct {
 	status corev1.ContainerStatus
 }
 
+// containerStatuses returns the state of each container of pod that runs as long as the pod
+// does. That includes its sidecars, which Kubernetes lists among the init containers. The
+// other init containers are left out: they end before the pod starts.
+func containerStatuses(pod *corev1.Pod) []corev1.ContainerStatus {
+	sidecar := make(map[string]bool)
+	for _, ic := range pod.Spec.InitContainers {
+		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			sidecar[ic.Name] = true
+		}
+	}
+	all := slices.Clone(pod.Status.ContainerStatuses)
+	for _, cs := range pod.Status.InitContainerStatuses {
+		if sidecar[cs.Name] {
+			all = append(all, cs)
+		}
+	}
+	return all
+}
+
 // runningContainers lists the running containers of the pods, in order.
 func runningContainers(pods []corev1.Pod) []injectTask {
 	var out []injectTask
 	for i := range pods {
-		for _, cs := range pods[i].Status.ContainerStatuses {
+		for _, cs := range containerStatuses(&pods[i]) {
 			if cs.State.Running == nil || cs.ContainerID == "" {
 				continue
 			}
@@ -512,7 +532,8 @@ func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel str
 	defer release()
 
 	clk := newClock(target, freeze)
-	handles, lost, warnings := c.injectContainers(ctx, runningContainers(pods.Items), clk)
+	tasks := runningContainers(pods.Items)
+	handles, lost, warnings := c.injectContainers(ctx, tasks, clk)
 	if err := ctx.Err(); err != nil {
 		// The caller gave up part-way. Nothing records these injections, so undo them.
 		undoCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -555,6 +576,8 @@ func (c *controller) createTimeshift(ctx context.Context, name, ns, labelSel str
 
 	c.met.timeshiftsActive.Inc()
 	c.persist(ctx)
+	release() // or the pod watcher would leave them alone
+	c.queueLatecomers(s, tasks)
 
 	ttlStr := "none"
 	if ttl > 0 {
@@ -988,7 +1011,7 @@ func (c *controller) gone(ctx context.Context, ns string, h containerHandle) boo
 	if err != nil {
 		return k8serrors.IsNotFound(err)
 	}
-	for _, cs := range pod.Status.ContainerStatuses {
+	for _, cs := range containerStatuses(pod) {
 		if cs.Name == h.container {
 			return cs.ContainerID != h.containerID || cs.State.Running == nil
 		}
@@ -1234,14 +1257,14 @@ func (c *controller) reserve(name, ns string, pods []corev1.Pod) (func(), error)
 	for _, k := range keys {
 		c.reserved[k] = true
 	}
-	return func() {
+	return sync.OnceFunc(func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		delete(c.reservedNames, name)
 		for _, k := range keys {
 			delete(c.reserved, k)
 		}
-	}, nil
+	}), nil
 }
 
 // isAgentNotFound reports whether err (possibly wrapped) is a gRPC NOT_FOUND status,

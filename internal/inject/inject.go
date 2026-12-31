@@ -711,6 +711,9 @@ func reuseTrampoline(pid int, info *vdso.VDSOInfo, page uintptr, sec, nsec int64
 // still hooked?" and the way to get a Handle that can Uninstall.
 func Adopt(pid int) (*Handle, error) {
 	info, err := vdso.Locate(pid)
+	if errors.Is(err, vdso.Err32Bit) {
+		return nil, ErrNotInjected
+	}
 	if err != nil {
 		return nil, fmt.Errorf("inject: vdso.Locate: %w", err)
 	}

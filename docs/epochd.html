@@ -136,6 +136,7 @@ if err := client.WaitForActive(ctx, ts.ID); err != nil {
 <li>One controller replica. Its state is kept in a ConfigMap, so it survives restarts.</li>
 <li>If an agent restarts, its containers can go back to real time for a short while. The controller checks every 30 seconds (<code>--sweep-interval</code>) and puts them back on their fake clock.</li>
 <li>If a delete cannot reset every container, for example because a node is down, it fails and the timeshift stays. The controller keeps trying, and removes it once every container is on real time.</li>
+<li>Sidecars (init containers with <code>restartPolicy: Always</code>) get the fake time like any other container. Init containers that run once keep the real time.</li>
 <li>Two timeshifts cannot target the same container. The second is refused with <code>409 Conflict</code>.</li>
 <li>Processes started after a timeshift is applied are picked up within about a second, so very short-lived programs can read real time. See <a href="how-it-works.html#children">new processes</a>.</li>
 <li>There is no Helm chart.</li>

@@ -172,3 +172,45 @@ func TestOnlyTheNewestReleaseBecomesLatest(t *testing.T) {
 		t.Errorf("the step passed although no tag was listed (outputs %q)", output)
 	}
 }
+
+// People are told that they can verify the downloads, so each has to be signed, and before
+// anything is published: a release must not stop half-way because signing failed.
+func TestReleaseSignsWhatItPublishes(t *testing.T) {
+	b, err := os.ReadFile("../.github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Jobs map[string]struct {
+			Permissions map[string]string
+			Steps       []struct {
+				Name, Run, Uses string
+				With            map[string]any
+			}
+		}
+	}
+	if err := yaml.Unmarshal(b, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	job := workflow.Jobs["release"]
+	for _, p := range []string{"id-token", "attestations"} {
+		if job.Permissions[p] != "write" {
+			t.Errorf("the release job has no %s: write, which signing needs", p)
+		}
+	}
+	var signed string
+	for _, step := range job.Steps {
+		switch {
+		case strings.HasPrefix(step.Uses, "actions/attest@"):
+			signed, _ = step.With["subject-path"].(string)
+		case step.Name == "Publish tags and commit" && signed == "":
+			t.Error("the downloads are not signed before the tags are published")
+		case strings.Contains(step.Run, "gh release upload"):
+			for _, file := range []string{"/install.yaml", "/dist/*.tar.gz"} {
+				if !strings.Contains(step.Run, file) || !strings.Contains(signed, file) {
+					t.Errorf("%s has to be both signed and uploaded", file)
+				}
+			}
+		}
+	}
+}

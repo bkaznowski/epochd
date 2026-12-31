@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,6 +27,9 @@ type VDSOInfo struct {
 	GettimeofdayAddr uintptr
 	TimeAddr         uintptr // zero on arm64, whose vDSO has no time()
 }
+
+// Err32Bit is returned (wrapped) for a 32-bit program. The hooks are 64-bit code.
+var Err32Bit = errors.New("this is a 32-bit program, and only 64-bit ones are supported")
 
 // Locate finds the vDSO mapping in the given process and resolves the absolute
 // addresses of clock_gettime, gettimeofday, and time. The caller must already
@@ -52,6 +56,9 @@ func parseVDSO(data []byte, start, end uintptr) (*VDSOInfo, error) {
 		return nil, fmt.Errorf("vdso: parsing ELF: %w", err)
 	}
 	defer ef.Close()
+	if ef.Class != elf.ELFCLASS64 {
+		return nil, fmt.Errorf("vdso: %w", Err32Bit)
+	}
 
 	syms, err := ef.DynamicSymbols()
 	if err != nil {

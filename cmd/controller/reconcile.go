@@ -150,7 +150,7 @@ func (c *controller) isRunning(ns string, h containerHandle) bool {
 	if !ok {
 		return false
 	}
-	for _, cs := range pod.Status.ContainerStatuses {
+	for _, cs := range containerStatuses(pod) {
 		if cs.Name == h.container {
 			return cs.ContainerID == h.containerID && cs.State.Running != nil
 		}

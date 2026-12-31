@@ -274,6 +274,7 @@ func TestSessionPreloadIgnoresTracking(t *testing.T) {
 
 func TestSessionPreloadRefusesGoBinary(t *testing.T) {
 	s := NewSession(time.Now(), WithMode(ModePreload))
+	t.Cleanup(func() { s.Close() }) //nolint:errcheck // it removes the library's temporary directory
 	err := s.Start(exec.Command(os.Args[0]))
 	if !errors.Is(err, ErrNotInterposable) {
 		t.Errorf("Start = %v, want an error wrapping ErrNotInterposable", err)

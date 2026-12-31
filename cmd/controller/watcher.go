@@ -94,7 +94,7 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 		DeleteFunc: enqueue,
 	})
 
-	c.pods = podInformer.GetStore()
+	c.pods, c.podQueue = podInformer.GetStore(), queue
 	factory.Start(ctx.Done())
 	cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced)
 
@@ -125,6 +125,30 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 		<-ctx.Done()
 		queue.close()
 	}()
+}
+
+// queueLatecomers has the watcher look at the pods of s, which has just been registered,
+// that have a running container which is not in tried. It started while the others were
+// being injected, when no timeshift wanted it, and may cause no other event for minutes.
+func (c *controller) queueLatecomers(s *timeshift, tried []injectTask) {
+	if c.podQueue == nil {
+		return
+	}
+	known := make(map[string]bool, len(tried))
+	for _, t := range tried {
+		known[t.status.ContainerID] = true
+	}
+	for _, obj := range c.pods.List() {
+		pod, ok := obj.(*corev1.Pod)
+		if !ok || !s.matches(pod) {
+			continue
+		}
+		if slices.ContainsFunc(containerStatuses(pod), func(cs corev1.ContainerStatus) bool {
+			return cs.State.Running != nil && !known[cs.ContainerID]
+		}) {
+			c.podQueue.add(pod.Namespace + "/" + pod.Name)
+		}
+	}
 }
 
 // processPodKey reconciles one pod against the current state of the cluster:
@@ -238,7 +262,7 @@ func (c *controller) adoptPod(ctx context.Context, s *timeshift, pod *corev1.Pod
 	// injected, as a create does, so that no container ends up in two timeshifts.
 	var tasks []injectTask
 	var claimed []string
-	for _, cs := range pod.Status.ContainerStatuses {
+	for _, cs := range containerStatuses(pod) {
 		if cs.State.Running == nil || cs.ContainerID == "" || known[cs.ContainerID] {
 			continue
 		}
@@ -364,7 +388,7 @@ func allContainersHandled(handles []containerHandle, pod *corev1.Pod) bool {
 			known[h.containerID] = true
 		}
 	}
-	for _, cs := range pod.Status.ContainerStatuses {
+	for _, cs := range containerStatuses(pod) {
 		if cs.State.Running != nil && !known[cs.ContainerID] {
 			return false
 		}

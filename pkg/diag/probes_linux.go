@@ -261,6 +261,7 @@ func probeVDSO(r *Report, date string, timeout time.Duration) {
 	cmd := exec.Command(date, "+%s")
 	cmd.Stdout = &out
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
+	preload.ScrubEnv(cmd) // as for any program in this mode: this one can be on a preload clock itself
 	if _, err := inject.InjectAtTimeFollowChild(cmd, want); err != nil {
 		if cmd.Process != nil {
 			cmd.Process.Kill() //nolint:errcheck // best effort cleanup of a probe

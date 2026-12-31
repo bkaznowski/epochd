@@ -499,9 +499,15 @@ func runWatchLoop(
 		tr.Close() // release the tracer's pinned goroutine and OS thread
 	}()
 
+	// Rings when something has stopped. It is used only while a process is paused, as this
+	// loop cannot sleep in WaitAny then.
+	chld := make(chan os.Signal, 1)
+	defer signal.Stop(chld)
+
 	for {
 		wait := tr.WaitAny
 		if tr.HasPaused() {
+			signal.Notify(chld, syscall.SIGCHLD) // before looking, so that nothing is missed
 			tr.ContinuePaused()
 			wait = tr.WaitAnyNonBlocking
 		}
@@ -513,7 +519,10 @@ func runWatchLoop(
 			return 0, false, fmt.Errorf("wait: %w", werr)
 		}
 		if tid == 0 {
-			time.Sleep(procmem.PauseInterval)
+			select {
+			case <-chld:
+			case <-time.After(procmem.PauseInterval):
+			}
 			continue
 		}
 

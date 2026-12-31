@@ -16,6 +16,8 @@ name: Release
 #
 #   epochd_linux_ARCH.tar.gz, SHA256SUMS
 #                        attached to the vX.Y.Z release: the command line tool
+#                        These and install.yaml are signed: GitHub keeps a record that
+#                        this workflow made them, which `gh attestation verify` checks
 #   epochd-cli:vX.Y.Z
 #                        an image of those same binaries; also :latest
 #
@@ -69,6 +71,8 @@ jobs:
       contents: write # push the tags and the follow-up commit, create releases
       packages: write # add the version tag to the container images
       actions: read   # read the CI results for this commit
+      id-token: write     # sign the downloads: prove to Sigstore that this is this workflow
+      attestations: write # and store the signatures
     outputs:
       latest: ${{ steps.publish.outputs.latest }}
     steps:
@@ -243,6 +247,16 @@ jobs:
           [[ "$reported" == "epochd $VERSION "* ]] || { echo "::error::the binary does not report $VERSION"; exit 1; }
           docker buildx build --platform linux/amd64,linux/arm64 \
             --file Dockerfile.cli "$RUNNER_TEMP/dist/image"
+
+      # Before anything is published, so that a failure here leaves nothing half-released.
+      # A signature for files that are never published does no harm.
+      - name: Sign the downloads
+        if: ${{ !inputs.dry_run }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/install.yaml
 
       # main only accepts pull requests (a repository ruleset), and the one thing that must
       # push to it directly is this workflow: the bump commit and both tags. The Actions bot
