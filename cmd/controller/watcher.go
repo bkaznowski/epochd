@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -293,11 +295,10 @@ func (c *controller) handlePodDeleted(ctx context.Context, ns, name string) {
 		if s.namespace != ns {
 			continue
 		}
-		for _, h := range s.handles {
-			if h.pod == name {
-				affected = append(affected, s)
-				break
-			}
+		ofPod := func(h containerHandle) bool { return h.pod == name }
+		lost := slices.Collect(maps.Values(s.lost))
+		if slices.ContainsFunc(s.handles, ofPod) || slices.ContainsFunc(lost, ofPod) {
+			affected = append(affected, s)
 		}
 	}
 	c.mu.RUnlock()
@@ -317,6 +318,7 @@ func (c *controller) handlePodDeleted(ctx context.Context, ns, name string) {
 			if len(gone) > 0 {
 				s.handles = kept
 			}
+			maps.DeleteFunc(s.lost, func(_ string, h containerHandle) bool { return h.pod == name })
 		}
 		c.mu.Unlock()
 		s.op.Unlock()
