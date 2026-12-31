@@ -27,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 )
 
@@ -111,9 +112,9 @@ type timeshift struct {
 	ending bool
 
 	// lost holds, by pod and container, the injections whose outcome is unknown
-	// because the agent's reply never came. They are undone when the timeshift ends,
-	// unless the container has been injected since. Not stored: after a restart the
-	// pod watcher looks at every pod again.
+	// because the agent's reply never came. reconcile tries them again, and what is
+	// left is undone when the timeshift ends. Not stored: after a restart the pod
+	// watcher looks at every pod again.
 	lost map[string]containerHandle
 
 	// resetFailures counts sweeps (or deletes) that could not reset every
@@ -243,6 +244,7 @@ type controller struct {
 	met         *metrics
 	log         *slog.Logger
 	recorder    record.EventRecorder // nil = no events posted
+	pods        cache.Store          // the pod watcher's; set by startPodWatcher
 }
 
 func newController(k8s kubernetes.Interface, agents AgentPool, st *store, logger *slog.Logger) *controller {
@@ -1120,7 +1122,7 @@ func (e *invalidError) Error() string { return e.msg }
 type endingError struct{ timeshift string }
 
 func (e *endingError) Error() string {
-	return fmt.Sprintf("timeshift %s is being removed, but some containers could not be reset to real time yet; delete it again to retry", e.timeshift)
+	return fmt.Sprintf("timeshift %s is being removed, but some containers could not be reset to real time yet; this is tried again regularly, or delete it again to retry now", e.timeshift)
 }
 
 // conflictError is returned by createTimeshift when one or more of the

@@ -94,6 +94,7 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 		DeleteFunc: enqueue,
 	})
 
+	c.pods = podInformer.GetStore()
 	factory.Start(ctx.Done())
 	cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced)
 
@@ -116,7 +117,7 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 				}
 				// Once begun a pod is finished, even if the controller is told to stop:
 				// a call cut short may leave a container on a clock nobody recorded.
-				c.processPodKey(context.WithoutCancel(ctx), podInformer.GetStore(), key)
+				c.processPodKey(context.WithoutCancel(ctx), c.pods, key)
 			}
 		})
 	}
