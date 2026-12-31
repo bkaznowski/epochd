@@ -84,8 +84,8 @@ type Clock struct {
 	setAt   time.Time // when that was; the clock runs on from there
 	moves   int
 	members map[*Test]struct{}
-	err     error  // from SetTime; the services may disagree about the time after it
-	stalled string // the last stall warning written to standard error
+	err     error               // from SetTime; the services may disagree about the time after it
+	warned  map[string]struct{} // the stall warnings so far
 }
 
 // Option changes how a Clock behaves.
@@ -104,7 +104,7 @@ func WithStallWarning(d time.Duration) Option { return func(c *Clock) { c.stall 
 // New shares the clock of session, which starts from the time it has now. From then on, move
 // it only through the Clock. A frozen session starts to run.
 func New(session Session, opts ...Option) (*Clock, error) {
-	c := &Clock{session: session, slack: defaultSlack, stall: defaultStall, members: map[*Test]struct{}{}}
+	c := &Clock{session: session, slack: defaultSlack, stall: defaultStall, members: map[*Test]struct{}{}, warned: map[string]struct{}{}}
 	for _, o := range opts {
 		o(c)
 	}
@@ -297,10 +297,14 @@ func (t *Test) wait(target func(now time.Time) time.Time, dated bool) error {
 	t.back = now.Sub(t.want) > c.slack
 	c.mu.Unlock()
 	for {
-		err := t.waitForClock()
-		if err != nil || turns == nil || t.working {
-			t.takeTurn()
+		if err := t.waitForClock(); err != nil {
+			// The test fails, but it does not end before its subtests, which may need the
+			// clock and a turn.
+			t.Leave()
 			return err
+		}
+		if turns == nil || t.working {
+			return nil
 		}
 		t.takeTurn()
 		// The clock ran on while this test queued for its turn.
@@ -332,12 +336,11 @@ func (t *Test) waitForClock() error {
 		case <-wake:
 			waiting = false
 		case <-timer.C:
-			if name := c.pausedBy(t); name != "" && t.stopWaiting() {
-				return fmt.Errorf("%s has not started, and will not until this test ends: use Parallel in this test too, or do not move the clock in it", name)
+			if why := c.pausedBy(t); why != "" && t.stopWaiting() {
+				return errors.New(why)
 			}
-			if busy := c.busy(); busy != "" {
-				t.tb.Logf("sharedclock: waited %s for %s, still running or paused", c.stall, busy)
-				c.logStall(t, busy)
+			if busy := c.busy(); len(busy) > 0 {
+				t.warn(t.describe(busy, ", still running or paused"))
 			}
 		}
 	}
@@ -347,7 +350,7 @@ func (t *Test) waitForClock() error {
 }
 
 // stopWaiting reports whether the test was still waiting. Then it holds the clock, until it
-// ends or asks for a time again.
+// leaves or asks for a time again.
 func (t *Test) stopWaiting() bool {
 	t.c.mu.Lock()
 	defer t.c.mu.Unlock()
@@ -356,31 +359,48 @@ func (t *Test) stopWaiting() bool {
 	return was
 }
 
-// busy returns the names of the tests that the clock is waiting for.
-func (c *Clock) busy() string {
+// busy returns the tests that the clock is waiting for.
+func (c *Clock) busy() (tests []*Test) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	var names []string
 	for t := range c.members {
 		if t.wake == nil {
-			names = append(names, t.tb.Name())
+			tests = append(tests, t)
 		}
 	}
-	slices.Sort(names)
-	return strings.Join(names, ", ")
+	return tests
 }
 
-// logStall writes the warning to standard error too, because go test does not show the log
-// of a test that is still waiting when the run times out. With -v it has shown it already.
-// It does so once for all the tests that wait for the same ones.
-func (c *Clock) logStall(t *Test, busy string) {
+// describe names the tests that t waits for, and what they are doing. If t is a subtest of
+// one, that is probably why. It is not certain, as something else may still call Leave.
+func (t *Test) describe(others []*Test, doing string) string {
+	slices.SortFunc(others, func(a, b *Test) int { return strings.Compare(a.tb.Name(), b.tb.Name()) })
+	var names []string
+	hint := ""
+	for _, other := range others {
+		names = append(names, other.tb.Name())
+		if other.isAround(t) {
+			hint = fmt.Sprintf("; %s should call Leave before its subtests use the clock", other.tb.Name())
+		}
+	}
+	return strings.Join(names, ", ") + doing + hint
+}
+
+// warn logs what the test has been waiting for. It writes that to standard error too, because
+// go test does not show the log of a test that is still waiting when the run times out. With
+// -v it has shown it already. It does so once for all the tests that wait for the same.
+func (t *Test) warn(what string) {
+	c := t.c
+	t.tb.Logf("sharedclock: waited %s for %s", c.stall, what)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if testing.Verbose() || busy == c.stalled {
+	if _, ok := c.warned[what]; ok {
 		return
 	}
-	c.stalled = busy
-	fmt.Fprintf(os.Stderr, "sharedclock: %s waited %s for %s, still running or paused\n", t.tb.Name(), c.stall, busy)
+	c.warned[what] = struct{}{}
+	if !testing.Verbose() {
+		fmt.Fprintf(os.Stderr, "sharedclock: %s waited %s for %s\n", t.tb.Name(), c.stall, what)
+	}
 }
 
 // Leave stops the clock waiting for this test, which no longer counts as one of those at
