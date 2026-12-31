@@ -989,6 +989,24 @@ func (s *Session) WaitPID(pid int) (unix.WaitStatus, error) {
 	return cw.ws, cw.err
 }
 
+// ForgetWait releases the cached WaitPID result for an untracked command.
+// Call it after WaitPID returns when the session runs many short-lived commands
+// and no caller needs the result again. Later waits for this pid fail until a
+// new command uses it. Waits already in progress keep their result.
+//
+// It returns false if there is no completed result to forget. Tracked commands
+// keep their status in the tracker, which Prune releases.
+func (s *Session) ForgetWait(pid int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// WaitPID removes the command only after the shared wait has finished.
+	if s.cmds[pid] != nil || s.cmdWaiters[pid] == nil {
+		return false
+	}
+	delete(s.cmdWaiters, pid)
+	return true
+}
+
 // trackerOfLocked returns the tracker of a process the session started or attached to, or
 // nil if it has none. The caller holds mu.
 func (s *Session) trackerOfLocked(pid int) *ChildTracker {

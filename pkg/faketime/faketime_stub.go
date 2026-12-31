@@ -151,6 +151,7 @@ func (s *Session) Freeze(_ time.Time) error               { return errNotSupport
 func (s *Session) Reset() error                           { return errNotSupported }
 func (s *Session) Close() error                           { return nil }
 func (s *Session) Prune() int                             { return 0 }
+func (s *Session) ForgetWait(int) bool                    { return false }
 func (s *Session) IsFrozen() bool                         { return false }
 func (s *Session) EffectiveTime() time.Time               { return time.Time{} }
 
