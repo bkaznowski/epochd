@@ -17,6 +17,7 @@ import (
 
 	"github.com/bkaznowski/epochd/internal/inject"
 	"github.com/bkaznowski/epochd/internal/preload"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 )
 
 func captureStdout(t *testing.T) *bytes.Buffer {
@@ -73,12 +74,7 @@ func TestInjectAndResetAProcess(t *testing.T) {
 		{"reset", func() error { return cmdReset([]string{"--pid", pid}) }, "reset to real time"},
 	} {
 		out := captureStdout(t)
-		if err := c.run(); err != nil {
-			if strings.Contains(err.Error(), "not permitted") || strings.Contains(err.Error(), "permission") {
-				t.Skipf("no permission to ptrace here: %v", err)
-			}
-			t.Fatalf("%s: %v", c.name, err)
-		}
+		ptracetest.Check(t, c.run())
 		if !strings.Contains(out.String(), "pid "+pid) || !strings.Contains(out.String(), c.want) {
 			t.Errorf("%s: output %q does not mention the pid and %q", c.name, out.String(), c.want)
 		}
