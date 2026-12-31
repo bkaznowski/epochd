@@ -741,3 +741,26 @@ func TestALostInjectionIsForgottenWithItsPod(t *testing.T) {
 		t.Errorf("after b is deleted: %d lost, %d handles, want 0 and 1", len(reg.lost), len(reg.handles))
 	}
 }
+
+// ---------------------------------------------------------------------------
+
+func TestAPodDeletedWhileTheControllerWasDownIsDropped(t *testing.T) {
+	first, pool, k8s := newestController(t, podOf("a", "web", "main="+idA), podOf("b", "web", "main="+idB))
+	withStore(first, k8s)
+	s := mustCreate(t, first, "app=web", false)
+	if err := k8s.CoreV1().Pods("default").Delete(t.Context(), "b", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	again := newController(k8s, pool, newStore(k8s, "epochd"), applog.Discard())
+	if err := again.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	again.startPodWatcher(ctx)
+	eventually(t, "dropping the pod that is gone", func() bool {
+		got, err := again.getTimeshift(s.id)
+		return err == nil && slices.Equal(got.appliedTo(), []string{"a/main"})
+	})
+}

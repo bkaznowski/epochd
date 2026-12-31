@@ -97,6 +97,16 @@ func (c *controller) startPodWatcher(ctx context.Context) {
 	factory.Start(ctx.Done())
 	cache.WaitForCacheSync(ctx.Done(), podInformer.HasSynced)
 
+	// A pod deleted while the controller was down causes no event, but a restored
+	// timeshift may still list it.
+	c.mu.RLock()
+	for _, s := range c.timeshifts {
+		for _, h := range s.handles {
+			queue.add(s.namespace + "/" + h.pod)
+		}
+	}
+	c.mu.RUnlock()
+
 	for i := 0; i < podWorkers; i++ {
 		c.background.Go(func() {
 			for {
