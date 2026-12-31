@@ -22,7 +22,7 @@ func TestWriterErrorsSurviveWaitAndStop(t *testing.T) {
 	if !errors.As(downstream, &exit) {
 		t.Fatalf("expected downstream exit error, got %v", downstream)
 	}
-	for _, cause := range []error{fmt.Errorf("output: %w", downstream), fmt.Errorf("output: %w", context.DeadlineExceeded), context.Canceled, context.DeadlineExceeded} {
+	for _, cause := range []error{fmt.Errorf("output: %w", downstream), fmt.Errorf("output: %w", context.DeadlineExceeded), context.Canceled, context.DeadlineExceeded, fmt.Errorf("output: %w", syscall.ECHILD)} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			s := NewSession(in2030, WithMode(ModePreload))
 			defer s.Close() //nolint:errcheck

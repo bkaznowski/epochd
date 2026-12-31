@@ -90,7 +90,7 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 		// The session lets go of a tracked program some time after it has exited. Before
 		// that there is no child left to wait for, and after it the pid is unknown.
 		_, err := s.waitPID(cmd.Process.Pid, true)
-		if errors.Is(err, syscall.ECHILD) || errors.Is(err, errNotInSession) {
+		if errors.Is(err, errNotInSession) {
 			return nil
 		}
 		return err
