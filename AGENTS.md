@@ -121,6 +121,9 @@ hand to make a test pass.
 - For a regression, run the new test before the fix and confirm it fails for the expected
   reason. Then verify it passes with the fix. If you undo the fix to check, keep every other edit
   in the checkout, including those that are not yours.
+- After changing how `pkg/faketime` starts, waits for, stops or lets go of a program, run
+  `TestStopAfterEverything`. It tries those calls in every order, up to four at a time. If you
+  add a way to do one of them, add it there too.
 - Wait for a condition, with a generous limit, rather than sleeping for a fixed time.
 - In a test that attaches to a process, pass the error to `ptracetest.Check`. It tells a missing
   permission from a bug.
@@ -154,6 +157,10 @@ Say, in your reply and in the pull request:
 - The release notes are made from the titles and labels of pull requests. Write the title for
   users, in plain words: what was wrong, or what is new. For example, "Fix `scan --at` running an
   hour off when the clocks change".
+- A bug fix must say how a user would run into the bug, in ordinary use of the public API. If you
+  cannot say that, report the problem instead of fixing it: a fix for a case that nobody
+  hits can break one that people do. A wrong time that nobody is told about, a program left
+  stopped, and a security problem are always worth fixing.
 - Give every pull request one label: `bug`, `enhancement`, `documentation`, `ci` or
   `dependencies`. Use `ignore-for-release` if users would not notice the change, such as one to
   tests only.
