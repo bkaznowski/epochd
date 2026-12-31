@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -40,6 +42,34 @@ func withDoctorHint(err error) error {
 	notExecutable := execFailed(err, syscall.EACCES)
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) && !notExecutable {
 		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here; run epochd doctor to see why)", err)
+	}
+	return err
+}
+
+// explainTraced adds to err, from ptracing pid, that another program traces pid already, if
+// one does. The kernel gives the same EPERM for that as for ptrace not being permitted. The
+// result no longer wraps it, so that withDoctorHint does not blame the machine.
+func explainTraced(pid int, err error) error {
+	if !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	status, _ := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)) // it may have exited
+	for line := range strings.Lines(string(status)) {
+		field, ok := strings.CutPrefix(line, "TracerPid:")
+		if !ok {
+			continue
+		}
+		thread, _ := strconv.Atoi(strings.TrimSpace(field))
+		if thread == 0 {
+			break
+		}
+		tracer := procmem.ThreadGroup(thread)
+		if tracer == os.Getpid() {
+			break
+		}
+		name, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", tracer))
+		return fmt.Errorf("%v\n  (pid %d is already traced by pid %d (%s), and a process can have only one tracer)",
+			err, pid, tracer, strings.TrimSpace(string(name)))
 	}
 	return err
 }

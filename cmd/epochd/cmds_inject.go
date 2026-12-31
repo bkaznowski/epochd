@@ -44,7 +44,7 @@ func cmdInject(args []string) error {
 		h, err = inject.InjectAtTime(*pid, target)
 	}
 	if err != nil {
-		return fmt.Errorf("inject: %v", withDoctorHint(err))
+		return fmt.Errorf("inject: %v", withDoctorHint(explainTraced(*pid, err)))
 	}
 
 	mode := "advancing"
@@ -75,7 +75,7 @@ func cmdReset(args []string) error {
 	}
 	h, err := inject.InjectAtTime(*pid, time.Now())
 	if err != nil {
-		return fmt.Errorf("reset: %v", withDoctorHint(err))
+		return fmt.Errorf("reset: %v", withDoctorHint(explainTraced(*pid, err)))
 	}
 	fmt.Fprintf(stdout, "pid %d: clock reset to real time (state=0x%x)\n", h.PID, h.StateAddr)
 	return nil

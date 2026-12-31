@@ -5,11 +5,13 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -178,5 +180,32 @@ func TestRunDropsAnInheritedPreloadLibrary(t *testing.T) {
 		if b, err := os.ReadFile(out); err != nil || !strings.HasPrefix(string(b), "got ") || strings.Contains(string(b), "epochd") {
 			t.Errorf("%v: the command got the library: %q, %v", flags, b, err)
 		}
+	}
+}
+
+// A second tracer gets the same error as one that is not permitted to trace at all.
+// Looking for what forbids it would lead nowhere.
+func TestInjectSaysWhoTracesTheProcess(t *testing.T) {
+	requireTool(t, "sh")
+	dir := t.TempDir()
+	tracer := exec.Command(buildEpochd(t), "run", "--quiet", "--track", "--time=2030-01-01T00:00:00Z", "--",
+		"sh", "-c", "echo $$ > log; exec sleep 300")
+	tracer.Dir = dir
+	tracer.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	start(t, tracer)
+	pid := awaitLines(t, dir, 1)
+	want := fmt.Sprintf("pid %s is already traced by pid %d (epochd)", pid, tracer.Process.Pid)
+	for name, run := range map[string]func() error{
+		"inject": func() error { return cmdInject([]string{"--pid", pid, "--time=2040-01-01T00:00:00Z"}) },
+		"reset":  func() error { return cmdReset([]string{"--pid", pid}) },
+	} {
+		err := run()
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "doctor") {
+			t.Errorf("%s: %v\nwant it to say %q, and nothing about doctor", name, err, want)
+		}
+	}
+	// With nobody tracing it, it is the machine.
+	if err := explainTraced(os.Getpid(), syscall.EPERM); err != syscall.EPERM {
+		t.Errorf("an untraced process: %v, want the error unchanged", err)
 	}
 }

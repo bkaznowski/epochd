@@ -270,7 +270,7 @@ func (f *containerFake) sync() (faked int, err error) {
 			delete(f.procs, pid)
 			if !exited(pid, err) {
 				f.failures[pid]++
-				errs = append(errs, fmt.Errorf("pid %d: %w", pid, err))
+				errs = append(errs, fmt.Errorf("pid %d: %w", pid, explainTraced(pid, err)))
 			}
 			continue
 		}
@@ -316,7 +316,7 @@ func (f *containerFake) reset() (n int, err error) {
 				}
 			case exited(pid, err):
 			default:
-				errs = append(errs, fmt.Errorf("pid %d: %w", pid, err))
+				errs = append(errs, fmt.Errorf("pid %d: %w", pid, explainTraced(pid, err)))
 			}
 		}
 		if len(errs) > 0 {
