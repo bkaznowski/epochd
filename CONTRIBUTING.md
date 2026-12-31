@@ -11,7 +11,7 @@
 The compiled `trampoline_*.bin` (vDSO mode) and `libepochd_preload_*.so` (preload mode) are
 committed to the repo, so `go build` needs no C toolchain. Docker is only needed to rebuild
 them after editing their C sources (`internal/trampoline/src/build.sh`,
-`internal/preload/lib/build.sh`).
+`internal/preload/lib/build.sh`). Commit the checksum files they write too.
 
 ## Tests
 
