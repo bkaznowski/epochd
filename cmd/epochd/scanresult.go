@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"maps"
@@ -27,10 +28,11 @@ type scanFinding struct {
 	once  bool         // it works again a day later
 	late  bool         // it starts after the limit
 	dirs  []string     // the packages, if known
-	tests []scanFailed // the tests, if known
+	tests []scanFailed // the tests; one without a name if its package failed for another reason
 }
 
-// scanFailed is a test that failed.
+// scanFailed is a test that failed. It has no name if only the package is known, and no
+// package either if the command is not the go tool.
 type scanFailed struct {
 	dir, name string
 	why       string // the first line it logged, or its panic
@@ -55,6 +57,9 @@ var runningTest = regexp.MustCompile(`^=== (?:RUN|NAME|CONT|PAUSE) +(\S*)$`)
 // anyFailed matches the line for a failed test or subtest.
 var anyFailed = regexp.MustCompile(`^(\s*)--- FAIL: (\S+) \(`)
 
+// failedInLine matches the end of one that comes after what a test printed without a newline.
+var failedInLine = regexp.MustCompile(`^\S.*(--- FAIL: \S+ \(\d+\.\d\ds\))$`)
+
 // errorMarks removes the characters with which the testing package marks its own lines, and
 // errors, for go test -json.
 var errorMarks = strings.NewReplacer("\x16", "", "\x0e", "", "\x0f", "")
@@ -70,19 +75,27 @@ func failedIn(outputs map[string]string, dirs []string) []scanFailed {
 		running := map[string][]string{} // what each test or subtest logged before it ended
 		failed := map[string][]string{}  // what is known of each failed test, with its subtests
 		name, ended := "", false         // the test that the next lines are from
-		for _, l := range strings.Split(outputs[d], "\n") {
+		marked := strings.Contains(outputs[d], mark)
+		for _, l := range strings.Split(markedLines(outputs[d]), "\n") {
+			own := !marked || strings.HasPrefix(l, mark) // the testing package's, or it looks so
 			l = errorMarks.Replace(l)
-			if m := runningTest.FindStringSubmatch(l); m != nil {
+			if m := failedInLine.FindStringSubmatch(l); m != nil && !marked {
+				l = m[1]
+			}
+			if m := runningTest.FindStringSubmatch(l); m != nil && own {
+				if m[1] == "" && ended {
+					continue // the panic that ended the test may come yet
+				}
 				name, ended = m[1], false
 				continue
 			}
-			if m := anyFailed.FindStringSubmatch(l); m != nil {
+			if m := anyFailed.FindStringSubmatch(l); m != nil && own {
 				test, _, sub := strings.Cut(m[2], "/")
 				// Otherwise the test has logged the output of another go test.
 				if m[1] == "" || sub && ended && test == name {
 					failed[test] = append(failed[test], running[m[2]]...)
 					delete(running, m[2])
-					if !sub {
+					if !sub && !hasTest(tests, scanFailed{dir: d, name: test}) { // with -count, it can fail twice
 						tests = append(tests, scanFailed{dir: d, name: test})
 					}
 					name, ended = test, true
@@ -212,13 +225,21 @@ func (s *scanner) places(f scanFinding) []string {
 	return out
 }
 
-// testsIn returns the tests of f in the i-th of its places.
+// testsIn returns the tests of f in the i-th of its places. If none is known, that is
+// empty, or has one without a name that says why the package failed.
 func (f scanFinding) testsIn(i int) []scanFailed {
-	var out []scanFailed
+	var out, whole []scanFailed
 	for _, t := range f.tests {
-		if t.dir == f.dirs[i] {
+		switch {
+		case t.dir != f.dirs[i]:
+		case t.name != "":
 			out = append(out, t)
+		case t.why != "":
+			whole = append(whole, t)
 		}
+	}
+	if len(out) == 0 {
+		return whole
 	}
 	return out
 }
@@ -246,7 +267,9 @@ func (s *scanner) printFindings() {
 			fmt.Fprintf(s.out, "    %s\n", p)
 			tests := f.testsIn(i)
 			for _, t := range tests[:min(len(tests), most)] {
-				fmt.Fprintf(s.out, "      %s\n", t.name)
+				if t.name != "" {
+					fmt.Fprintf(s.out, "      %s\n", t.name)
+				}
 				if t.why != "" {
 					fmt.Fprintf(s.out, "        %s\n", t.why)
 				}
@@ -274,7 +297,9 @@ func (s *scanner) writeGitHub(dir string) error {
 				for _, t := range tests {
 					names = append(names, t.name)
 				}
-				who = shortList(names) + " in " + p
+				if names[0] != "" {
+					who = shortList(names) + " in " + p
+				}
 				if len(tests) > 1 {
 					verb = "fail"
 				} else if tests[0].why != "" {
@@ -301,13 +326,14 @@ func code(text string) string {
 func (s *scanner) markdown() string {
 	const most = 100 // rows
 	var b strings.Builder
-	late := 0
-	for _, f := range s.findings {
+	near, late := 0, 0
+	s.eachTest(func(f scanFinding, _ string, _ scanFailed) {
 		if f.late {
 			late++
+		} else {
+			near++
 		}
-	}
-	near := len(s.findings) - late
+	})
 	const layout = "2 January 2006"
 	switch {
 	case near > 0 && late > 0:
@@ -393,30 +419,42 @@ func (s *scanner) markdown() string {
 	return b.String()
 }
 
-// addHidden adds the tests that failed at a date and are in no finding yet. The search goes
-// by package, so of the tests in one, it only finds those that fail first.
+// addHidden adds the tests that failed at a date and are in no finding yet. The search looks
+// for the first failure of a package, so it does not find the day of those that start later.
 func (s *scanner) addHidden(failures []scanFailure) {
 	for _, f := range failures {
-		hidden := map[string][]scanFailed{}
-		for _, t := range f.tests {
-			known := slices.ContainsFunc(s.findings, func(e scanFinding) bool {
-				return slices.ContainsFunc(e.tests, func(o scanFailed) bool { return o.dir == t.dir && o.name == t.name })
-			})
-			if !known {
-				hidden[t.dir] = append(hidden[t.dir], t)
+		hidden := map[scanFailed][]scanFailed{} // by package, and whether late
+		for _, t := range withoutTests(f.tests, s.flaky) {
+			known := slices.ContainsFunc(s.findings, func(e scanFinding) bool { return hasTest(e.tests, t) })
+			first := slices.ContainsFunc(s.findings, func(e scanFinding) bool { return !e.works.IsZero() && slices.Contains(e.dirs, t.dir) })
+			if known || t.name == "" || !first {
+				continue // if the start was not found, the finding for that says so
 			}
+			key := scanFailed{dir: t.dir}
+			if s.startsLate(t, f.date.Time) {
+				key.why = "late"
+			}
+			hidden[key] = append(hidden[key], t)
 		}
-		for _, d := range slices.Sorted(maps.Keys(hidden)) {
-			k := slices.IndexFunc(s.findings, func(e scanFinding) bool { return !e.works.IsZero() && slices.Contains(e.dirs, d) })
-			if k < 0 {
-				continue // the start was not found, and the finding for that says so
-			}
-			s.findings = append(s.findings, scanFinding{
-				fails: f.date.Time, late: s.findings[k].late, dirs: []string{d}, tests: hidden[d],
-				note: "but not the first in its package, so the day is not known",
-			})
+		byName := func(a, b scanFailed) int { return cmp.Or(strings.Compare(a.dir, b.dir), strings.Compare(a.why, b.why)) }
+		for _, k := range slices.SortedFunc(maps.Keys(hidden), byName) {
+			h := finding(f.fails, hidden[k])
+			h.late = k.why != ""
+			h.note = "but not the first in its package, so the day is not known"
+			s.findings = append(s.findings, h)
 		}
 	}
+}
+
+// startsLate reports whether t, which fails at the date by, is known to start only after the
+// limit: it was seen to work there, or its whole package started later.
+func (s *scanner) startsLate(t scanFailed, by time.Time) bool {
+	worked := func(p scanPass) bool { return p.at.Before(by) && s.late(p.at) }
+	return slices.ContainsFunc(s.worked, func(p scanPass) bool { return hasTest(p.tests, t) && worked(p) }) ||
+		slices.ContainsFunc(s.passes, func(p scanPass) bool { return covers(dirsOf(p.tests), []string{t.dir}) && worked(p) }) ||
+		slices.ContainsFunc(s.findings, func(e scanFinding) bool {
+			return e.late && !e.once && !e.works.IsZero() && !e.fails.After(by) && slices.Contains(e.dirs, t.dir)
+		})
 }
 
 // sortFindings puts those first that go off first.

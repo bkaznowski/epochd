@@ -164,7 +164,8 @@ func TestFailedInFindsTheMessage(t *testing.T) {
 		"-json": {"\x16=== RUN   TestOne\n\x16=== RUN   TestOne/good\n    a_test.go:4: fine\n\x16--- PASS: TestOne/good (0.00s)\n" +
 			"\x16=== NAME  TestOne\n\x16=== RUN   TestOne/bad\n\x0f    a_test.go:5: why\x0e\n\x16--- FAIL: TestOne/bad (0.00s)\n" +
 			"\x16=== NAME  TestOne\n\x16" + failed + "\x16=== NAME  \n", "a_test.go:5: why"},
-		"the output of another go test": {failed + "    a_test.go:4: it printed:\n        --- FAIL: TestInner (0.00s)\n            b_test.go:1: inner\n", "a_test.go:4: it printed:"},
+		"-json with a panic in parallel": {"\x16=== RUN   TestOne\n\x16=== PAUSE TestOne\n\x16=== CONT  TestOne\n\x16" + failed + "\x16=== NAME  \npanic: boom [recovered]\n", "panic: boom [recovered]"},
+		"the output of another go test":  {failed + "    a_test.go:4: it printed:\n        --- FAIL: TestInner (0.00s)\n            b_test.go:1: inner\n", "a_test.go:4: it printed:"},
 	} {
 		got := failedIn(map[string]string{"/a": c.output}, []string{"/a"})
 		if want := []scanFailed{{"/a", "TestOne", c.want}}; !slices.Equal(got, want) {
