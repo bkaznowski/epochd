@@ -304,6 +304,10 @@ undo the pause by resuming them. It leaves them stopped until the program is sen
 which it looks for every 20 ms: the kernel does not tell a tracer of it while every thread is
 stopped. `PTRACE_LISTEN` would, but does not work for a program that the tracer started.
 
+When both signals come close together, a stop can be reported after the `SIGCONT` that ended it.
+So epochd also looks at the other threads: a pause stops them all, and if one still runs or
+sleeps, the pause is over and the rest are resumed.
+
 ## Torn reads
 
 **State reads are a seqlock.** A `SetTime` racing with a concurrent `clock_gettime`

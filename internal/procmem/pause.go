@@ -33,6 +33,13 @@ type pauses struct {
 	// continued has an entry for each process since its last SIGCONT, with the threads that
 	// it resumed. The stop of another thread can be reported after the SIGCONT that ended it.
 	continued map[int]map[int]bool
+
+	// resumedOnce has the processes that have gone on after a SIGCONT: see endedPauses.
+	resumedOnce map[int]bool
+
+	// What the last look at the other threads of each paused process saw: see endedPauses.
+	seen     map[int]map[int]threadRun
+	nextLook time.Time
 }
 
 func isStopSignal(sig unix.Signal) bool {
@@ -56,6 +63,7 @@ func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 	case ws.Exited() || ws.Signaled():
 		delete(p.threads, tid)
 		delete(p.continued, tid)
+		delete(p.resumedOnce, tid)
 		return true
 	case ws.Continued():
 		t.continueLocked(ThreadGroup(tid))
@@ -101,6 +109,10 @@ func inGroupStop(tid int) bool {
 // continueLocked resumes the threads of pid that are paused.
 func (t *Tracer) continueLocked(pid int) {
 	p := &t.paused
+	if p.resumedOnce == nil {
+		p.resumedOnce = make(map[int]bool)
+	}
+	p.resumedOnce[pid] = true
 	resumed := p.continued[pid]
 	if resumed == nil {
 		resumed = make(map[int]bool)
@@ -140,11 +152,87 @@ func (t *Tracer) ContinuePaused() {
 				pids = append(pids, pid)
 			}
 		}
-		for _, pid := range pids {
+		for _, pid := range append(pids, t.endedPauses()...) {
 			t.continueLocked(pid)
 		}
 		return nil
 	})
+}
+
+// threadRun is what tells whether a thread runs.
+type threadRun struct {
+	state   byte   // as in /proc/<pid>/stat: R, S, D, T, t or Z
+	cpuTime uint64 // in clock ticks
+}
+
+// endedPauses returns the processes of which threads are left in a group stop although the
+// pause is over.
+//
+// Stops are not reported in the order in which they happen. When SIGSTOP and SIGCONT come
+// close together, a stop can be reported after the SIGCONT that ended it, even twice for one
+// thread, and it looks like that of a new pause. No other SIGCONT would come for it.
+//
+// A pause stops every thread, and wakes those that sleep to do so. So once one thread is in
+// its group stop, another that sleeps, or uses the CPU, shows that there is no pause. A
+// thread that was resumed too early stops again by itself, as the kernel remembers.
+//
+// This is for processes that have had a SIGCONT. In one that was paused when the Tracer
+// attached to it, the main thread runs although the others are paused.
+func (t *Tracer) endedPauses() (ended []int) {
+	p := &t.paused
+	if len(p.threads) == 0 {
+		p.seen = nil
+		return nil
+	}
+	began := time.Now()
+	if began.Before(p.nextLook) {
+		return nil
+	}
+	seen := make(map[int]map[int]threadRun)
+	for _, pid := range p.threads {
+		if seen[pid] != nil || !p.resumedOnce[pid] {
+			continue
+		}
+		seen[pid] = make(map[int]threadRun)
+		tids, _ := listThreads(pid) // it may have gone
+		for _, tid := range tids {
+			if _, held := p.threads[tid]; held {
+				continue
+			}
+			now, ok := readThreadRun(tid)
+			if !ok {
+				continue
+			}
+			seen[pid][tid] = now
+			if before, ok := p.seen[pid][tid]; ok &&
+				(now.state == 'S' && before.state == 'S' || now.cpuTime > before.cpuTime) {
+				ended = append(ended, pid)
+				break
+			}
+		}
+	}
+	p.seen = seen
+	// A program can have thousands of threads.
+	p.nextLook = time.Now().Add(max(PauseInterval, 10*time.Since(began)))
+	return ended
+}
+
+// readThreadRun reads how thread tid is doing. It returns false if the thread has gone, or
+// belongs to the kernel, which has some that work for a process and sleep through a pause.
+func readThreadRun(tid int) (r threadRun, ok bool) {
+	stat, _ := os.ReadFile("/proc/" + strconv.Itoa(tid) + "/stat") // it may have gone
+	// "tid (name) state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime
+	// stime ...", where the name can hold anything.
+	f := strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+1:]))
+	if len(f) < 13 {
+		return r, false
+	}
+	const pfIOWorker, pfUserWorker = 0x10, 0x4000
+	if flags, _ := strconv.ParseUint(f[6], 10, 64); flags&(pfIOWorker|pfUserWorker) != 0 {
+		return r, false
+	}
+	user, _ := strconv.ParseUint(f[11], 10, 64)
+	return threadRun{state: f[0][0], cpuTime: user}, true
 }
 
 // sigcontPending reports whether a SIGCONT waits for the thread or for its process.
