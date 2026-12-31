@@ -4,6 +4,7 @@
 package procmem
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -87,8 +88,9 @@ type Death struct {
 // Tracer was driving a thread, and suppressed so the thread could finish what
 // the Tracer needed. It is re-sent later so the tracee still receives it.
 type heldSignal struct {
-	tid int
-	sig unix.Signal
+	tid  int
+	sig  unix.Signal
+	info childInfo // what came with it; empty if the kernel did not tell
 }
 
 // NewTracer creates a Tracer with its pinned OS thread already running.
@@ -302,8 +304,32 @@ func seizeInterrupt(tid int) error {
 // again. It must not get as far as the signal's handler: that would return to where the
 // thread was, which can be inside the code that the caller is about to rewrite. With the
 // signal blocked, the kernel makes it pending again, and it arrives after the detach.
-func waitInterrupt(tid int, reap bool, deadline time.Time) error {
+//
+// The signals in synchronous are the exception. The kernel raises them for what the thread
+// has just done, and blocking them would lose the handler or the process (see
+// blockSignals). So the thread goes on into the handler, and stops at its start. It has its
+// own signal mask by then, because the kernel puts back, when the handler ends, the one
+// that it had at the beginning. One that is still waiting when the thread stops goes the
+// same way, or it would arrive as soon as the Tracer drives the thread.
+//
+// A thread that had to go on gets grace to stop, even past the deadline: other threads can
+// have used up the time, and its signal mask can only be put back while it is stopped.
+func waitInterrupt(tid int, reap bool, deadline time.Time, grace time.Duration) error {
 	var restore func()
+	unblock := func() {
+		if restore != nil {
+			restore()
+			restore = nil
+		}
+	}
+	defer unblock()
+	goOn := func(sig int) {
+		unix.PtraceCont(tid, sig) //nolint:errcheck // if the thread is gone, the next wait says so
+		if end := time.Now().Add(grace); end.After(deadline) {
+			deadline = end
+		}
+	}
+	seizeBy := deadline
 	pause := 50 * time.Microsecond
 	for {
 		ws, ok, err := pollStatus(tid, reap)
@@ -321,19 +347,26 @@ func waitInterrupt(tid int, reap bool, deadline time.Time) error {
 		case !ws.Stopped():
 			return fmt.Errorf("procmem: pid %d exited while attaching: %w", tid, unix.ESRCH)
 		case int(ws)>>16 == unix.PTRACE_EVENT_STOP:
-			return nil
+			if !synchronousWaits(tid) || time.Now().After(seizeBy) {
+				return nil
+			}
+			goOn(0) // no further than the stop for that signal
 		default:
 			sig := 0
 			if int(ws)>>16 == 0 {
 				sig = int(ws.StopSignal())
 			}
-			dbg(tid, "signal %d arrived while attaching: leaving it for later", sig)
-			if restore == nil {
-				restore = blockSignals(tid)
-				defer restore()
+			if signalSet(unix.Signal(sig))&synchronous != 0 {
+				dbg(tid, "signal %d arrived while attaching: letting its handler start", sig)
+				unblock()
+			} else {
+				dbg(tid, "signal %d arrived while attaching: leaving it for later", sig)
+				if restore == nil {
+					restore = blockSignals(tid)
+				}
 			}
-			unix.PtraceInterrupt(tid) //nolint:errcheck // if the thread is gone, the next wait says so
-			unix.PtraceCont(tid, sig) //nolint:errcheck
+			unix.PtraceInterrupt(tid) //nolint:errcheck // as for goOn
+			goOn(sig)
 		}
 	}
 }
@@ -345,6 +378,45 @@ type childInfo struct {
 	uid                   uint32
 	status                int32
 	_                     [100]byte
+}
+
+// sysSeccomp is the code of the SIGSYS that a seccomp filter raises. childInfo.status is
+// then the number of the system call.
+const sysSeccomp = 1
+
+// signalInfo returns what came with the signal that a tracee has stopped for. It is empty if
+// the kernel does not tell.
+func signalInfo(tid int) childInfo {
+	var info childInfo
+	if _, _, e := unix.Syscall6(unix.SYS_PTRACE, unix.PTRACE_GETSIGINFO, uintptr(tid), 0, uintptr(unsafe.Pointer(&info)), 0, 0); e != 0 {
+		return childInfo{}
+	}
+	return info
+}
+
+// send sends a held signal again, as much as possible as it came: to the thread or to the
+// whole process, and with the value of sigqueue. Only for kill and tgkill does the kernel
+// insist on naming this process as the sender.
+func (h heldSignal) send() {
+	const siTkill = -6 // the code of a signal that tgkill sent
+	// Not Tracer.tgid: the thread is in another process when SetTracee chose that one, and
+	// the kernel then refuses the signal.
+	tgid := ThreadGroup(h.tid)
+	info := h.info
+	switch {
+	case h.sig == unix.SIGSTOP, info.signo == 0, info.code > 0, info.code == siTkill:
+		unix.Tgkill(tgid, h.tid, h.sig) //nolint:errcheck // the thread can have ended
+	case info.code == 0:
+		unix.Kill(tgid, h.sig) //nolint:errcheck
+	default:
+		unix.Syscall(unix.SYS_RT_SIGQUEUEINFO, uintptr(tgid), uintptr(h.sig), uintptr(unsafe.Pointer(&info))) //nolint:errcheck
+	}
+}
+
+// isTrap reports whether a SIGTRAP came from an instruction, a step or a system call stop, and
+// was not sent by a process.
+func (i childInfo) isTrap() bool {
+	return i.code > 0 || i.code == 0 && i.pid == 0 // the second is for some steps, and if the kernel does not tell
 }
 
 // The values of childInfo.code for a process that has ended.
@@ -403,7 +475,7 @@ func ignoreEINTR(err error) error {
 // per thread when the process's threads were spinning on one CPU (a 200-thread attach
 // took two minutes). A thread that exits while this runs is skipped. On error the
 // threads that did stop are still returned, so the caller can release them.
-func seizeStopAll(tids []int, deadline time.Time) (stopped []int, err error) {
+func seizeStopAll(tids []int, deadline time.Time, grace time.Duration) (stopped []int, err error) {
 	var pending []int
 	for _, tid := range tids {
 		if e := seizeInterrupt(tid); errors.Is(e, unix.ESRCH) {
@@ -418,7 +490,7 @@ func seizeStopAll(tids []int, deadline time.Time) (stopped []int, err error) {
 	// until it has stopped it cannot be detached. The exit of a thread, unlike that of
 	// the process, has nobody else to collect it.
 	for _, tid := range pending {
-		if e := waitInterrupt(tid, true, deadline); e == nil {
+		if e := waitInterrupt(tid, true, deadline, grace); e == nil {
 			stopped = append(stopped, tid)
 		} else if err == nil && !errors.Is(e, unix.ESRCH) {
 			err = e
@@ -451,8 +523,34 @@ func statusField(tid int, name string) string {
 // signalPending reports whether a signal waits to be delivered to a thread. field says where
 // to look: "SigPnd" is for signals sent to the thread, "ShdPnd" for those sent to its process.
 func signalPending(tid int, field string, sig unix.Signal) bool {
-	set, err := strconv.ParseUint(statusField(tid, field), 16, 64)
-	return err == nil && set&(1<<(uint(sig)-1)) != 0
+	return statusSignals(tid, field)&signalSet(sig) != 0
+}
+
+// statusSignals returns a set of signals from /proc/<tid>/status, empty if it cannot be read.
+func statusSignals(tid int, field string) uint64 {
+	set, _ := strconv.ParseUint(statusField(tid, field), 16, 64) //nolint:errcheck // 0 then
+	return set
+}
+
+// signalSet returns signals as the kernel writes a set of them.
+func signalSet(sigs ...unix.Signal) (set uint64) {
+	for _, sig := range sigs {
+		if sig > 0 {
+			set |= 1 << (uint(sig) - 1)
+		}
+	}
+	return set
+}
+
+// synchronous are the signals that the kernel raises for an instruction or a system call of
+// the thread itself, and delivers before any other.
+var synchronous = signalSet(unix.SIGSEGV, unix.SIGBUS, unix.SIGILL, unix.SIGFPE, unix.SIGTRAP, unix.SIGSYS)
+
+// synchronousWaits reports whether one of those is the next thing that happens to a stopped
+// thread when it goes on.
+func synchronousWaits(tid int) bool {
+	waiting := statusSignals(tid, "SigPnd") & synchronous
+	return waiting != 0 && waiting&^statusSignals(tid, "SigBlk") != 0
 }
 
 // anyThreadRuns reports whether a process of which the first thread has exited has others
@@ -509,7 +607,7 @@ func (t *Tracer) Seize(pid int) error {
 		deadline := time.Now().Add(t.SeizeWait)
 		err := seizeInterrupt(pid)
 		if err == nil {
-			err = waitInterrupt(pid, false, deadline)
+			err = waitInterrupt(pid, false, deadline, t.InterruptGrace)
 		}
 		if errors.Is(err, unix.ESRCH) && anyThreadRuns(pid) {
 			return fmt.Errorf("procmem: the main thread of %d has exited and others still run; that cannot be attached to: %w", pid, unix.EPERM)
@@ -541,7 +639,7 @@ func (t *Tracer) Seize(pid int) error {
 				dbg(pid, "seized the thread group: %d thread(s) stopped", 1+len(t.threads))
 				return nil
 			}
-			stopped, err := seizeStopAll(fresh, deadline)
+			stopped, err := seizeStopAll(fresh, deadline, t.InterruptGrace)
 			t.threads = append(t.threads, stopped...)
 			if err != nil {
 				t.releaseThreadsLocked()
@@ -712,22 +810,21 @@ func (t *Tracer) TakeDeaths() []Death {
 // how, and the value of sigqueue. Holding it and sending it again would lose that, which
 // glibc looks at in setuid, pthread_cancel and timers, for one.
 //
-// SIGTRAP and the faults are left as they are: they are how driven code reports back, and
-// the kernel ends a process that blocks a fault of its own. SIGSTOP cannot be blocked, so
-// callers still have to hold what arrives (see heldSignal). They also do if this fails, as
-// it can under an emulated kernel.
+// The faults are left as they are: the kernel ends a process that blocks a fault of its own.
+// SIGTRAP and SIGSYS are how driven code reports back. They get through even if the program
+// blocks them, because the kernel takes the program's handler away when it has to raise one
+// that is blocked. SIGSTOP cannot be blocked. So callers still have to hold what arrives (see
+// heldSignal). They also do if this fails, as it can under an emulated kernel.
 //
 // For a thread that waits with a mask of its own (ppoll, sigsuspend) the kernel gives the
 // mask it has outside of that call. Putting that back is right: the call starts again when
 // the thread goes on, and sets its own once more.
 func blockSignals(tid int) (restore func()) {
-	const left = 1<<(uint(unix.SIGTRAP)-1) | 1<<(uint(unix.SIGSEGV)-1) | 1<<(uint(unix.SIGBUS)-1) |
-		1<<(uint(unix.SIGILL)-1) | 1<<(uint(unix.SIGFPE)-1)
 	var mask uint64
 	if ptraceSigmask(unix.PTRACE_GETSIGMASK, tid, &mask) != nil {
 		return func() {}
 	}
-	blocked := mask | ^uint64(left)
+	blocked := (mask | ^synchronous) &^ signalSet(unix.SIGTRAP, unix.SIGSYS)
 	if ptraceSigmask(unix.PTRACE_SETSIGMASK, tid, &blocked) != nil {
 		return func() {}
 	}
@@ -751,8 +848,9 @@ const maxTrapSignals = 64
 // SIGTRAP, the way an int3 the caller planted reports itself. Other signals (the
 // Go runtime's SIGURG preemption, SIGCHLD, a timer) stay pending until then. One
 // that arrives all the same is suppressed so the tracee can reach the trap, and
-// held to be re-sent by RequeueSignals or Detach so it is not lost. Faults that would only repeat
-// (SIGSEGV, SIGBUS, SIGILL, SIGFPE) and the tracee dying are errors.
+// held to be re-sent by RequeueSignals or Detach so it is not lost. Faults that would only
+// repeat (SIGSEGV, SIGBUS, SIGILL, SIGFPE), a system call that the program's seccomp filter
+// does not allow, and the tracee dying are errors.
 func (t *Tracer) ContUntilTrap() error {
 	return t.do(func() error {
 		defer blockSignals(t.pid)()
@@ -774,17 +872,43 @@ func (t *Tracer) ContUntilTrap() error {
 			if event := int(ws) >> 16; event != 0 {
 				continue // a ptrace event stop (e.g. PTRACE_EVENT_STOP): just keep going
 			}
-			switch sig {
-			case unix.SIGTRAP:
+			info := signalInfo(t.pid)
+			switch {
+			case sig == unix.SIGTRAP && t.atTrapLocked():
+				if !info.isTrap() {
+					// A thread has room for one waiting SIGTRAP. One that was sent just
+					// before the trap stands for both.
+					t.held = append(t.held, heldSignal{t.pid, sig, info})
+				}
 				return nil
-			case unix.SIGSEGV, unix.SIGBUS, unix.SIGILL, unix.SIGFPE:
+			case sig == unix.SIGTRAP && info.code > 0:
+				continue // left over from an earlier step: nothing in the program expects it
+			case sig == unix.SIGSYS && info.code == sysSeccomp:
+				if info.status == -1 {
+					continue // the call that SettleSyscallRestart cancelled
+				}
+				return fmt.Errorf("procmem: tracee %d has a seccomp filter that does not allow system call %d", t.pid, info.status)
+			case sig == unix.SIGSEGV, sig == unix.SIGBUS, sig == unix.SIGILL, sig == unix.SIGFPE:
 				return fmt.Errorf("procmem: tracee %d took %v while running injected code", t.pid, sig)
 			default:
-				t.held = append(t.held, heldSignal{t.pid, sig})
+				t.held = append(t.held, heldSignal{t.pid, sig, info})
 			}
 		}
 		return fmt.Errorf("procmem: tracee %d took more than %d unrelated signals before reaching the trap", t.pid, maxTrapSignals)
 	})
+}
+
+// atTrapLocked reports whether the primary tracee has just run into a trap instruction. Who
+// sent a SIGTRAP does not tell: see ContUntilTrap, and one that is sent from outside the PID
+// namespace of the program has no sender, like some of the kernel's own.
+func (t *Tracer) atTrapLocked() bool {
+	var regs unix.PtraceRegs
+	if unix.PtraceGetRegs(t.pid, &regs) != nil {
+		return false
+	}
+	insn := make([]byte, len(trapInsn))
+	_, err := ReadMem(t.pid, instructionPointer(&regs)-trapAdvance, insn)
+	return err == nil && bytes.Equal(insn, trapInsn)
 }
 
 // AddrRange is the half-open address interval [Start, End).
@@ -852,10 +976,10 @@ func (t *Tracer) stepOutOfLocked(tid int, ranges []AddrRange) error {
 		case !ws.Stopped():
 			return fmt.Errorf("procmem: unexpected wait status 0x%08x for thread %d", uint32(ws), tid)
 		}
-		if int(ws)>>16 == 0 && ws.StopSignal() != unix.SIGTRAP {
+		if int(ws)>>16 == 0 && (ws.StopSignal() != unix.SIGTRAP || !signalInfo(tid).isTrap()) {
 			// A signal-delivery-stop: the instruction has not run yet. Suppress the
 			// signal (the next step resumes with none) and hold it for later.
-			t.held = append(t.held, heldSignal{tid, ws.StopSignal()})
+			t.held = append(t.held, heldSignal{tid, ws.StopSignal(), signalInfo(tid)})
 		}
 	}
 	return fmt.Errorf("procmem: thread %d did not leave the patch range after %d steps", tid, maxStepsOutOf)
@@ -877,12 +1001,12 @@ func (t *Tracer) dropStepTrap(tid int) {
 			return
 		}
 		if sig := ws.StopSignal(); int(ws)>>16 == 0 && sig != unix.SIGTRAP {
-			t.held = append(t.held, heldSignal{tid, sig})
+			t.held = append(t.held, heldSignal{tid, sig, signalInfo(tid)})
 		}
 	}
 }
 
-// RequeueSignals re-sends, with tgkill, every signal that ContUntilTrap or
+// RequeueSignals re-sends every signal that ContUntilTrap or
 // StepOutOf suppressed so the tracee still receives it once it resumes.
 func (t *Tracer) RequeueSignals() error {
 	return t.do(func() error {
@@ -893,9 +1017,12 @@ func (t *Tracer) RequeueSignals() error {
 
 func (t *Tracer) requeueLocked() {
 	for _, h := range t.held {
-		// Not t.tgid: the thread is in another process when SetTracee chose that one,
-		// and the kernel then refuses the signal.
-		unix.Tgkill(ThreadGroup(h.tid), h.tid, h.sig) //nolint:errcheck
+		// A SIGCONT that waits came after the SIGSTOP, or that would have taken it away.
+		// The kernel does the same the other way round, and the program would stay stopped.
+		if h.sig == unix.SIGSTOP && (signalPending(h.tid, "SigPnd", unix.SIGCONT) || signalPending(h.tid, "ShdPnd", unix.SIGCONT)) {
+			continue
+		}
+		h.send()
 	}
 	t.held = nil
 }
