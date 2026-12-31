@@ -80,7 +80,7 @@ export EPOCHD_TOKEN=&quot;$(kubectl -n epochd get secret epochd-auth -o jsonpath
 
 <h2 id="sdk">Go SDK</h2>
 <p>The package is <code>github.com/bkaznowski/epochd/pkg/sdk</code>.</p>
-<pre><code class="go">// ns and sel choose the pods; ttl is the time limit (0 for none).
+<pre><code class="go">// ns and sel choose the pods; use a positive ttl for automatic expiry or 0 for none.
 ts, err := client.CreateTimeshift(ctx, ns, sel, target, ttl) // or CreateFrozenTimeshift
 if err != nil {
     t.Fatal(err)
