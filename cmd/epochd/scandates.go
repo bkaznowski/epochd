@@ -62,7 +62,7 @@ func scanDates(now time.Time) []scanDate {
 		at = end
 	}
 
-	dates = append(dates, scanDate{"in-1-year", now.AddDate(1, 0, 1), "certificates and other test data expire"})
+	dates = append(dates, scanDate{"in-1-year", now.AddDate(1, 0, 1).Truncate(time.Second), "certificates and other test data expire"})
 	if y2038 := time.Date(2038, time.January, 20, 12, 0, 0, 0, loc); y2038.After(now) {
 		dates = append(dates, scanDate{"year-2038", y2038, "past the limit of 32-bit time"})
 	}
