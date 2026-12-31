@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -87,14 +89,29 @@ func resize(t *testing.T, terminal *os.File, rows uint16) {
 // start starts cmd, and kills what is left of its session when the test ends.
 func start(t *testing.T, cmd *exec.Cmd) {
 	t.Helper()
+	heedKeys()
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // usually gone
-		cmd.Wait()                                      //nolint:errcheck
+		cmd.Wait()                                      //nolint:errcheck // an error if waitExit has done so
 	})
 }
+
+// heedKeys has the programs that the tests start get the signals of Ctrl-C and Ctrl-\, also
+// if the tests were started to ignore them, as what a script runs in the background is. A
+// program inherits that, and a shell cannot trap such a signal then.
+//
+// It is never undone, as signal.Ignored does not tell a second time.
+var heedKeys = sync.OnceFunc(func() {
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGQUIT} {
+		if signal.Ignored(sig) {
+			// A signal that is caught is back to its default after an exec.
+			signal.Notify(make(chan os.Signal, 1), sig)
+		}
+	}
+})
 
 // signalLogger is a shell script that notes in the file log each signal it gets, and
 // ends with status 7 once there is a file called stop.
@@ -131,6 +148,8 @@ func waitExit(t *testing.T, cmd *exec.Cmd) syscall.WaitStatus {
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck
+		<-done                                          // the cleanup must not wait at the same time
 		t.Fatal("epochd did not end")
 	}
 	return cmd.ProcessState.Sys().(syscall.WaitStatus)

@@ -9,6 +9,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Some tests end programs by signals that dump core, such as that of Ctrl-\. Where a program
+# like Ubuntu's apport collects the dumps, repeating them starts so many of it that the
+# machine runs out of memory. A limit of 0 does not keep the kernel from starting it, 1 does.
+prlimit --pid $$ --core=1:1
+
 seconds=${1:-60}
 failures=$PWD/stress-failures
 mkdir -p "$failures"
@@ -48,6 +53,24 @@ repeat() {
   echo "$dir, copy $2: $runs runs, $failed failed"
   [ "$failed" = 0 ]
 }
+
+# If memory runs out, the machine can be gone before anything is reported. So say what uses
+# it while there is some left.
+watch_memory() {
+  local total available
+  while sleep 2; do
+    total=$(awk '/^MemTotal/ {print $2}' /proc/meminfo)
+    available=$(awk '/^MemAvailable/ {print $2}' /proc/meminfo)
+    if [ $((available * 4)) -lt "$total" ]; then
+      echo "Low on memory: $((available / 1024)) of $((total / 1024)) MB left. The largest processes:"
+      ps -eo rss,pid,ppid,etimes,args --sort=-rss | cut -c1-200 | head -12
+      tail -qn 2 "$tmp"/*.log | cut -c1-200
+    fi
+  done
+}
+watch_memory &
+watcher=$!
+trap 'kill "$watcher" 2>/dev/null; rm -rf "$tmp"' EXIT
 
 end=$((SECONDS + seconds))
 pids=()
