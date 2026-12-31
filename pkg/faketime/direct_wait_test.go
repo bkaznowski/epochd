@@ -15,7 +15,7 @@ func TestDirectWaitReleasesCommand(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			s := NewSession(in2030, WithMode(ModePreload))
 			defer s.Close() //nolint:errcheck
-			cmd := exec.Command("true")
+			cmd := exec.CommandContext(t.Context(), "true")
 			cmd.Stdout = new(bytes.Buffer)
 			if err := s.Start(cmd); err != nil {
 				t.Fatal(err)

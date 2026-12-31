@@ -29,7 +29,7 @@ type Session struct {
 	preloadDir     string          // WithPreloadDir
 	pre            *preload.Handle // the one preload clock all of the session's preload processes share
 	trackers       []*ChildTracker
-	cmdWaiters     map[int]*cmdWaiter // lazily populated by WaitPID, keyed by pid
+	cmdWaiters     map[int]*cmdWaiter // keyed by pid, allocated on cancellation setup or first wait
 	log            *slog.Logger       // WithLogger; nil means silent, use logger()
 	childWarnings  bool
 

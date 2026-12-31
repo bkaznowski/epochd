@@ -4,7 +4,6 @@ package faketime
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -48,7 +47,8 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 		s.mu.Unlock()
 		return nil
 	}
-	_, waited := s.cmdWaiters[pid]
+	cw := s.cmdWaiters[pid]
+	waited := cw != nil && cw.started
 	ours := ct != nil || waited || s.cmds[pid] == cmd
 	s.mu.Unlock()
 	if !ours {
@@ -89,13 +89,8 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 	if ct == nil {
 		// The session lets go of a tracked program some time after it has exited. Before
 		// that there is no child left to wait for, and after it the pid is unknown.
-		_, err := s.WaitPID(cmd.Process.Pid)
+		_, err := s.waitPID(cmd.Process.Pid, true)
 		if errors.Is(err, syscall.ECHILD) || errors.Is(err, errNotInSession) {
-			return nil
-		}
-		// CommandContext can report cancellation even when the program
-		// exited cleanly. WaitPID keeps that result for the caller.
-		if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && cmd.ProcessState != nil {
 			return nil
 		}
 		return err

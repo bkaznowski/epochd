@@ -175,11 +175,12 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 
 	if s.fakeTimeFilter != nil && !s.fakeTimeFilter(cmd.Path) {
 		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "path", cmd.Path)
+		cw := observeCancel(cmd)
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("faketime: Session.Start: %w", err)
 		}
 		s.mu.Lock()
-		s.addCmdLocked(cmd)
+		s.addUntrackedLocked(cmd, cw)
 		s.mu.Unlock()
 		return nil
 	}
@@ -193,13 +194,14 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 	// Preload mode needs no tracer: descendants inherit the clock through the
 	// environment, so the tracking switch and filter are irrelevant here.
 	if mode.usesPreload() {
+		cw := observeCancel(cmd)
 		h, err := s.startSessionPreload(cmd, k, mode == ModePreloadEnv)
 		if err != nil {
 			return err
 		}
 		h.path = cmd.Path
 		return s.publish(gen0, cmd.Process.Pid, func() {
-			s.addCmdLocked(cmd)
+			s.addUntrackedLocked(cmd, cw)
 			s.handles = append(s.handles, h)
 		}, h.apply)
 	}
@@ -228,13 +230,14 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 		}, ct.applyToTree)
 	}
 
+	cw := observeCancel(cmd)
 	h, err := startUntracked(cmd, k)
 	if err != nil {
 		return err
 	}
 	h.path = cmd.Path
 	return s.publish(gen0, cmd.Process.Pid, func() {
-		s.addCmdLocked(cmd)
+		s.addUntrackedLocked(cmd, cw)
 		s.handles = append(s.handles, h)
 	}, h.apply)
 }
