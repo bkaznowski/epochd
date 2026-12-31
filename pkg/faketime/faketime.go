@@ -929,6 +929,8 @@ var errNotInSession = errors.New("not found in this session")
 // thousands of tracked processes without allocating much can nevertheless run into its
 // descriptor limit, and calling cmd.Process.Release() after WaitPID returns gives the
 // descriptor back at once (and, as Release always does, sets cmd.Process.Pid to -1).
+// For a command that exec.CommandContext made, Go also keeps a goroutine, which ends only
+// when cmd.Wait is called.
 //
 // Returns an error if pid was never added to this session via Start (or was,
 // but its cmd/tracker can no longer be found — e.g. after Prune).

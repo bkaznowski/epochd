@@ -376,3 +376,111 @@ func TestAFailedDeleteIsFinishedOnceTheNodeIsBack(t *testing.T) {
 		}
 	})
 }
+
+// A node that does not answer for a moment must not leave its containers on the old time.
+func TestAContainerThatAnUpdateMissedIsTriedAgain(t *testing.T) {
+	setup := func(t *testing.T, freeze bool) (*controller, *agentsWithHandles, *timeshift) {
+		a := onNode(podOf("a", "web", "main="+idA), "10.0.0.1")
+		b := onNode(podOf("b", "web", "main="+idB), "10.0.0.2")
+		ctrl, _, _ := newestController(t, a, b)
+		agents := handlesFor(ctrl)
+		seePods(t, ctrl, a, b)
+		return ctrl, agents, mustCreate(t, ctrl, "app=web", freeze)
+	}
+	want := func(t *testing.T, agents *agentsWithHandles, a, b time.Duration) {
+		t.Helper()
+		if gotA, gotB := agents.clock(idA).shift, agents.clock(idB).shift; gotA != a || gotB != b {
+			t.Errorf("the clocks are %v and %v ahead, want %v and %v", gotA, gotB, a, b)
+		}
+	}
+	const day = 24 * time.Hour
+
+	t.Run("one of two", func(t *testing.T) {
+		ctrl, agents, s := setup(t, false)
+		agents.setDown("10.0.0.1", true)
+		got, err := ctrl.updateTimeshift(t.Context(), s.id, time.Now().Add(4*day), false)
+		if err != nil || len(got.warnings) != 1 {
+			t.Fatalf("update: %v, warnings %q, want one warning", err, got.warnings)
+		}
+		ctrl.reconcile(t.Context())
+		want(t, agents, day, 4*day)
+		agents.setDown("10.0.0.1", false)
+		ctrl.reconcile(t.Context())
+		want(t, agents, 4*day, 4*day)
+
+		calls := 0
+		set := agents.setTimeFn
+		agents.setTimeFn = func(ctx context.Context, node, handle string, at time.Time, freeze bool) error {
+			calls++
+			return set(ctx, node, handle, at, freeze)
+		}
+		ctrl.reconcile(t.Context())
+		if calls != 0 {
+			t.Errorf("a clock was set %d more times once all were right", calls)
+		}
+	})
+	t.Run("frozen", func(t *testing.T) {
+		ctrl, agents, s := setup(t, true)
+		agents.setDown("10.0.0.1", true)
+		at := time.Date(2031, 2, 3, 4, 5, 6, 7, time.UTC)
+		if _, err := ctrl.updateTimeshift(t.Context(), s.id, at, true); err != nil {
+			t.Fatal(err)
+		}
+		agents.setDown("10.0.0.1", false)
+		ctrl.reconcile(t.Context())
+		if got := agents.clock(idA); !got.target.Equal(at) || !got.freeze {
+			t.Errorf("the clock is %v (frozen %v), want it frozen at %v", got.target, got.freeze, at)
+		}
+	})
+	t.Run("the agents changed it but their answers were lost", func(t *testing.T) {
+		ctrl, agents, s := setup(t, false)
+		set := agents.setTimeFn
+		agents.setTimeFn = func(ctx context.Context, node, handle string, at time.Time, freeze bool) error {
+			if err := set(ctx, node, handle, at, freeze); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}
+		if _, err := ctrl.updateTimeshift(t.Context(), s.id, time.Now().Add(4*day), false); err == nil {
+			t.Fatal("the update did not fail")
+		}
+		want(t, agents, 4*day, 4*day)
+		agents.setTimeFn = set
+		ctrl.reconcile(t.Context())
+		want(t, agents, day, day) // as the timeshift says
+	})
+	t.Run("the next update reaches it", func(t *testing.T) {
+		ctrl, agents, s := setup(t, false)
+		agents.setDown("10.0.0.1", true)
+		if _, err := ctrl.updateTimeshift(t.Context(), s.id, time.Now().Add(4*day), false); err != nil {
+			t.Fatal(err)
+		}
+		agents.setDown("10.0.0.1", false)
+		if _, err := ctrl.updateTimeshift(t.Context(), s.id, time.Now().Add(9*day), false); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := ctrl.getTimeshift(s.id); got.handles[0].missed || got.handles[1].missed {
+			t.Error("a container still counts as missed after an update that reached it")
+		}
+		want(t, agents, 9*day, 9*day)
+	})
+	t.Run("the controller restarts first", func(t *testing.T) {
+		ctrl, agents, s := setup(t, false)
+		agents.setDown("10.0.0.1", true)
+		if _, err := ctrl.updateTimeshift(t.Context(), s.id, time.Now().Add(4*day), false); err != nil {
+			t.Fatal(err)
+		}
+		st := newStore(ctrl.k8s, "epochd")
+		if err := st.save(t.Context(), ctrl.timeshifts); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := st.load(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctrl.timeshifts = loaded
+		agents.setDown("10.0.0.1", false)
+		ctrl.reconcile(t.Context())
+		want(t, agents, 4*day, 4*day)
+	})
+}

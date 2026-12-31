@@ -126,7 +126,7 @@ What that costs:
 - Starting a thread takes about 0.3 ms longer, and each signal briefly stops the thread that
   gets it. A program that reuses its threads hardly notices.
 - `strace` and debuggers cannot attach to a thread that is being followed.
-- Pausing the program with `SIGSTOP` does not work: it is resumed at once.
+- A program that is paused with `SIGSTOP` can take 20 ms longer to go on after `SIGCONT`.
 
 `WithMainThreadTracking` follows only the main thread of each process, which leaves the other
 threads alone. A process started from one of those is then found by sweeping `/proc` every

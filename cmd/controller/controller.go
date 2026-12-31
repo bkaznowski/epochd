@@ -56,6 +56,10 @@ type containerHandle struct {
 	nodeIP      string
 	containerID string // CRI container ID — used to re-inject after an agent restart
 	agentHandle string // opaque ID returned by the agent's Inject RPC
+
+	// missed is set if the container may not be on its timeshift's clock, because the last
+	// update of it failed. reconcile tries again.
+	missed bool
 }
 
 // clock is the time a timeshift gives its containers.
@@ -695,7 +699,8 @@ func (c *controller) updateHandle(ctx context.Context, h containerHandle, clk cl
 //
 // If the containers are reached only in part, the update stands and the returned
 // snapshot lists the ones missed in its warnings. If none is reached it fails and
-// the registry keeps its previous state.
+// the registry keeps its previous clock. reconcile puts the ones that were missed on
+// the clock of the registry.
 func (c *controller) updateTimeshift(ctx context.Context, id string, target time.Time, freeze bool) (*timeshift, error) {
 	s, err := c.lookup(id)
 	if err != nil {
@@ -735,6 +740,14 @@ func (c *controller) updateLocked(ctx context.Context, s *timeshift, clk clock) 
 		}
 	}
 	if len(handles) > 0 && len(failures) == len(handles) {
+		// An agent that did not answer in time can have made the change all the same.
+		// The timeshift keeps its clock, so have reconcile put them all back on that.
+		c.mu.Lock()
+		for i := range s.handles {
+			s.handles[i].missed = true
+		}
+		c.mu.Unlock()
+		c.persist(ctx)
 		return nil, &updateFailedError{failures: failures}
 	}
 
@@ -742,7 +755,11 @@ func (c *controller) updateLocked(ctx context.Context, s *timeshift, clk clock) 
 	// Apply re-injected handle IDs. The op lock keeps the handle list unchanged
 	// since the snapshot, so the indexes still line up.
 	for i, r := range results {
-		if r.newHandle != "" && i < len(s.handles) && s.handles[i].containerID == handles[i].containerID {
+		if i >= len(s.handles) || s.handles[i].containerID != handles[i].containerID {
+			continue
+		}
+		s.handles[i].missed = r.err != nil
+		if r.newHandle != "" {
 			s.handles[i].agentHandle = r.newHandle
 		}
 	}

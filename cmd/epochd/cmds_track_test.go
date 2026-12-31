@@ -289,3 +289,43 @@ func TestRunTrackPassesOnSIGTRAP(t *testing.T) {
 		t.Errorf("exit status %d, want %d: the command should have been killed", *code, want)
 	}
 }
+
+// SIGSTOP has to pause a followed program until SIGCONT, and not just for a moment.
+func TestRunTrackLeavesAPausedProgramPaused(t *testing.T) {
+	program, out := buildThreadsProgram(t)
+	stderr := captureStderr(t)
+	done := make(chan error, 1)
+	go func() { done <- cmdRun([]string{"--track", "--time=2030-06-01T00:00:00Z", "--", program, "tick", out}) }()
+	tick := func() (pid, n int) {
+		b, _ := os.ReadFile(out) // it may not be there yet
+		if f := strings.Fields(string(b)); len(f) == 3 {
+			pid, _ = strconv.Atoi(f[0])
+			n, _ = strconv.Atoi(f[1])
+		}
+		return pid, n
+	}
+	pid, n := tick()
+	for deadline := time.Now().Add(20 * time.Second); n < 2; pid, n = tick() {
+		if time.Now().After(deadline) {
+			t.Fatalf("the program did not start\n%s", stderr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for range 2 {
+		syscall.Kill(pid, syscall.SIGSTOP) //nolint:errcheck // the ticks show whether it works
+		time.Sleep(200 * time.Millisecond) // for the tick that is under way
+		_, before := tick()
+		time.Sleep(500 * time.Millisecond)
+		if _, after := tick(); after != before {
+			t.Errorf("a paused program went from tick %d to %d", before, after)
+		}
+		syscall.Kill(pid, syscall.SIGCONT) //nolint:errcheck
+		time.Sleep(300 * time.Millisecond)
+		if _, after := tick(); after == before {
+			t.Errorf("the program did not go on after SIGCONT")
+		}
+	}
+	if err := <-done; err != nil {
+		t.Errorf("run: %v", err)
+	}
+}

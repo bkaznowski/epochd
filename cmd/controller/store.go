@@ -35,6 +35,7 @@ type storedHandle struct {
 	NodeIP      string `json:"nodeIP"`
 	ContainerID string `json:"containerID"`
 	AgentHandle string `json:"agentHandle"`
+	Missed      bool   `json:"missed,omitempty"` // the last update of it failed
 }
 
 // storedTimeshift is the JSON-serialisable form of timeshift.
@@ -66,6 +67,7 @@ func (s *store) encode(timeshifts map[string]*timeshift) ([]byte, error) {
 				NodeIP:      h.nodeIP,
 				ContainerID: h.containerID,
 				AgentHandle: h.agentHandle,
+				Missed:      h.missed,
 			}
 		}
 		stored = append(stored, storedTimeshift{
@@ -150,6 +152,7 @@ func (s *store) load(ctx context.Context) (map[string]*timeshift, error) {
 				nodeIP:      h.NodeIP,
 				containerID: h.ContainerID,
 				agentHandle: h.AgentHandle,
+				missed:      h.Missed,
 			}
 		}
 		ts := newTimeshift()
