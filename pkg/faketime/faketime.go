@@ -1088,8 +1088,11 @@ func explainPtrace(err error) error {
 	if errors.Is(err, syscall.EACCES) && errors.As(err, &file) && strings.HasPrefix(file.Path, "/proc/") {
 		return fmt.Errorf("%w\n  (this process may not access the memory of the program. For a program that runs as another user it needs CAP_SYS_PTRACE, which a container usually does not have, not even as root: add it (docker run --cap-add SYS_PTRACE), run both as the same user, or use ModePreload, which does not need it. For a process that it did not start, it needs the capability or a kernel.yama.ptrace_scope of 0)", err)
 	}
+	if errors.Is(err, syscall.ENOSYS) {
+		return fmt.Errorf("%w\n  (this system does not have a call that the ptrace modes need, as in some sandboxes and emulators. ModePreload does not need it, but works only for dynamically linked programs that are not written in Go. Others need another Linux system)", err)
+	}
 	if errors.Is(err, syscall.EPERM) {
-		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace and process_vm_writev, and, to attach to a process that is not your own child or to trace a program that runs as another user, CAP_SYS_PTRACE (or, for a process of the same user, a kernel.yama.ptrace_scope of 0); ModePreload needs none of this; faketime.Diagnose, or `epochd doctor`, shows which applies here)", err)
+		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here: the ptrace modes need a seccomp profile that allows ptrace, process_vm_readv and process_vm_writev, and, to attach to a process that is not your own child or to trace a program that runs as another user, CAP_SYS_PTRACE (or, for a process of the same user, a kernel.yama.ptrace_scope of 0); ModePreload needs none of this; faketime.Diagnose, or `epochd doctor`, shows which applies here)", err)
 	}
 	return err
 }

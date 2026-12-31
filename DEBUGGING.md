@@ -96,7 +96,7 @@ container, fake a clock at all?", and says what to change when it cannot:
 [WARN] privileges           uid 0, but CAP_SYS_PTRACE is dropped
                             -> a container usually drops it: add CAP_SYS_PTRACE (docker run --cap-add SYS_PTRACE; ...)
 [OK  ] ptrace_scope         1 (a process may trace its own descendants; attaching to any other needs CAP_SYS_PTRACE)
-[INFO] seccomp              a filter is active (it must allow ptrace and process_vm_writev for vdso mode; the probe shows whether it does)
+[INFO] seccomp              a filter is active (it must allow ptrace for vdso mode, and process_vm_readv and process_vm_writev unless it answers those with ENOSYS; the probe shows whether it does)
 [OK  ] preload directory    /tmp is writable and allows executables
 [FAIL] probe: vdso mode     could not trace and patch /usr/bin/date: inject: StartAndFollowChild: fork/exec /usr/bin/date: operation not permitted
                             -> see DEBUGGING.md, "ptrace: operation not permitted"; the kernel log may show a denial
@@ -235,8 +235,8 @@ ptrace is being refused. The error already says so ("ptrace seems not to be perm
 here"). `epochd doctor` runs the checks below for you, and its vdso probe fails exactly
 when this error would. By hand, check in this order:
 
-1. **seccomp.** A restrictive profile can block `ptrace` and `process_vm_writev`, and
-   both must be allowed. `grep Seccomp /proc/self/status` says whether a filter is active
+1. **seccomp.** A restrictive profile can block `ptrace`, `process_vm_readv` and
+   `process_vm_writev`, and all three must be allowed. `grep Seccomp /proc/self/status` says whether a filter is active
    (`2`), and the pod's or container's `securityContext` says which profile.
 2. **Capabilities.** To touch a process that is not your own child you need
    `CAP_SYS_PTRACE` (`capsh --print`), unless it runs as your user and `ptrace_scope` is 0.
@@ -417,7 +417,7 @@ too destructive for CI.
 **Compare the two preload and vDSO results.** `epochd run --mode=preload` and
 `--mode=vdso` on the same command show which mode a discrepancy belongs to.
 
-**Use `strace`.** `strace -f -e trace=ptrace,wait4,process_vm_writev -p <pid of the epochd
+**Use `strace`.** `strace -f -e trace=ptrace,wait4,process_vm_readv,process_vm_writev -p <pid of the epochd
 process>` shows the exact ptrace conversation. Attach it to the process that is tracing,
 not to the tracee: a process can have only one tracer.
 

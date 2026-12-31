@@ -1407,37 +1407,6 @@ func isNoProcess(err error) bool {
 	return errors.Is(err, unix.ESRCH)
 }
 
-// ReadMem reads len(buf) bytes from addr in pid using process_vm_readv.
-// Does not require an active ptrace stop; needs CAP_SYS_PTRACE or an existing
-// ptrace relationship with the target.
-func ReadMem(pid int, addr uintptr, buf []byte) (int, error) {
-	if len(buf) == 0 {
-		return 0, nil
-	}
-	localIov := []unix.Iovec{{Base: &buf[0], Len: uint64(len(buf))}}
-	remoteIov := []unix.RemoteIovec{{Base: addr, Len: len(buf)}}
-	n, err := unix.ProcessVMReadv(pid, localIov, remoteIov, 0)
-	if err != nil {
-		return n, fmt.Errorf("procmem: process_vm_readv pid %d at 0x%x: %w", pid, addr, err)
-	}
-	return n, nil
-}
-
-// WriteMem writes buf into addr in pid using process_vm_writev.
-// Fails on write-protected pages (e.g. r-xp mappings); use PokeText for those.
-func WriteMem(pid int, addr uintptr, buf []byte) (int, error) {
-	if len(buf) == 0 {
-		return 0, nil
-	}
-	localIov := []unix.Iovec{{Base: &buf[0], Len: uint64(len(buf))}}
-	remoteIov := []unix.RemoteIovec{{Base: addr, Len: len(buf)}}
-	n, err := unix.ProcessVMWritev(pid, localIov, remoteIov, 0)
-	if err != nil {
-		return n, fmt.Errorf("procmem: process_vm_writev pid %d at 0x%x: %w", pid, addr, err)
-	}
-	return n, nil
-}
-
 // TID returns the kernel thread id of the Tracer's pinned OS thread, the thread
 // that is the parent of anything started with StartAndFollowChild and that every
 // ptrace request is issued from.

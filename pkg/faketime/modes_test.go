@@ -615,6 +615,10 @@ func TestExplainPtrace(t *testing.T) {
 	if !strings.Contains(err.Error(), "another user") || !strings.Contains(err.Error(), "CAP_SYS_PTRACE") || !errors.Is(err, syscall.EACCES) {
 		t.Errorf("hint missing or the error no longer wraps EACCES: %v", err)
 	}
+	err = explainPtrace(fmt.Errorf("ptrace: %w", syscall.ENOSYS))
+	if !strings.Contains(err.Error(), "does not have a call") || strings.Contains(err.Error(), "not to be permitted") || !errors.Is(err, syscall.ENOSYS) {
+		t.Errorf("hint missing or wrong, or the error no longer wraps ENOSYS: %v", err)
+	}
 	for _, plain := range []error{
 		fmt.Errorf("no such file: %w", syscall.ENOENT),
 		&fs.PathError{Op: "fork/exec", Path: "/etc/passwd", Err: syscall.EACCES}, // not executable
