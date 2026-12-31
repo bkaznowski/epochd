@@ -5,10 +5,13 @@ package preload
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"debug/elf"
 	"encoding/binary"
+	"encoding/hex"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +19,37 @@ import (
 
 	"github.com/bkaznowski/epochd/internal/inject"
 )
+
+// The committed libraries must come from the committed source: fails when that, or the
+// Dockerfile with the compiler flags, was edited without running build.sh.
+func TestLibrariesMatchTheirSource(t *testing.T) {
+	const sums = "libepochd_preload.sha256"
+	recorded, err := os.ReadFile(sums)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(recorded)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("malformed line in %s: %q", sums, line)
+		}
+		want[fields[1]] = fields[0]
+	}
+	for _, path := range []string{
+		"lib/epochd_preload.c", "lib/Dockerfile", "libepochd_preload_amd64.so", "libepochd_preload_arm64.so",
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(b)
+		if got := hex.EncodeToString(sum[:]); got != want[filepath.Base(path)] {
+			t.Errorf("%s changed since the libraries were built (hash %s, recorded %q); run lib/build.sh and commit the results",
+				path, got, want[filepath.Base(path)])
+		}
+	}
+}
 
 // clock_gettime may be called from a signal handler that interrupted malloc. Thread-local
 // data that is reached in any but the "initial exec" way can make it call malloc too, once

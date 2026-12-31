@@ -27,7 +27,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev binutils \
         gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu \
  && rm -rf /var/lib/apt/lists/*
-COPY epochd_preload.c /src/epochd_preload.c
+COPY epochd_preload.c Dockerfile /src/
 # The verify stages run on the build host, so they cover its own architecture;
 # internal/preload's tests load the embedded library on each architecture CI runs on.
 # "|| exit 1" is needed because `set -e` does not act on a command that starts with "!".
@@ -46,8 +46,12 @@ RUN set -eu; mkdir /out; \
       ${cross}nm -D --undefined-only $lib; \
       echo "--- $arch: must not need glibc-only helpers ---"; \
       ! ${cross}nm -D --undefined-only $lib | grep -E '_chk|__stack_chk|GLIBC_' || exit 1; \
-    done
+    done; \
+    cd /src; sha256sum epochd_preload.c Dockerfile > /out/libepochd_preload.sha256; \
+    cd /out; sha256sum libepochd_preload_amd64.so libepochd_preload_arm64.so >> libepochd_preload.sha256
 
+# Besides the libraries, libepochd_preload.sha256: the hashes of what they were built from
+# and of the libraries themselves, so that a test notices an edit without a rebuild.
 FROM scratch AS artifact
 COPY --from=build /out/ /
 
