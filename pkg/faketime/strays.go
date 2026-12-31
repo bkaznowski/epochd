@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -40,9 +42,7 @@ const strayScanInterval = 100 * time.Millisecond
 // tracked task has. Anything that is not ptrace-attached to someone (a child we
 // were told about is attached from birth, so it is left to the event path and the
 // two cannot both claim it) and that we do not know yet is a stray: it gets the
-// current state of its parent's clock. The kernel needs CONFIG_PROC_CHILDREN for
-// /proc/<pid>/task/<tid>/children; without it there is nothing to sweep and the
-// tracker behaves as it did before.
+// current state of its parent's clock.
 //
 // A stray is not ptrace-attached, so its own fork and exec are not reported.
 // Its children are found by the next sweep; one that execs loses its hooks, and
@@ -84,8 +84,9 @@ func (c *ChildTracker) sweepStrays() {
 	}
 
 	parents := c.trackedPIDs()
+	children := childLister()
 	for i := 0; i < len(parents); i++ {
-		for _, child := range childrenOf(parents[i]) {
+		for _, child := range children(parents[i]) {
 			if known[child] || tracerOf(child) != 0 {
 				continue
 			}
@@ -242,9 +243,39 @@ func (c *ChildTracker) forgetChild(h *Handle) {
 	}
 }
 
-// childrenOf returns the pids of the processes that any thread of pid has forked,
-// according to /proc/<pid>/task/<tid>/children.
-func childrenOf(pid int) []int {
+// childrenOf returns the pids of the processes that any thread of pid has forked. To look up
+// several, call childLister once.
+func childrenOf(pid int) []int { return childLister()(pid) }
+
+// childLister returns a function that does what childrenOf does. Use it for one search, and
+// not again later: without the kernel's lists, it sees the processes there were at the first
+// call.
+func childLister() func(pid int) []int {
+	if hasChildLists() && !testNoChildLists.Load() {
+		return listedChildren
+	}
+	var children map[int][]int
+	return func(pid int) []int {
+		if children == nil {
+			children = childrenByParent()
+		}
+		// One that has exited since may have left its pid to another process.
+		return slices.DeleteFunc(slices.Clone(children[pid]), func(child int) bool { return parentOf(child) != pid })
+	}
+}
+
+// hasChildLists reports whether the kernel has /proc/<pid>/task/<tid>/children. One built
+// without CONFIG_PROC_CHILDREN does not, and nor do some sandboxes.
+var hasChildLists = sync.OnceValue(func() bool {
+	_, err := os.Stat("/proc/self/task/" + strconv.Itoa(os.Getpid()) + "/children")
+	return err == nil
+})
+
+// testNoChildLists makes a test find children as on a kernel without the lists.
+var testNoChildLists atomic.Bool
+
+// listedChildren reads the kernel's lists of the children of each thread.
+func listedChildren(pid int) []int {
 	files, err := filepath.Glob("/proc/" + strconv.Itoa(pid) + "/task/*/children")
 	if err != nil {
 		return nil
@@ -262,6 +293,22 @@ func childrenOf(pid int) []int {
 		}
 	}
 	return out
+}
+
+// childrenByParent looks at every process to see who its parent is.
+func childrenByParent() map[int][]int {
+	children := map[int][]int{}
+	dirs, _ := filepath.Glob("/proc/[0-9]*") // the pattern is valid
+	for _, dir := range dirs {
+		pid, err := strconv.Atoi(filepath.Base(dir))
+		if err != nil {
+			continue
+		}
+		if parent := parentOf(pid); parent != 0 {
+			children[parent] = append(children[parent], pid)
+		}
+	}
+	return children
 }
 
 // tracerOf returns the pid of whatever is ptrace-attached to pid, or 0 for
@@ -415,6 +462,7 @@ func (s *Session) warnAboutChildren() {
 	}
 	s.mu.Unlock()
 
+	childrenOf := childLister()
 	for _, h := range untracked {
 		if h.warned {
 			continue
