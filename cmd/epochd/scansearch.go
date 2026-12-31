@@ -21,6 +21,10 @@ import (
 // test binaries fail. See scanNote.
 const scanStateEnv = "EPOCHD_SCAN_STATE"
 
+// scanGoFlagsEnv tells them the user's own GOFLAGS, if set. In place of that they get the
+// scan's, which make go start them.
+const scanGoFlagsEnv = "EPOCHD_SCAN_GOFLAGS"
+
 // scanNote is how one run of a test binary, in a scan of go test, talks to the scan. It
 // goes through files in the directory that scanStateEnv names:
 //
@@ -49,6 +53,14 @@ func newScanNote() (*scanNote, error) {
 		return n, nil
 	}
 	os.Unsetenv(scanStateEnv) //nolint:errcheck // the command may run epochd too
+	// It may run go as well. With the scan's GOFLAGS, that go would start one more run, which
+	// cannot fake a clock in here, as the programs in here are traced already.
+	if own, ok := os.LookupEnv(scanGoFlagsEnv); ok {
+		os.Setenv("GOFLAGS", own)   //nolint:errcheck // it was set before
+		os.Unsetenv(scanGoFlagsEnv) //nolint:errcheck
+	} else {
+		os.Unsetenv("GOFLAGS") //nolint:errcheck
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return nil, err
@@ -198,6 +210,7 @@ const maxLeaveOutRounds = 5
 // help. It reports whether anything is left to scan.
 func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) (bool, error) {
 	passing := s.noted("passed")
+	someFailed := len(failed) > 0
 	s.tests = map[string][]string{}
 	// Run what failed again until it passes, each time without the tests that failed the
 	// time before. One that failed by chance the first time is kept that way. It takes
@@ -262,8 +275,16 @@ func (s *scanner) leaveOut(ctx context.Context, failed []string, output string) 
 		s.leftOut = append(s.leftOut, scanLeftOut{m[1], "", "does not build"})
 		whole++
 	}
-	if len(names) == 0 {
+	if len(names) == 0 && someFailed {
 		fmt.Fprintln(s.out, "works, but not every time")
+		return true, nil
+	}
+	if len(names) == 0 {
+		// Every test that ran passed, and nothing that go printed says what did not run.
+		fmt.Fprintln(s.out, "fails, though every test that ran passed. Only those are scanned.")
+		s.show(output)
+		s.left = "part of the command"
+		s.leftOut = append(s.leftOut, scanLeftOut{"", "", "the command fails today, though every test that ran passed"})
 		return true, nil
 	}
 	var left []string

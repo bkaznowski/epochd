@@ -195,7 +195,11 @@ func (s *scanner) prepare() error {
 			return err
 		}
 		for _, a := range append(strings.Fields(s.goFlags), s.command...) {
-			if a = strings.Trim(a, `"'`); strings.HasPrefix(a, "-exec") || strings.HasPrefix(a, "--exec") {
+			a = strings.Trim(a, `"'`)
+			if a == "-args" || a == "--args" {
+				break // the rest is for the test binary
+			}
+			if name, _, _ := strings.Cut(a, "="); name == "-exec" || name == "--exec" {
 				return errors.New("scan uses go's -exec flag itself, so it cannot be combined with another one")
 			}
 		}
@@ -222,6 +226,11 @@ func (s *scanner) prepare() error {
 		}
 	}
 	return nil
+}
+
+// isGoTest reports whether the command is go test, or gotestsum, which runs that.
+func (s *scanner) isGoTest() bool {
+	return s.goTool && (filepath.Base(s.command[0]) != "go" || slices.Contains(s.command, "test"))
 }
 
 // goFlags returns the GOFLAGS that command, go or gotestsum, uses. It asks go, as they may
@@ -282,6 +291,9 @@ func (s *scanner) commandAt(ctx context.Context, t time.Time) *exec.Cmd {
 		cmd = exec.CommandContext(ctx, s.command[0], s.command[1:]...)
 		flags := strings.TrimSpace(s.goFlags + fmt.Sprintf(` -count=1 '-exec=env "GOCACHE=%s" "%s" run --quiet --track --time=%s --'`, s.cache, s.self, stamp))
 		cmd.Env = append(os.Environ(), "GOFLAGS="+flags, scanStateEnv+"="+s.state)
+		if own, ok := os.LookupEnv("GOFLAGS"); ok {
+			cmd.Env = append(cmd.Env, scanGoFlagsEnv+"="+own)
+		}
 	} else {
 		args := append([]string{"run", "--quiet", "--track", "--time=" + stamp, "--"}, s.command...)
 		cmd = exec.CommandContext(ctx, s.self, args...)
@@ -315,11 +327,12 @@ func (s *scanner) try(ctx context.Context, cmd *exec.Cmd) (ok bool, output strin
 	if runErr != nil && !errors.As(runErr, &exit) {
 		return false, "", runErr
 	}
-	if cachedTest.Match(buf.Bytes()) {
+	output = plainText(buf.String())
+	if cachedTest.MatchString(output) {
 		return false, "", errors.New("go test reused an earlier pass, so a scan would find nothing. " +
 			"This happens if the command sets its own GOCACHE. Add -count=1 to its go test")
 	}
-	return runErr == nil, buf.String(), nil
+	return runErr == nil, output, nil
 }
 
 // scan runs the command at the current date, to be sure that it works there, and
@@ -338,6 +351,11 @@ func (s *scanner) scan(ctx context.Context, dates []scanDate) (bad int, err erro
 	ok, failing, out, err := s.runAt(ctx, now, nil)
 	if err != nil {
 		return 0, err
+	}
+	if s.isGoTest() && (ok && len(s.noted("passed")) == 0 || len(failing) == 0 && ranNoTest(out)) {
+		fmt.Fprintln(s.out, "runs no tests")
+		s.show(out)
+		return 0, errors.New("the command runs no tests, so a scan would find nothing. Check its packages, its -run and its -tags")
 	}
 	if ok {
 		fmt.Fprintln(s.out, "works")
