@@ -595,9 +595,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Now and then ghcr.io refuses an image right after it took its layers ("blob unknown
+      # to registry"). Pushing it again works, and builds nothing anew.
       - name: Publish agent image
+        id: agent
+        continue-on-error: true
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
+        with: &agent
           context: .
           file: Dockerfile.agent
           platforms: linux/amd64,linux/arm64
@@ -606,9 +610,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Publish controller image
+      - name: Publish agent image, second try
+        if: steps.agent.outcome == 'failure'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
+        with: *agent
+
+      - name: Publish controller image
+        id: controller
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: &controller
           context: .
           file: Dockerfile.controller
           platforms: linux/amd64,linux/arm64
@@ -616,3 +627,8 @@ jobs:
           tags: ghcr.io/${{ github.repository_owner }}/epochd-controller:latest,ghcr.io/${{ github.repository_owner }}/epochd-controller:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Publish controller image, second try
+        if: steps.controller.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with: *controller
