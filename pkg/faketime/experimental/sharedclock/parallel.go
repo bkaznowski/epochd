@@ -13,11 +13,18 @@ import (
 // maxWorkersEnv sets how many tests work at once, where go test's flags are hard to change.
 const maxWorkersEnv = "EPOCHD_MAX_WORKERS"
 
+// allAtOnce is the -parallel with which go test starts every parallel test at once.
+const allAtOnce = 1 << 30
+
 var (
 	// Holds a value for each test at work, on any clock. Run makes it; without, there is no limit.
 	turns chan struct{}
 	// Why Parallel cannot be used, or empty if it can.
 	noParallel = "call sharedclock.Run(m) in TestMain, instead of m.Run()"
+	// What -parallel was when Run changed it, or 0 if it was not given. It stays changed, so
+	// a second Run cannot ask the flag.
+	givenParallel   int
+	parallelChanged bool
 )
 
 // Run runs the tests of a package, so that they can use Parallel. Call it from TestMain in
@@ -42,10 +49,17 @@ func run(m interface{ Run() int }) int {
 	}
 	limit, chosen := runtime.GOMAXPROCS(0), false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "test.parallel" {
-			chosen = true
-			limit, _ = strconv.Atoi(f.Value.String()) // it has been parsed as a number
+		if f.Name != "test.parallel" {
+			return
 		}
+		n, _ := strconv.Atoi(f.Value.String()) // it has been parsed as a number
+		if parallelChanged && n == allAtOnce {
+			n = givenParallel
+			if n == 0 {
+				return
+			}
+		}
+		limit, chosen = n, true
 	})
 	if limit < 1 {
 		return m.Run() // which says what is wrong with it
@@ -66,8 +80,12 @@ func run(m interface{ Run() int }) int {
 		return m.Run()
 	}
 	noParallel = ""
-	if err := flag.Set("test.parallel", strconv.Itoa(1<<30)); err != nil {
+	if err := flag.Set("test.parallel", strconv.Itoa(allAtOnce)); err != nil {
 		panic(err) // it is a flag of the testing package, and takes a number
+	}
+	givenParallel, parallelChanged = 0, true
+	if chosen {
+		givenParallel = limit
 	}
 	return m.Run()
 }

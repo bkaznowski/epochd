@@ -27,6 +27,12 @@ func TestMain(m *testing.M) {
 		defer fmt.Println("cleaned up")
 		Run(m)
 		return
+	case "Run twice":
+		makeChildClock()
+		if code := Run(m); code != 0 {
+			os.Exit(code)
+		}
+		makeChildClock() // which starts from the first date again
 	case "New before Run": // the clock must still find the limit that Run sets
 		makeChildClock()
 	}
@@ -85,6 +91,23 @@ func TestMaxWorkersFromEnvironment(t *testing.T) {
 				t.Errorf("want %s:\n%s", test.want, out)
 			}
 		})
+	}
+}
+
+func TestSecondRunKeepsTheLimit(t *testing.T) {
+	for _, test := range []struct{ env, flag, want string }{
+		{"2", "", "most at work: 2,"},
+		{"2", "-test.parallel=3", "most at work: 3,"},
+	} {
+		t.Setenv(maxWorkersEnv, test.env)
+		var args []string
+		if test.flag != "" {
+			args = append(args, test.flag)
+		}
+		out, ok := child(t, "Run twice", "TestChildMany", args...)
+		if !ok || strings.Count(out, test.want) != 2 {
+			t.Errorf("want %q twice:\n%s", test.want, out)
+		}
 	}
 }
 
