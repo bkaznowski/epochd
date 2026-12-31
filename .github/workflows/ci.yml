@@ -573,9 +573,11 @@ jobs:
   publish-images:
     name: Publish images
     # The images are published as :latest from main, and the deployment manifests
-    # run :latest, so only a build whose tests and lint passed may reach them.
+    # run :latest, so only a commit that passed the tests and lint here may reach them. The
+    # tests on a cluster are in e2e.yml and are not waited for: :latest can be a commit
+    # that fails them. A release cannot, as it needs both workflows to have passed.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [test, test-faketime, vet-platforms, lint]
+    needs: [test, test-faketime, test-distros, test-minimum-go, vet-platforms, lint]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
