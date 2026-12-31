@@ -63,8 +63,8 @@ func throughFile(call string, pid int, addr uintptr, buf []byte, mode int, trans
 		return n, fmt.Errorf("procmem: /proc/%d/mem at 0x%x (%s is not available here): %w", pid, addr, call, err)
 	}
 	fd, err := unix.Open(fmt.Sprintf("/proc/%d/mem", pid), mode|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) {
-		err = unix.ESRCH
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.EACCES) && statusField(pid, "VmSize") == "" {
+		err = unix.ESRCH // it has exited: its memory is gone, and its files belong to root
 	}
 	if err != nil {
 		return fail(0, err)

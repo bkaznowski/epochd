@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -102,6 +103,31 @@ func TestMemoryWithAndWithoutProcessVM(t *testing.T) {
 				t.Errorf("writing to a process that is gone: %v, want ESRCH", err)
 			}
 		})
+	}
+}
+
+// While a program exits, there is a moment when its memory is gone and it is not a zombie yet.
+// Its files belong to root by then, so this finds something only when not run as root.
+func TestReadingAProgramWhileItExits(t *testing.T) {
+	withoutProcessVM(t, unix.ENOSYS)
+	for range 300 {
+		cmd := exec.Command("true")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		b := make([]byte, 1)
+		for deadline := time.Now().Add(10 * time.Second); !errors.Is(err, unix.ESRCH); {
+			_, err = ReadMem(cmd.Process.Pid, 0x10, b)
+			if err != nil && !errors.Is(err, unix.ESRCH) && !errors.Is(err, unix.EFAULT) || time.Now().After(deadline) {
+				t.Errorf("reading a program that exits: %v, want ESRCH once it is gone", err)
+				break
+			}
+		}
+		cmd.Wait() //nolint:errcheck
+		if t.Failed() {
+			return
+		}
 	}
 }
 
