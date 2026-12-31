@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -19,7 +20,7 @@ func seizeForTest(t *testing.T, pid int) *Tracer {
 	tr.TrapWait, tr.StepWait = 200*time.Millisecond, 200*time.Millisecond
 	if err := tr.Seize(pid); err != nil {
 		if errors.Is(err, unix.EPERM) {
-			t.Skipf("ptrace not permitted here: %v", err)
+			ptracetest.Check(t, err)
 		}
 		t.Fatalf("Seize: %v", err)
 	}

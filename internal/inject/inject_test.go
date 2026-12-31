@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bkaznowski/epochd/internal/procmem"
+	"github.com/bkaznowski/epochd/internal/ptracetest"
 	"github.com/bkaznowski/epochd/internal/trampoline"
 	"github.com/bkaznowski/epochd/internal/vdso"
 )
@@ -368,9 +369,7 @@ func TestWriteSeqlockedKeepsTheSequenceEvenAndRising(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
 	h, err := InjectAtTimeFollowChild(cmd, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Skipf("cannot inject here: %v", err)
-	}
+	ptracetest.Check(t, err)
 	defer func() { cmd.Process.Kill(); cmd.Wait() }() //nolint:errcheck
 
 	seq := func() uint32 {
