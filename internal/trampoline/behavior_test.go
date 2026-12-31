@@ -467,6 +467,7 @@ func TestHooksWaitForEachUpdate(t *testing.T) {
 	atomic.AddUint32(seq, 1)
 
 	mixed, tries, slowest := 0, 0, time.Duration(0)
+	var at []int64 // the updates at which it was mixed
 	for range 250 {
 		const updates = 5
 		var longest time.Duration
@@ -495,6 +496,7 @@ func TestHooksWaitForEachUpdate(t *testing.T) {
 				atomic.StoreInt64(sec, v+1)
 			}
 			atomic.AddUint32(seq, 1)
+			longest = max(longest, time.Since(from)) // the last one can be interrupted too, after now
 		}()
 		<-halfway
 		h.clockGettime(clockRealtime, bufOffset)
@@ -506,6 +508,7 @@ func TestHooksWaitForEachUpdate(t *testing.T) {
 		tries++
 		if s != n {
 			mixed++
+			at = append(at, s-first)
 			slowest = max(slowest, longest)
 		}
 	}
@@ -513,6 +516,6 @@ func TestHooksWaitForEachUpdate(t *testing.T) {
 		t.Skip("the machine is too busy: every writer was interrupted")
 	}
 	if mixed > 0 {
-		t.Errorf("in %d of %d tries the hook returned the seconds of one update and the nanoseconds of another. No update took more than %s, and a hook waits %s for one", mixed, tries, slowest, limit)
+		t.Errorf("in %d of %d tries the hook returned the seconds of one update and the nanoseconds of another. No update took more than %s, and a hook waits %s for one. It was at update %d of 5", mixed, tries, slowest, limit, at)
 	}
 }
