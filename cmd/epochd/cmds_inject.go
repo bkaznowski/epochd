@@ -29,9 +29,9 @@ func cmdInject(args []string) error {
 	if *timeStr == "" {
 		return fmt.Errorf("inject: --time is required")
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("inject", *timeStr)
 	if err != nil {
-		return fmt.Errorf("inject: --time: %v", err)
+		return err
 	}
 
 	if err := checkNotPreloaded(*pid); err != nil {

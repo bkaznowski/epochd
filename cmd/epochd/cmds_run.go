@@ -245,9 +245,9 @@ func cmdRun(args []string) error {
 	if *modeName != modeVDSO && *modeName != modePreload {
 		return fmt.Errorf("run: --mode must be %q or %q, got %q", modeVDSO, modePreload, *modeName)
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("run", *timeStr)
 	if err != nil {
-		return fmt.Errorf("run: --time: %v", err)
+		return err
 	}
 	if *modeName == modePreload {
 		return runPreload(cmdArgs, target, *freeze, info)

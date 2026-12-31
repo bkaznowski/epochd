@@ -209,3 +209,18 @@ func TestInjectSaysWhoTracesTheProcess(t *testing.T) {
 		t.Errorf("an untraced process: %v, want the error unchanged", err)
 	}
 }
+
+// scan --at takes a date alone, so people try that here too.
+func TestTimeFlagSaysWhatItTakes(t *testing.T) {
+	for command, args := range map[string][]string{
+		"run":        {"run", "--", "true"},
+		"inject":     {"inject", "--pid=1"},
+		"docker set": {"docker", "set", "web"},
+		"create":     {"create", "--namespace=ns", "--selector=app=web"},
+		"update":     {"update", "abc"},
+	} {
+		at := len(strings.Fields(command)) // before run's --
+		args = append(append(append([]string{}, args[:at]...), "--time=2030-01-31"), args[at:]...)
+		mustFail(t, args, command+`: --time: "2030-01-31" is not a date and time in RFC 3339, such as 2030-01-31T12:00:00Z`)
+	}
+}

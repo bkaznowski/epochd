@@ -72,9 +72,9 @@ func cmdDockerSet(args []string) error {
 	if *timeStr == "" {
 		return errors.New("docker set: --time is required")
 	}
-	target, err := time.Parse(time.RFC3339, *timeStr)
+	target, err := parseTime("docker set", *timeStr)
 	if err != nil {
-		return fmt.Errorf("docker set: --time: %w", err)
+		return err
 	}
 	if *debug {
 		enableTrace()
