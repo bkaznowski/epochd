@@ -313,9 +313,12 @@ const maxThreads = 10000
 // While the kernel ends threads, as it does for an exec, the list of them in /proc can stop
 // short of those that live on. And the thread that calls exec takes over the id of the main
 // thread, so it can be missed under both. So nothing is concluded from a list in which a
-// thread is missing: the search starts over.
+// thread is missing: the search starts over. The list can also be complete and still
+// mislead, if the thread took over the id after the main thread was looked at. The next
+// look then finds it, so it takes two of them to say that no thread is left.
 func liveThread(pid int) int {
 	dir := "/proc/" + strconv.Itoa(pid)
+	allEnded := 0 // how many looks in a row have found that
 	for range maxThreads {
 		main, ok := readTask(dir + "/stat")
 		if !ok {
@@ -335,7 +338,9 @@ func liveThread(pid int) int {
 				return tid
 			}
 		}
-		if complete {
+		if !complete {
+			allEnded = 0
+		} else if allEnded++; allEnded == 2 {
 			return 0
 		}
 	}

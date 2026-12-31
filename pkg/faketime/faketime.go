@@ -578,7 +578,8 @@ func (s *Session) publish(gen0 uint64, pid int, add func(), apply func(clock) (g
 // program or one of its children started will do too. Tracking makes no difference to this.
 //
 // With tracking, the child processes that pid has already are on the session's clock too
-// when Attach returns.
+// when Attach returns. It waits at most 2 seconds for them, and those that take longer, as
+// one that cannot be stopped at the moment does, follow later.
 //
 // If this program started pid itself, it must not be in cmd.Wait for it meanwhile, in
 // another goroutine: cmd.Wait then takes what the kernel tells Attach for the end of the

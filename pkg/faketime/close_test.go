@@ -274,6 +274,45 @@ func TestAttachIncludesTheChildrenThereAre(t *testing.T) {
 	}
 }
 
+// A child that cannot be stopped must not hold up Attach, and with it Close.
+func TestAttachDoesNotWaitForAStuckChild(t *testing.T) {
+	needTool(t, "sleep")
+	cmd := exec.Command("sh", "-c", `sleep 60 & wait`)
+	killGroup(t, cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	eventually(t, "the child", func() bool {
+		c := childrenOf(cmd.Process.Pid)
+		return len(c) == 1 && processName(c[0]) == "sleep"
+	})
+	stuck := make(chan struct{})
+	hold := func(int) { <-stuck }
+	testBeforeStrayKnown.Store(&hold)
+	defer testBeforeStrayKnown.Store(nil)
+	defer func(d time.Duration) { sweepTimeout = d }(sweepTimeout)
+	sweepTimeout = 50 * time.Millisecond
+
+	s := NewTestSession(t, in2030)
+	attached := make(chan error, 1)
+	go func() { attached <- s.Attach(cmd.Process.Pid) }()
+	select {
+	case err := <-attached:
+		close(stuck)
+		ptracetest.Check(t, err)
+	case <-time.After(20 * time.Second):
+		close(stuck)
+		<-attached
+		t.Fatal("Attach waits for a child that cannot be hooked")
+	}
+	child := childrenOf(cmd.Process.Pid)[0]
+	eventually(t, "the child to follow later", func() bool {
+		now, ok := clockIn(child)
+		return ok && now.Year() == 2030
+	})
+}
+
 // lockedBuffer is a buffer that a logger can write to while a test reads it.
 type lockedBuffer struct {
 	mu  sync.Mutex

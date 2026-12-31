@@ -286,9 +286,17 @@ func attachTracked(name string, pid int, k clock, mainThreadOnly bool) (*ChildTr
 		return nil, fmt.Errorf("faketime: %s pid %d: %w", name, pid, explainPtrace(err))
 	}
 	ct := newChildTracker(newHandle(ih, k), tr, pid, threads, false, mainThreadOnly)
-	<-ct.swept // the children it has already are on the clock too when this returns
+	select {
+	case <-ct.swept: // the children it has already are on the clock too
+	case <-time.After(sweepTimeout):
+	}
 	return ct, nil
 }
+
+// sweepTimeout is how long Attach waits for the children that are there. One that cannot be
+// stopped, because it waits for its vfork child, would hold it up for much longer. The
+// tracker goes on with them in the background.
+var sweepTimeout = 2 * time.Second
 
 // startTracked is StartWithTracking and its variants; name is the one to blame in errors.
 func startTracked(name string, cmd *exec.Cmd, k clock, mainThreadOnly bool) (*ChildTracker, error) {

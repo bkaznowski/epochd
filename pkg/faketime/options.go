@@ -334,6 +334,7 @@ func WithMainThreadTracking() SessionOption {
 // consulted on every call to Session.Start and Session.Attach, and its
 // return value decides whether that specific process is started/attached
 // with tracking. Takes precedence over WithTracking if both are given.
+// It must not call Close on the session, which waits for the Start or Attach.
 func WithTrackingFilter(filter TrackingFilter) SessionOption {
 	return func(s *Session) { s.trackingFilter = filter }
 }

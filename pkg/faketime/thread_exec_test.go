@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // buildLeaderless builds a program whose main thread ends at once. Its other thread waits
@@ -209,4 +210,40 @@ func TestClockChangeLeavesExitsToTheTracker(t *testing.T) {
 	}
 	release()
 	eventually(t, "the tracker to drop the child", func() bool { return ct.handleOf(child) == nil })
+}
+
+// The thread that calls exec takes over the id of the main thread. A look at the threads
+// that falls in that moment must not find that they have all ended.
+func TestLiveThreadDuringAnExec(t *testing.T) {
+	needTool(t, "sleep")
+	bin := buildC(t, "threadexec", `
+#include <pthread.h>
+#include <unistd.h>
+static void *other(void *arg) {
+    usleep(2000);
+    execlp("sleep", "sleep", "60", (char *)0);
+    _exit(1);
+}
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, other, 0);
+    for (;;) pause();
+}
+`, "-pthread")
+	execs := 0
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); execs++ {
+		cmd := exec.Command(bin)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid, ended := cmd.Process.Pid, false
+		for began := time.Now(); !ended && processName(pid) != "sleep" && time.Since(began) < 10*time.Second; {
+			ended = liveThread(pid) == 0
+		}
+		cmd.Process.Kill() //nolint:errcheck
+		cmd.Wait()         //nolint:errcheck
+		if ended {
+			t.Fatalf("after %d execs, a running program was taken for one that has ended", execs)
+		}
+	}
 }
