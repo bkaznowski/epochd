@@ -39,7 +39,7 @@ var runModes = map[string][]string{
 
 // startOnTerminal starts cmd on a new terminal, in its foreground as a shell would, and
 // returns the other end, where a key press is a write.
-func startOnTerminal(t *testing.T, cmd *exec.Cmd) (keys io.Writer) {
+func startOnTerminal(t *testing.T, cmd *exec.Cmd) (keys *os.File) {
 	t.Helper()
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
@@ -70,6 +70,20 @@ func startOnTerminal(t *testing.T, cmd *exec.Cmd) (keys io.Writer) {
 	return master
 }
 
+// resize gives the terminal another height, which must not be the one it has.
+func resize(t *testing.T, terminal *os.File, rows uint16) {
+	t.Helper()
+	raw, err := terminal.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctlErr := raw.Control(func(fd uintptr) {
+		err = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, &unix.Winsize{Row: rows, Col: 80})
+	}); ctlErr != nil || err != nil {
+		t.Fatal(ctlErr, err)
+	}
+}
+
 // start starts cmd, and kills what is left of its session when the test ends.
 func start(t *testing.T, cmd *exec.Cmd) {
 	t.Helper()
@@ -88,6 +102,7 @@ const signalLogger = `
 trap 'echo INT >> log' INT
 trap 'echo QUIT >> log' QUIT
 trap 'echo USR1 >> log' USR1
+trap 'echo WINCH >> log' WINCH
 echo ready >> log
 while [ ! -e stop ]; do sleep 0.02; done
 echo end >> log
@@ -121,7 +136,7 @@ func waitExit(t *testing.T, cmd *exec.Cmd) syscall.WaitStatus {
 	return cmd.ProcessState.Sys().(syscall.WaitStatus)
 }
 
-// Ctrl-C and Ctrl-\ reach the command from the terminal itself. epochd must neither relay
+// Ctrl-C, Ctrl-\ and a new window size reach the command from the terminal itself. epochd must neither relay
 // them as well, nor end before a command that handles them.
 func TestRunLeavesTerminalKeysToTheCommand(t *testing.T) {
 	requireTool(t, "sh")
@@ -140,12 +155,21 @@ func TestRunLeavesTerminalKeysToTheCommand(t *testing.T) {
 				keys := startOnTerminal(t, cmd)
 				awaitLines(t, dir, 1)
 				want, lines := "ready", 1
-				for range 5 {
-					for _, key := range []struct{ press, name string }{{"\x03", "INT"}, {"\x1c", "QUIT"}} {
-						if _, err := io.WriteString(keys, key.press); err != nil {
+				for i := range 5 {
+					for _, key := range []struct{ press, name string }{{"\x03", "INT"}, {"\x1c", "QUIT"}, {"", "WINCH"}} {
+						if key.press == "" {
+							resize(t, keys, uint16(50+i)) //nolint:gosec // small
+						} else if _, err := io.WriteString(keys, key.press); err != nil {
 							t.Fatal(err)
 						}
 						awaitLines(t, dir, lines+1)
+						if key.name == "WINCH" {
+							// The shell can take two that come together for one, so
+							// send one to epochd alone, to see whether it relays it.
+							if err := cmd.Process.Signal(syscall.SIGWINCH); err != nil {
+								t.Fatal(err)
+							}
+						}
 						// epochd relays signals in order, so if it relayed the key too,
 						// that is noted before this one.
 						if err := cmd.Process.Signal(syscall.SIGUSR1); err != nil {
@@ -205,7 +229,9 @@ func TestRunEndsByCtrlCIfTheCommandDoes(t *testing.T) {
 
 // Without a terminal, epochd is all that gets the signal. /dev/null is no terminal, and
 // is what a container or a service has for standard input.
-func TestRunRelaysSIGINTWithoutATerminal(t *testing.T) {
+//
+// SIGWINCH is how the httpd image has `docker stop` end it.
+func TestRunRelaysSignalsWithoutATerminal(t *testing.T) {
 	requireTool(t, "sh")
 	bin := buildEpochd(t)
 	for mode, flags := range runModes {
@@ -217,15 +243,13 @@ func TestRunRelaysSIGINTWithoutATerminal(t *testing.T) {
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 			start(t, cmd) // a nil Stdin is /dev/null
 			awaitLines(t, dir, 1)
-			for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGUSR1} {
+			for i, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGWINCH, syscall.SIGUSR1} {
 				if err := cmd.Process.Signal(sig); err != nil {
 					t.Fatal(err)
 				}
-				if sig == syscall.SIGINT {
-					awaitLines(t, dir, 2)
-				}
+				awaitLines(t, dir, 2+i)
 			}
-			if got, want := awaitLines(t, dir, 3), "ready INT USR1"; got != want {
+			if got, want := awaitLines(t, dir, 4), "ready INT WINCH USR1"; got != want {
 				t.Errorf("the command noted %q, want %q", got, want)
 			}
 			if err := os.WriteFile(filepath.Join(dir, "stop"), nil, 0o600); err != nil {

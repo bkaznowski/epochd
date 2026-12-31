@@ -130,7 +130,7 @@ type signalRelay struct {
 func catchSignals() *signalRelay {
 	outliveReader()
 	r := &signalRelay{ch: make(chan os.Signal, 16), done: make(chan struct{}), interrupted: make(chan struct{})}
-	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2} {
+	for _, sig := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH} {
 		// The command inherits what is ignored, by nohup for one, but not once it is
 		// caught here.
 		if !signal.Ignored(sig) {
@@ -183,19 +183,20 @@ func (r *signalRelay) exit(code int, ws unix.WaitStatus) {
 	exitFunc(code)
 }
 
-// sentByTerminal reports whether the command has had sig already. Ctrl-C and Ctrl-\ go
-// to every process in the terminal's foreground group, which is epochd's own and so the
-// command's. Relaying them would deliver them twice, which many programs read as "force
-// quit".
+// sentByTerminal reports whether the command has had sig already. Ctrl-C, Ctrl-\ and a
+// change of the window's size go to every process in the terminal's foreground group, which
+// is epochd's own and so the command's. Relaying them would deliver them twice, which many
+// programs read as "force quit".
 //
 // A signal sent with kill looks the same from here, and is dropped as well while epochd
 // is in the foreground. As PID 1 it is more likely that `docker stop` sent SIGQUIT, which
-// some images ask for, than that somebody pressed Ctrl-\.
+// some images ask for, than that somebody pressed Ctrl-\. Others ask for SIGWINCH, and a
+// second one of those does no harm.
 func sentByTerminal(sig os.Signal) bool {
 	switch sig {
 	case syscall.SIGINT:
 		return inForeground()
-	case syscall.SIGQUIT:
+	case syscall.SIGQUIT, syscall.SIGWINCH:
 		return os.Getpid() != 1 && inForeground()
 	}
 	return false
