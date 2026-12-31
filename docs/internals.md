@@ -135,6 +135,10 @@ struct. `inject.go` JMP-patches each vDSO function's real entry point to the cor
 helpers; register allocation, spilling and the System V calling convention are left to the
 compiler.
 
+Some sandboxes do not have `process_vm_readv` and `process_vm_writev`, and answer them with
+`ENOSYS`. epochd then uses `/proc/PID/mem`, which the kernel allows to the same processes. It
+does not do so if the calls are refused (`EPERM`).
+
 State struct, shared by all three hooks and written by the Go layer with
 `process_vm_writev`:
 

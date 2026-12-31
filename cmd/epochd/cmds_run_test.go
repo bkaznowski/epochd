@@ -4,6 +4,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -377,5 +379,12 @@ func TestRunPropagatesTheExitStatus(t *testing.T) {
 	ptracetest.Check(t, err)
 	if *code != 3 {
 		t.Errorf("exit status %d, want 3", *code)
+	}
+}
+
+func TestHintForACallThatIsNotThere(t *testing.T) {
+	err := withDoctorHint(fmt.Errorf("inject: %w", syscall.ENOSYS))
+	if !errors.Is(err, syscall.ENOSYS) || !strings.Contains(err.Error(), "--mode=preload") || strings.Contains(err.Error(), "permitted") {
+		t.Errorf("hint missing or wrong, or the error no longer wraps ENOSYS: %v", err)
 	}
 }

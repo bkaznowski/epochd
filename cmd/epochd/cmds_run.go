@@ -37,8 +37,14 @@ func enableTrace() {
 	procmem.SetLogger(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelDebug})))
 }
 
-// withDoctorHint points at epochd doctor when err looks like ptrace being refused.
+// withDoctorHint points at epochd doctor when err looks like ptrace being refused, and says
+// what else there is if the system does not have it.
 func withDoctorHint(err error) error {
+	if errors.Is(err, syscall.ENOSYS) {
+		return fmt.Errorf("%w\n  (this system does not have a call that vdso mode needs, as in some sandboxes and emulators. "+
+			"epochd run --mode=preload does not need it, but works only for dynamically linked programs that are not written in Go. "+
+			"Others need another Linux system. epochd doctor shows what works here)", err)
+	}
 	notExecutable := execFailed(err, syscall.EACCES)
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) && !notExecutable {
 		return fmt.Errorf("%w\n  (ptrace seems not to be permitted here; run epochd doctor to see why)", err)

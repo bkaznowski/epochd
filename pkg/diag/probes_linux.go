@@ -163,7 +163,7 @@ func checkSeccomp(r *Report) {
 	case "0":
 		r.add("seccomp", OK, "no filter", "")
 	case "2":
-		r.add("seccomp", Info, "a filter is active (it must allow ptrace and process_vm_writev for vdso mode; the probe shows whether it does)", "")
+		r.add("seccomp", Info, "a filter is active (it must allow ptrace for vdso mode, and process_vm_readv and process_vm_writev unless it answers those with ENOSYS; the probe shows whether it does)", "")
 	case "1":
 		r.add("seccomp", Warn, "strict mode", "strict seccomp allows almost no system calls")
 	default:
@@ -268,7 +268,9 @@ func probeVDSO(r *Report, date string, timeout time.Duration) {
 			cmd.Wait()         //nolint:errcheck
 		}
 		hint := "see DEBUGGING.md, \"ptrace: operation not permitted\"; the kernel log may show a denial"
-		if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EACCES) {
+		if errors.Is(err, syscall.ENOSYS) {
+			hint = "this system does not have a call that vdso mode needs, as in some sandboxes and emulators; use preload mode for dynamically linked programs that are not written in Go, and another Linux system for the others"
+		} else if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EACCES) {
 			hint = "see DEBUGGING.md; re-run with EPOCHD_PTRACE_DEBUG=1 for the ptrace trace"
 		}
 		r.add(name, Fail, "could not trace and patch "+date+": "+err.Error(), hint)
