@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -356,5 +357,82 @@ func TestEveryThreadIsPausedAfterAttaching(t *testing.T) {
 		if err := tr.DetachAll(allThreads(t, pid)); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestHelperThreads(t *testing.T) {
+	if os.Getenv("EPOCHD_TRACER_HELPER") != "threads" {
+		t.Skip("a helper of other tests")
+	}
+	for range 200 {
+		go func() {
+			runtime.LockOSThread()
+			select {}
+		}()
+	}
+	time.Sleep(time.Hour) // with nothing to wait for, Go would end the program
+}
+
+// The signal waits for each thread of the process. Resuming the process once for each took
+// a million looks for 1,000 threads, while nothing else was traced.
+func TestAPauseIsEndedOnce(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperThreads$")
+	cmd.Env = append(os.Environ(), "EPOCHD_TRACER_HELPER=threads")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	pid := cmd.Process.Pid
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); !ok(); {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+	until("the threads did not start", func() bool { time.Sleep(time.Millisecond); return len(allThreads(t, pid)) > 200 })
+	tr := seizeForTest(t, pid)
+	if _, err := tr.KeepThreads(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.ContUnlessPaused(); err != nil {
+		t.Fatal(err)
+	}
+	state := func() (held, looks int) {
+		tr.do(func() error { held, looks = len(tr.paused.threads), tr.paused.looks; return nil }) //nolint:errcheck // it returns none
+		return held, looks
+	}
+	if err := unix.Kill(pid, unix.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	until("not every thread is held after SIGSTOP", func() bool {
+		tid, ws, err := tr.WaitAnyNonBlocking()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tid == 0 {
+			time.Sleep(100 * time.Microsecond)
+		} else if !tr.JobControl(tid, ws) {
+			sig := int(ws.StopSignal())
+			if int(ws)>>16 != 0 {
+				sig = 0
+			}
+			tr.ContPID(tid, sig) //nolint:errcheck // it may have gone
+		}
+		held, _ := state()
+		return held == len(allThreads(t, pid))
+	})
+	threads, before := state()
+	if err := unix.Kill(pid, unix.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	tr.ContinuePaused()
+	held, after := state()
+	if held != 0 {
+		t.Errorf("%d of %d threads are still held after SIGCONT", held, threads)
+	}
+	if after-before > threads {
+		t.Errorf("looked at threads %d times to resume %d", after-before, threads)
 	}
 }

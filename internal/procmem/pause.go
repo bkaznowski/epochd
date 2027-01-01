@@ -42,6 +42,8 @@ type pauses struct {
 	// What the last look at the other threads of each paused process saw: see endedPauses.
 	seen     map[int]map[int]threadRun
 	nextLook time.Time
+
+	looks int // how many threads continueLocked has looked at, for tests
 }
 
 func isStopSignal(sig unix.Signal) bool {
@@ -175,7 +177,11 @@ func (t *Tracer) continueLocked(pid int) {
 	delete(p.tookSIGCONT, pid)
 	tids, _ := listThreads(pid) // it may have gone
 	for _, tid := range tids {
-		if p.threads[tid] == 0 && stopUnreported(tid) {
+		if p.threads[tid] != 0 {
+			continue
+		}
+		p.looks++
+		if stopUnreported(tid) {
 			if p.old == nil {
 				p.old = make(map[int]bool)
 			}
@@ -207,13 +213,18 @@ func (t *Tracer) HasPaused() (yes bool) {
 // that would have taken it away. If a thread has taken it, see endedPauses.
 func (t *Tracer) ContinuePaused() {
 	t.do(func() error { //nolint:errcheck // it returns none
-		var pids []int
+		// A set, as the signal waits for every thread of the process, and continueLocked
+		// looks at all of them.
+		over := make(map[int]bool)
 		for tid, pid := range t.paused.threads {
-			if sigcontPending(tid) {
-				pids = append(pids, pid)
+			if !over[pid] && sigcontPending(tid) {
+				over[pid] = true
 			}
 		}
-		for _, pid := range append(pids, t.endedPauses()...) {
+		for _, pid := range t.endedPauses() {
+			over[pid] = true
+		}
+		for pid := range over {
 			t.continueLocked(pid)
 		}
 		return nil
