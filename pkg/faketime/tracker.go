@@ -52,6 +52,7 @@ type ChildTracker struct {
 
 	mainThreadOnly bool // only the main thread of each process is attached to
 
+	attached    bool          // and not started, so that there can be children from before
 	swept       chan struct{} // closed after the first sweep
 	log         atomic.Pointer[slog.Logger]
 	strayFails  map[int]int  // how often each child could not be hooked; only the watch loop uses this and the next
@@ -284,7 +285,7 @@ func attachTracked(name string, pid int, k clock, mainThreadOnly bool) (*ChildTr
 	if err != nil {
 		return nil, fmt.Errorf("faketime: %s pid %d: %w", name, pid, explainPtrace(err))
 	}
-	ct := newChildTracker(newHandle(ih, k), tr, pid, threads, false, mainThreadOnly)
+	ct := newChildTracker(newHandle(ih, k), tr, pid, threads, true, false, mainThreadOnly)
 	select {
 	case <-ct.swept: // the children it has already are on the clock too
 	case <-time.After(sweepTimeout):
@@ -322,13 +323,14 @@ func startTracked(name string, cmd *exec.Cmd, k clock, mainThreadOnly bool) (*Ch
 		}
 		return nil, fmt.Errorf("faketime: %s: %w", name, explainPtrace(err))
 	}
-	return newChildTracker(newHandle(ih, k), tr, cmd.Process.Pid, nil, cmd.SysProcAttr.Pdeathsig != 0, mainThreadOnly), nil
+	return newChildTracker(newHandle(ih, k), tr, cmd.Process.Pid, nil, false, cmd.SysProcAttr.Pdeathsig != 0, mainThreadOnly), nil
 }
 
-// newChildTracker starts a tracker for parentPID. forkedOnTracer says the parent was
+// newChildTracker starts a tracker for parentPID. attached says that the parent was running
+// already, so it can have children. forkedOnTracer says the parent was
 // forked on the tracer's own thread and asked for a death signal (Pdeathsig): the
 // thread must then outlive the tracker, see cleanup.
-func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int, forkedOnTracer, mainThreadOnly bool) *ChildTracker {
+func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int, attached, forkedOnTracer, mainThreadOnly bool) *ChildTracker {
 	ct := &ChildTracker{
 		Handle:       h,
 		tracer:       tr,
@@ -342,6 +344,7 @@ func newChildTracker(h *Handle, tr *procmem.Tracer, parentPID int, threads []int
 		strays:       make(map[int]bool),
 		done:         make(chan struct{}),
 
+		attached:       attached,
 		mainThreadOnly: mainThreadOnly,
 
 		swept:       make(chan struct{}),
@@ -396,7 +399,7 @@ func (c *ChildTracker) watchLoop() {
 		// produce no event; find them here (see sweepStrays).
 		if !time.Now().Before(nextSweep) {
 			began := time.Now()
-			c.sweepStrays(nextSweep.IsZero())
+			c.sweepStrays(c.attached && nextSweep.IsZero())
 			firstSweep()
 			wait := 10 * time.Since(began)
 			if wait < strayScanInterval {
