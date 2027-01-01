@@ -47,7 +47,10 @@ const strayScanInterval = 100 * time.Millisecond
 // A stray is not ptrace-attached, so its own fork and exec are not reported.
 // Its children are found by the next sweep; one that execs loses its hooks, and
 // is noticed the same way and hooked afresh.
-func (c *ChildTracker) sweepStrays() {
+//
+// The first sweep of a tracker must see every child there is. Later ones may share what
+// another tracker saw a moment ago.
+func (c *ChildTracker) sweepStrays(first bool) {
 	if c.mainThreadOnly {
 		c.findUntraced()
 	}
@@ -85,6 +88,13 @@ func (c *ChildTracker) sweepStrays() {
 
 	parents := c.trackedPIDs()
 	children := childLister()
+	if !hasChildLists() || testNoChildLists.Load() {
+		var maxAge time.Duration
+		if !first {
+			maxAge = strayScanInterval
+		}
+		children = childrenIn(func() map[int][]int { return everyProcess.childrenByParent(maxAge) })
+	}
 	for i := 0; i < len(parents); i++ {
 		for _, child := range children(parents[i]) {
 			if known[child] || tracerOf(child) != 0 {
@@ -254,11 +264,15 @@ func childLister() func(pid int) []int {
 	if hasChildLists() && !testNoChildLists.Load() {
 		return listedChildren
 	}
-	var children map[int][]int
+	return childrenIn(childrenByParent)
+}
+
+// childrenIn returns a function that looks a process up in what byParent returns, which it
+// calls once, when it is needed.
+func childrenIn(byParent func() map[int][]int) func(pid int) []int {
+	byParent = sync.OnceValue(byParent)
 	return func(pid int) []int {
-		if children == nil {
-			children = childrenByParent()
-		}
+		children := byParent()
 		// One that has exited since may have left its pid to another process.
 		return slices.DeleteFunc(slices.Clone(children[pid]), func(child int) bool { return parentOf(child) != pid })
 	}
@@ -309,6 +323,35 @@ func childrenByParent() map[int][]int {
 		}
 	}
 	return children
+}
+
+// everyProcess is what the trackers share. Each looks for strays ten times a second, and if
+// each then read all of /proc for itself, 20 idle programs would take a whole CPU on a
+// machine with a few hundred processes.
+var everyProcess processScan
+
+type processScan struct {
+	mu       sync.Mutex
+	children map[int][]int // not changed once it is here
+	began    time.Time
+	took     time.Duration
+	scans    int // for tests
+}
+
+// childrenByParent does what the function of that name does, or returns what an earlier
+// call found if that is no older than maxAge. If a scan takes long, an older one will do,
+// so that no more than about a tenth of the time goes into them. With a maxAge of 0, it
+// always looks again.
+func (p *processScan) childrenByParent(maxAge time.Duration) map[int][]int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if maxAge == 0 || p.children == nil || time.Since(p.began) > max(maxAge, 10*p.took) {
+		p.began = time.Now()
+		p.children = childrenByParent()
+		p.took = time.Since(p.began)
+		p.scans++
+	}
+	return p.children
 }
 
 // tracerOf returns the pid of whatever is ptrace-attached to pid, or 0 for

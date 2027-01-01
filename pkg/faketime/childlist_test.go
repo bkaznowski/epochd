@@ -8,6 +8,7 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // Some kernels and sandboxes have no lists of child processes. Children were missed there
@@ -79,6 +80,32 @@ func TestChildrenAreTheSameWithoutTheKernelsLists(t *testing.T) {
 	}
 	if got := find(pids[0] - 1<<20); len(got) != 0 {
 		t.Errorf("children of a process that is not there: %v", got)
+	}
+}
+
+// Every tracker read all of /proc for itself, ten times a second. That took a whole CPU for
+// 20 idle programs, and more the more processes the machine had.
+func TestTrackersShareTheirLookAtEveryProcess(t *testing.T) {
+	needTool(t, "sleep")
+	testNoChildLists.Store(true)
+	defer testNoChildLists.Store(false)
+	s := NewTestSession(t, in2030)
+	const programs = 20
+	for range programs {
+		if err := s.Start(exec.Command("sleep", "60")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scans := func() int {
+		everyProcess.mu.Lock()
+		defer everyProcess.mu.Unlock()
+		return everyProcess.scans
+	}
+	began, before := time.Now(), scans()
+	time.Sleep(time.Second)
+	n, most := scans()-before, int(time.Since(began)/strayScanInterval)+2
+	if n == 0 || n > most {
+		t.Errorf("%d trackers looked at every process %d times, want from 1 to %d", programs, n, most)
 	}
 }
 
