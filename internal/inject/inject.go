@@ -209,7 +209,7 @@ func injectCoreKeepTracer(pid int, sec, nsec int64, mask uint64, everyThread boo
 	if err := tr.SetOptions(options); err != nil {
 		return fail(fmt.Errorf("inject: SetOptions: %w", err))
 	}
-	if err := tr.Cont(0); err != nil {
+	if err := tr.ContUnlessPaused(); err != nil {
 		return fail(fmt.Errorf("inject: Cont parent: %w", err))
 	}
 	return h, tr, threads, nil

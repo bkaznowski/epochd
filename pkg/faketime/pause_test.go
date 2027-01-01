@@ -255,3 +255,45 @@ func TestAttachLeavesAPausedProgramPaused(t *testing.T) {
 		s.Close() //nolint:errcheck
 	}
 }
+
+// The thread that epochd patches the program with is the main one, and was resumed after.
+func TestAttachLeavesAPausedMainThreadPaused(t *testing.T) {
+	for name, opts := range map[string][]SessionOption{
+		"untracked": nil, "every thread": {WithTracking()}, "main thread": {WithMainThreadTracking()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), opts...)
+			defer s.Close() //nolint:errcheck // its error is not what this is about
+			k := newTicker(t)
+			k.cmd = exec.Command("sh", "-c", `while :; do printf x >> "$1"; done`, "sh", k.path)
+			if err := k.cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			wantGrowing := func(when string) {
+				t.Helper()
+				from := len(k.read())
+				for deadline := time.Now().Add(10 * time.Second); len(k.read()) == from; time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: the program does not run", when)
+					}
+				}
+			}
+			wantGrowing("at first")
+			k.signal(syscall.SIGSTOP)
+			k.wantPaused("after SIGSTOP", 50*time.Millisecond)
+			before := len(k.read())
+			ptracetest.Check(t, s.Attach(k.cmd.Process.Pid))
+			time.Sleep(150 * time.Millisecond)
+			if after := len(k.read()); after != before {
+				t.Fatalf("once attached to, the paused program wrote %d bytes", after-before)
+			}
+			k.signal(syscall.SIGCONT)
+			wantGrowing("after SIGCONT")
+
+			k.signal(syscall.SIGSTOP)
+			k.wantPaused("after another SIGSTOP", 50*time.Millisecond)
+			k.signal(syscall.SIGCONT)
+			wantGrowing("after another SIGCONT")
+		})
+	}
+}

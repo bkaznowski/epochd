@@ -308,6 +308,10 @@ When both signals come close together, a stop can be reported after the `SIGCONT
 So epochd also looks at the other threads: a pause stops them all, and if one still runs or
 sleeps, the pause is over and the rest are resumed.
 
+A program can be paused already when epochd attaches to it. Its main thread runs the code that
+patches the program, and then has to be paused again. So epochd asks it to stop once more
+before it resumes it, and the kernel says at that stop whether the program is still paused.
+
 ## Torn reads
 
 **State reads are a seqlock.** A `SetTime` racing with a concurrent `clock_gettime`
