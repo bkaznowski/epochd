@@ -123,7 +123,8 @@ func TestBadMaxWorkersFailsWhateverTestMainDoes(t *testing.T) {
 // go test does not show the log of a test that is still running at the timeout.
 func TestStallIsShownWhenTheRunTimesOut(t *testing.T) {
 	t.Parallel()
-	out, ok := child(t, "New before Run", "TestChildStuck", "-test.v=false", "-test.timeout=5s")
+	out, ok := child(t, "New before Run", "TestChildStuck", "-test.v=false", "-test.timeout=5s",
+		"-test.parallel=4") // with one worker, the tests would wait for that: see TestStuckWorkersAreNamed
 	if ok || !strings.Contains(out, "test timed out") ||
 		strings.Count(out, "waited 200ms for TestChildStuck/holder, still running") != 1 {
 		t.Error(out)

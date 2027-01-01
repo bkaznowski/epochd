@@ -384,7 +384,7 @@ func (c *ChildTracker) watchLoop() {
 	firstSweep := sync.OnceFunc(func() { close(c.swept) })
 	defer firstSweep()
 
-	var nextSweep time.Time
+	var nextSweep time.Time // zero before the first
 	for {
 		select {
 		case <-c.done:
@@ -396,7 +396,7 @@ func (c *ChildTracker) watchLoop() {
 		// produce no event; find them here (see sweepStrays).
 		if !time.Now().Before(nextSweep) {
 			began := time.Now()
-			c.sweepStrays()
+			c.sweepStrays(nextSweep.IsZero())
 			firstSweep()
 			wait := 10 * time.Since(began)
 			if wait < strayScanInterval {
