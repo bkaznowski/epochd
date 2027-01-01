@@ -40,6 +40,17 @@ jobs:
           EPOCHD_RANDOM_TIME: 3m
         run: go test -race -count=1 -v -run '^TestSessionInRandomOrder$' .
 
+      # Some kernels and sandboxes do not list the children of a process. No runner is like
+      # that, and what goes wrong there is not seen anywhere else.
+      - name: Test without the kernel's lists of child processes
+        if: success() || failure()
+        env:
+          EPOCHD_NO_CHILD_LISTS: "1"
+          EPOCHD_REQUIRE_PTRACE: "1"
+        run: |
+          (cd pkg/faketime && go test -race -count=1 -skip "$(sh ../../scripts/timed-tests.sh pattern)" .)
+          sh scripts/timed-tests.sh
+
       - name: Repeat the tests, several at once
         if: success() || failure()
         env:
