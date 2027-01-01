@@ -90,22 +90,40 @@ func TestTrackersShareTheirLookAtEveryProcess(t *testing.T) {
 	testNoChildLists.Store(true)
 	defer testNoChildLists.Store(false)
 	s := NewTestSession(t, in2030)
-	const programs = 20
-	for range programs {
-		if err := s.Start(exec.Command("sleep", "60")); err != nil {
-			t.Fatal(err)
-		}
-	}
 	scans := func() int {
 		everyProcess.mu.Lock()
 		defer everyProcess.mu.Unlock()
 		return everyProcess.scans
 	}
 	began, before := time.Now(), scans()
+	const programs = 20
+	for range programs {
+		if err := s.Start(exec.Command("sleep", "60")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	time.Sleep(time.Second)
 	n, most := scans()-before, int(time.Since(began)/strayScanInterval)+2
 	if n == 0 || n > most {
 		t.Errorf("%d trackers looked at every process %d times, want from 1 to %d", programs, n, most)
+	}
+}
+
+// An attach must find every child there is, however recent the last look was.
+func TestAFreshLookIsNotAnOldOne(t *testing.T) {
+	var p processScan
+	p.childrenByParent(false)
+	p.childrenByParent(false)
+	if p.scans != 1 {
+		t.Errorf("looked %d times in a row, want once", p.scans)
+	}
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }() //nolint:errcheck
+	if !slices.Contains(p.childrenByParent(true)[syscall.Getpid()], cmd.Process.Pid) {
+		t.Error("a fresh look did not find a new child")
 	}
 }
 

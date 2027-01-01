@@ -48,9 +48,9 @@ const strayScanInterval = 100 * time.Millisecond
 // Its children are found by the next sweep; one that execs loses its hooks, and
 // is noticed the same way and hooked afresh.
 //
-// The first sweep of a tracker must see every child there is. Later ones may share what
+// After an attach, the first sweep must see every child there is. Others may share what
 // another tracker saw a moment ago.
-func (c *ChildTracker) sweepStrays(first bool) {
+func (c *ChildTracker) sweepStrays(all bool) {
 	if c.mainThreadOnly {
 		c.findUntraced()
 	}
@@ -89,11 +89,7 @@ func (c *ChildTracker) sweepStrays(first bool) {
 	parents := c.trackedPIDs()
 	children := childLister()
 	if !hasChildLists() || testNoChildLists.Load() {
-		var maxAge time.Duration
-		if !first {
-			maxAge = strayScanInterval
-		}
-		children = childrenIn(func() map[int][]int { return everyProcess.childrenByParent(maxAge) })
+		children = childrenIn(func() map[int][]int { return everyProcess.childrenByParent(all) })
 	}
 	for i := 0; i < len(parents); i++ {
 		for _, child := range children(parents[i]) {
@@ -312,9 +308,14 @@ func listedChildren(pid int) []int {
 // childrenByParent looks at every process to see who its parent is.
 func childrenByParent() map[int][]int {
 	children := map[int][]int{}
-	dirs, _ := filepath.Glob("/proc/[0-9]*") // the pattern is valid
-	for _, dir := range dirs {
-		pid, err := strconv.Atoi(filepath.Base(dir))
+	proc, err := os.Open("/proc")
+	if err != nil {
+		return children
+	}
+	defer proc.Close()
+	names, _ := proc.Readdirnames(-1)
+	for _, name := range names {
+		pid, err := strconv.Atoi(name)
 		if err != nil {
 			continue
 		}
@@ -339,13 +340,18 @@ type processScan struct {
 }
 
 // childrenByParent does what the function of that name does, or returns what an earlier
-// call found if that is no older than maxAge. If a scan takes long, an older one will do,
-// so that no more than about a tenth of the time goes into them. With a maxAge of 0, it
-// always looks again.
-func (p *processScan) childrenByParent(maxAge time.Duration) map[int][]int {
+// call found if that is recent. Some machines have thousands of processes, many of them
+// zombies, so no more than about a twentieth of the time goes into this. With fresh, what it
+// returns was looked up after the call.
+func (p *processScan) childrenByParent(fresh bool) map[int][]int {
+	called := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if maxAge == 0 || p.children == nil || time.Since(p.began) > max(maxAge, 10*p.took) {
+	recent := called.Sub(p.began) < max(strayScanInterval, 20*p.took)
+	if fresh {
+		recent = p.began.After(called) // another call has looked while this one waited for it
+	}
+	if p.children == nil || !recent {
 		p.began = time.Now()
 		p.children = childrenByParent()
 		p.took = time.Since(p.began)
@@ -466,17 +472,25 @@ func readTask(file string) (t task, ok bool) {
 
 // parentOf returns the pid of the process that started pid, or 0 if it cannot be read.
 func parentOf(pid int) int {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	// Without os.ReadFile, and from stat and not status, this takes less than half the time.
+	fd, err := syscall.Open("/proc/"+strconv.Itoa(pid)+"/stat", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return 0
 	}
-	for line := range bytes.SplitSeq(b, []byte("\n")) {
-		if rest, ok := bytes.CutPrefix(line, []byte("PPid:")); ok {
-			n, _ := strconv.Atoi(string(bytes.TrimSpace(rest)))
-			return n
-		}
+	defer syscall.Close(fd) //nolint:errcheck // it was only read
+	var buf [512]byte       // more than what comes before the parent can take
+	n, err := syscall.Read(fd, buf[:])
+	if err != nil {
+		return 0
 	}
-	return 0
+	// "pid (comm) state ppid ...": see readTask.
+	b := buf[:n]
+	f := bytes.Fields(b[bytes.LastIndexByte(b, ')')+1:])
+	if len(f) < 2 {
+		return 0
+	}
+	parent, _ := strconv.Atoi(string(f[1]))
+	return parent
 }
 
 // warnAboutChildren logs which processes have children that the clock change just made did
