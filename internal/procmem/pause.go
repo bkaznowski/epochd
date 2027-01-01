@@ -31,16 +31,19 @@ const PauseInterval = 20 * time.Millisecond
 type pauses struct {
 	threads map[int]int // the process of each thread that is left in its group stop
 
-	// continued has an entry for each process since its last SIGCONT, with the threads that
-	// it resumed. The stop of another thread can be reported after the SIGCONT that ended it.
-	continued map[int]map[int]bool
+	// old has the threads of which the stop that is reported next is from before the last
+	// pause, or from one that is over: see continueLocked.
+	old map[int]bool
 
-	// resumedOnce has the processes that have gone on after a SIGCONT: see endedPauses.
-	resumedOnce map[int]bool
+	// tookSIGCONT has, for a process with paused threads, the one that last reported a
+	// SIGCONT. It goes on, and if it can exit, there is no pause.
+	tookSIGCONT map[int]int
 
 	// What the last look at the other threads of each paused process saw: see endedPauses.
 	seen     map[int]map[int]threadRun
 	nextLook time.Time
+
+	looks int // how many threads continueLocked has looked at, for tests
 }
 
 func isStopSignal(sig unix.Signal) bool {
@@ -62,20 +65,31 @@ func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 	p := &t.paused
 	switch {
 	case ws.Exited() || ws.Signaled():
+		for pid, taker := range p.tookSIGCONT {
+			if taker == tid {
+				t.continueLocked(pid)
+			}
+		}
+		delete(p.tookSIGCONT, tid)
 		delete(p.threads, tid)
-		delete(p.continued, tid)
-		delete(p.resumedOnce, tid)
-		return true
-	case ws.Continued():
-		t.continueLocked(ThreadGroup(tid))
+		delete(p.old, tid)
 		return true
 	case !ws.Stopped():
 		return true
 	}
 
+	old := p.old[tid]
+	delete(p.old, tid)
 	sig, event := ws.StopSignal(), int(ws)>>16&0xff
 	if sig == unix.SIGCONT && event == 0 {
-		t.continueLocked(ThreadGroup(tid))
+		// Its pause need not be over: another SIGSTOP can have come since, and have been
+		// reported first, as each thread reports its own stops. ContinuePaused finds out.
+		if _, held := p.threads[tid]; !held {
+			if p.tookSIGCONT == nil {
+				p.tookSIGCONT = make(map[int]int)
+			}
+			p.tookSIGCONT[ThreadGroup(tid)] = tid
+		}
 		return false
 	}
 	if !isStopSignal(sig) || event != 0 && event != unix.PTRACE_EVENT_STOP {
@@ -83,18 +97,25 @@ func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 	}
 	pid := ThreadGroup(tid)
 	if event == 0 && !inGroupStop(tid) {
-		delete(p.continued, pid) // a new signal: the stops that follow are its own
+		// Threads that are paused take no signals, so an earlier pause is over. The new one
+		// begins when this signal is passed on. If this stop is an old one, that has
+		// happened already, or happens with another that has yet to be reported.
+		if !old {
+			t.continueLocked(pid)
+		}
 		return false
 	}
-	if resumed, ok := p.continued[pid]; ok && !resumed[tid] {
-		resumed[tid] = true
+	if old {
 		return false
 	}
-	delete(p.continued, pid)
 	if p.threads == nil {
 		p.threads = make(map[int]int)
 	}
 	p.threads[tid] = pid
+	delete(p.seen, pid) // what its threads did before the pause tells nothing
+	if p.tookSIGCONT[pid] == tid {
+		delete(p.tookSIGCONT, pid)
+	}
 	dbg(tid, "paused by %v", sig)
 	return true
 }
@@ -106,15 +127,36 @@ func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 // The tracer cannot look whether the process is paused, as the stops in which it patches a
 // program hide that. But the kernel knows, and tells at the next stop.
 func (t *Tracer) ContUnlessPaused() error {
-	return t.do(func() error {
-		if e := unix.PtraceInterrupt(t.pid); e != nil {
-			return fmt.Errorf("procmem: PTRACE_INTERRUPT before PTRACE_CONT: %w", e)
-		}
-		if e := unix.PtraceCont(t.pid, 0); e != nil {
-			return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
+	return t.do(func() error { return contUnlessPaused(t.pid) })
+}
+
+func contUnlessPaused(tid int) error {
+	if e := unix.PtraceInterrupt(tid); e != nil {
+		return fmt.Errorf("procmem: PTRACE_INTERRUPT before PTRACE_CONT: %w", e)
+	}
+	if e := unix.PtraceCont(tid, 0); e != nil {
+		return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
+	}
+	return nil
+}
+
+// IsBirthStop reports whether tid, which has stopped with SIGSTOP, did so because it is new.
+// The kernel gives each thread and process that it attaches the tracer to a SIGSTOP of its
+// own, which the tracer must not pass on. That one has no sender.
+//
+// It need not come: a SIGCONT takes it away like any other. The first SIGSTOP of a thread can
+// then be one that somebody sent to the program. Only if it was sent from outside the PID
+// namespace, by root, does it look the same.
+func (t *Tracer) IsBirthStop(tid int) (yes bool) {
+	t.do(func() error { //nolint:errcheck // it returns none
+		info := signalInfo(tid) // empty in a group stop
+		yes = info.signo == int32(unix.SIGSTOP) && info.code == 0 && info.pid == 0 && info.uid == 0
+		if yes {
+			delete(t.paused.old, tid) // JobControl is not called for it
 		}
 		return nil
 	})
+	return yes
 }
 
 // inGroupStop tells the two stops for a signal such as SIGSTOP apart, for a thread that is
@@ -125,25 +167,30 @@ func inGroupStop(tid int) bool {
 	return errors.Is(e, unix.EINVAL)
 }
 
-// continueLocked resumes the threads of pid that are paused.
+// continueLocked resumes the threads of pid that are paused, when their pause is over.
+//
+// Others can have stopped for it as well, which has not been reported yet. Those must not be
+// taken for paused when it is. A thread that is resumed stops again if there is a new pause by
+// then, as the kernel remembers. But one that has already stopped for the new pause would not.
 func (t *Tracer) continueLocked(pid int) {
 	p := &t.paused
-	if p.resumedOnce == nil {
-		p.resumedOnce = make(map[int]bool)
-	}
-	p.resumedOnce[pid] = true
-	resumed := p.continued[pid]
-	if resumed == nil {
-		resumed = make(map[int]bool)
-		if p.continued == nil {
-			p.continued = make(map[int]map[int]bool)
+	delete(p.tookSIGCONT, pid)
+	tids, _ := listThreads(pid) // it may have gone
+	for _, tid := range tids {
+		if p.threads[tid] != 0 {
+			continue
 		}
-		p.continued[pid] = resumed
+		p.looks++
+		if stopUnreported(tid) {
+			if p.old == nil {
+				p.old = make(map[int]bool)
+			}
+			p.old[tid] = true
+		}
 	}
 	for tid, of := range p.threads {
 		if of == pid {
 			delete(p.threads, tid)
-			resumed[tid] = true
 			dbg(tid, "continued")
 			unix.PtraceCont(tid, 0) //nolint:errcheck // it may have been killed
 		}
@@ -161,17 +208,23 @@ func (t *Tracer) HasPaused() (yes bool) {
 
 // ContinuePaused resumes the paused processes that have been sent SIGCONT.
 //
-// WaitAnyNonBlocking reports most of those as well, but only once, and the process's parent
-// can be told instead. The signal itself cannot be taken while all threads are stopped.
+// It goes by how things are now, and not by what has been reported. While all threads are
+// stopped, none can take the signal. It then still waits, and was sent after any SIGSTOP, as
+// that would have taken it away. If a thread has taken it, see endedPauses.
 func (t *Tracer) ContinuePaused() {
 	t.do(func() error { //nolint:errcheck // it returns none
-		var pids []int
+		// A set, as the signal waits for every thread of the process, and continueLocked
+		// looks at all of them.
+		over := make(map[int]bool)
 		for tid, pid := range t.paused.threads {
-			if sigcontPending(tid) {
-				pids = append(pids, pid)
+			if !over[pid] && sigcontPending(tid) {
+				over[pid] = true
 			}
 		}
-		for _, pid := range append(pids, t.endedPauses()...) {
+		for _, pid := range t.endedPauses() {
+			over[pid] = true
+		}
+		for pid := range over {
 			t.continueLocked(pid)
 		}
 		return nil
@@ -189,13 +242,15 @@ type threadRun struct {
 //
 // Stops are not reported in the order in which they happen. When SIGSTOP and SIGCONT come
 // close together, a stop can be reported after the SIGCONT that ended it, even twice for one
-// thread, and it looks like that of a new pause. No other SIGCONT would come for it.
+// thread, and it looks like that of a new pause. No other SIGCONT would come for it. Or the
+// SIGCONT is the one reported late, when there is a new pause.
 //
 // A pause stops every thread, and wakes those that sleep to do so. So once one thread is in
 // its group stop, another that sleeps, or uses the CPU, shows that there is no pause. A
 // thread that was resumed too early stops again by itself, as the kernel remembers.
 //
-// This is for processes that have had a SIGCONT, as nothing else ends a pause.
+// The others can also have exited since the SIGCONT. Then the kernel has to know: see
+// continuedSinceLastPause.
 func (t *Tracer) endedPauses() (ended []int) {
 	p := &t.paused
 	if len(p.threads) == 0 {
@@ -208,31 +263,60 @@ func (t *Tracer) endedPauses() (ended []int) {
 	}
 	seen := make(map[int]map[int]threadRun)
 	for _, pid := range p.threads {
-		if seen[pid] != nil || !p.resumedOnce[pid] {
+		if seen[pid] != nil {
 			continue
 		}
 		seen[pid] = make(map[int]threadRun)
+		allHeld := true
 		tids, _ := listThreads(pid) // it may have gone
 		for _, tid := range tids {
 			if _, held := p.threads[tid]; held {
 				continue
 			}
 			now, ok := readThreadRun(tid)
-			if !ok {
+			if !ok || now.state == 'Z' || now.state == 'X' {
 				continue
 			}
+			allHeld = false
 			seen[pid][tid] = now
 			if before, ok := p.seen[pid][tid]; ok &&
-				(now.state == 'S' && before.state == 'S' || now.cpuTime > before.cpuTime) {
+				(now.state == 'S' && before.state == 'S' || now.state == 'R' && now.cpuTime > before.cpuTime) {
 				ended = append(ended, pid)
 				break
 			}
+		}
+		if allHeld && continuedSinceLastPause(pid) {
+			ended = append(ended, pid)
 		}
 	}
 	p.seen = seen
 	// A program can have thousands of threads.
 	p.nextLook = time.Now().Add(max(PauseInterval, 10*time.Since(began)))
 	return ended
+}
+
+// stopUnreported reports whether the tracee tid has stopped for a signal such as SIGSTOP, and
+// WaitAny or WaitAnyNonBlocking has yet to report it.
+func stopUnreported(tid int) bool {
+	info := peekWait(tid, unix.WSTOPPED)
+	return info.pid != 0 && isStopSignal(unix.Signal(info.status&0x7f))
+}
+
+// continuedSinceLastPause reports whether a SIGCONT has ended a pause of pid, and no pause has
+// been completed since. The kernel forgets the SIGCONT once every thread has stopped for the
+// next SIGSTOP, so if all have stopped, this tells whether it was for that or for an old one.
+//
+// It also forgets it once it has told the parent of the process, if that asks. This does not
+// make it forget, and WaitAny and WaitAnyNonBlocking do not ask.
+func continuedSinceLastPause(pid int) bool {
+	return peekWait(pid, unix.WCONTINUED).pid != 0
+}
+
+// peekWait returns what a wait for the tracee tid would, and leaves it to be waited for.
+func peekWait(tid int, what uintptr) (info childInfo) {
+	unix.Syscall6(unix.SYS_WAITID, unix.P_PID, uintptr(tid), uintptr(unsafe.Pointer(&info)), //nolint:errcheck // empty then
+		what|unix.WNOHANG|unix.WNOWAIT|unix.WNOTHREAD|unix.WALL, 0, 0)
+	return info
 }
 
 // readThreadRun reads how thread tid is doing. It returns false if the thread has gone, or

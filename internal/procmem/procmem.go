@@ -671,14 +671,14 @@ func (t *Tracer) ReleaseThreads() error {
 }
 
 // KeepThreads sets ptrace options on every thread Seize stopped except the primary
-// tracee and resumes them, still attached. It returns their ids: from here on their stops
-// are the caller's to collect, and they are the caller's to detach.
+// tracee and resumes them, still attached, like ContUnlessPaused. It returns their ids:
+// from here on their stops are the caller's to collect, and they are the caller's to detach.
 func (t *Tracer) KeepThreads(opts int) (tids []int, err error) {
 	err = t.do(func() error {
 		for _, tid := range t.threads {
 			e := unix.PtraceSetOptions(tid, opts)
 			if e == nil {
-				e = unix.PtraceCont(tid, 0)
+				e = contUnlessPaused(tid)
 			}
 			if e != nil && !isNoProcess(e) {
 				return fmt.Errorf("procmem: keeping thread %d: %w", tid, e)
@@ -1078,7 +1078,7 @@ func (t *Tracer) SetOptions(opts int) error {
 // concurrently tracked process trees (e.g. Postgres, Redpanda, and a mix of
 // Go/Python services all under one Session) silently hanging.
 //
-// Also passes WUNTRACED, WCONTINUED, and WALL/__WALL: heavily multi-threaded
+// Also passes WUNTRACED and WALL/__WALL: heavily multi-threaded
 // tracees (e.g. Redpanda's Seastar reactor, one thread per shard) rely on
 // wait4 reporting stop/continue transitions for clone-created threads, not
 // just SIGCHLD-signaling children — the default filtering otherwise applied
@@ -1087,7 +1087,7 @@ func (t *Tracer) WaitAnyNonBlocking() (int, unix.WaitStatus, error) {
 	var ws unix.WaitStatus
 	var pid int
 	err := t.do(func() error {
-		p, e := unix.Wait4(-1, &ws, unix.WNOHANG|unix.WNOTHREAD|unix.WUNTRACED|unix.WCONTINUED|unix.WALL, nil)
+		p, e := unix.Wait4(-1, &ws, unix.WNOHANG|unix.WNOTHREAD|unix.WUNTRACED|unix.WALL, nil)
 		if e != nil {
 			return fmt.Errorf("procmem: wait4(-1, WNOHANG|WNOTHREAD): %w", e)
 		}
@@ -1138,7 +1138,7 @@ func (t *Tracer) WaitAny() (int, unix.WaitStatus, error) {
 	var pid int
 	err := t.do(func() error {
 		for {
-			p, e := unix.Wait4(-1, &ws, unix.WNOTHREAD|unix.WCONTINUED|unix.WALL, nil)
+			p, e := unix.Wait4(-1, &ws, unix.WNOTHREAD|unix.WALL, nil)
 			if errors.Is(e, unix.EINTR) {
 				continue
 			}

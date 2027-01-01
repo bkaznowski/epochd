@@ -304,13 +304,29 @@ undo the pause by resuming them. It leaves them stopped until the program is sen
 which it looks for every 20 ms: the kernel does not tell a tracer of it while every thread is
 stopped. `PTRACE_LISTEN` would, but does not work for a program that the tracer started.
 
-When both signals come close together, a stop can be reported after the `SIGCONT` that ended it.
-So epochd also looks at the other threads: a pause stops them all, and if one still runs or
-sleeps, the pause is over and the rest are resumed.
+When both signals come close together, they can be reported in the wrong order, as each thread
+reports its own: a stop after the `SIGCONT` that ended it, or a `SIGCONT` after the next
+`SIGSTOP`. So epochd does not go by the reports. It resumes the program if a `SIGCONT` still
+waits, as a later `SIGSTOP` would have taken it away. It also looks at the other threads: a
+pause stops them all, and if one still runs or sleeps, the pause is over. If all have stopped,
+it asks the kernel, which remembers a `SIGCONT` until the next pause is complete.
 
-A program can be paused already when epochd attaches to it. Its main thread runs the code that
-patches the program, and then has to be paused again. So epochd asks it to stop once more
-before it resumes it, and the kernel says at that stop whether the program is still paused.
+That last answer can be missing. If epochd attached to the program, and the program's own
+parent asks to be told when it goes on, as shells can, the kernel may tell the parent first and
+then forget the `SIGCONT`. If the thread that took the signal has exited as well, nothing shows
+that the pause is over, and the program stays stopped until the next `SIGCONT`.
+
+A new pause begins when epochd passes the `SIGSTOP` on. So any stop that a thread has made by
+then, reported or not, is from an earlier one, and that thread is resumed.
+
+Each new thread begins with a `SIGSTOP` from the kernel, which epochd does not pass on. A
+`SIGCONT` takes that one away too, so the first `SIGSTOP` of a thread can be a real one. The
+kernel's own has no sender.
+
+A program can be paused already when epochd attaches to it, or be on the way to it. Its main
+thread runs the code that patches the program, and then has to be paused again. So epochd asks
+every thread it keeps to stop once more before it resumes them, and the kernel says at that
+stop whether the program is still paused.
 
 ## Torn reads
 

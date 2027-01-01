@@ -468,7 +468,8 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 	// parent was attached to rather than started. A signal can arrive before it. If the
 	// program is being paused at that moment, PTRACE_EVENT_STOP comes with that signal.
 	if ws.Stopped() && (sig == syscall.SIGSTOP || event == unix.PTRACE_EVENT_STOP) {
-		if c.firstStop(tid) && (event == 0 || sig == syscall.SIGTRAP) {
+		birth := event != 0 || c.tracer.IsBirthStop(tid)
+		if c.firstStop(tid, birth) && birth && (event == 0 || sig == syscall.SIGTRAP) {
 			c.tracer.ContPID(tid, 0) //nolint:errcheck
 			return
 		}
@@ -525,12 +526,15 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 	c.tracer.ContPID(tid, 0) //nolint:errcheck
 }
 
-// firstStop reports whether a stop of tid is the one it began life with, and if tid has
-// not been announced yet, enters it in the books.
-func (c *ChildTracker) firstStop(tid int) bool {
+// firstStop reports whether a stop of tid is its first, and if tid has not been announced
+// yet, enters it in the books. birth is false for one that it did not begin life with: that
+// one can still come.
+func (c *ChildTracker) firstStop(tid int, birth bool) bool {
 	c.mu.Lock()
 	pending := c.pendingStop[tid]
-	delete(c.pendingStop, tid)
+	if birth {
+		delete(c.pendingStop, tid)
+	}
 	_, thread := c.threads[tid]
 	known := thread || (c.handleOfLocked(tid) != nil && !c.strays[tid])
 	c.mu.Unlock()
@@ -540,6 +544,9 @@ func (c *ChildTracker) firstStop(tid int) bool {
 	c.add(tid, parentOf(tid))
 	c.mu.Lock()
 	c.early[tid] = true
+	if !birth {
+		c.pendingStop[tid] = true
+	}
 	c.mu.Unlock()
 	return true
 }

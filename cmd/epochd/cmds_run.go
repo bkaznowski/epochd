@@ -532,7 +532,7 @@ func runWatchLoop(
 			continue
 		}
 
-		first := !seen[tid] && ws.Stopped() && ws.StopSignal() == syscall.SIGSTOP
+		first := !seen[tid] && ws.Stopped() && ws.StopSignal() == syscall.SIGSTOP && tr.IsBirthStop(tid)
 		leave := !first && tr.JobControl(tid, ws)
 		if ws.Exited() || ws.Signaled() {
 			delete(seen, tid)

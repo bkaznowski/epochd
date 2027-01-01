@@ -5,6 +5,7 @@ package faketime
 import (
 	"bytes"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,7 @@ func newTicker(t *testing.T) *ticker {
 	t.Cleanup(func() {
 		if k.cmd.Process != nil {
 			k.cmd.Process.Kill() //nolint:errcheck
+			k.cmd.Wait()         //nolint:errcheck // killed, or collected already
 		}
 	})
 	return k
@@ -296,4 +298,50 @@ func TestAttachLeavesAPausedMainThreadPaused(t *testing.T) {
 			wantGrowing("after another SIGCONT")
 		})
 	}
+}
+
+// However close together SIGSTOP and SIGCONT come, the one sent last counts.
+func TestTheLastOfManyPausesCounts(t *testing.T) {
+	for name, opt := range map[string]SessionOption{"every thread": WithTracking(), "main thread": WithMainThreadTracking()} {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), opt)
+			defer s.Close() //nolint:errcheck // its error is not what this is about
+			k := newTicker(t)
+			ptracetest.Check(t, s.Start(k.cmd))
+			k.wantRunning("at first")
+			pause := func() { time.Sleep(time.Duration(rand.Intn(400)) * time.Microsecond) }
+			for range 30 {
+				for range 1 + rand.Intn(12) {
+					k.signal(syscall.SIGSTOP)
+					pause()
+					k.signal(syscall.SIGCONT)
+					pause()
+				}
+				k.signal(syscall.SIGSTOP)
+				k.wantPaused("after the last SIGSTOP", 50*time.Millisecond)
+				k.signal(syscall.SIGCONT)
+				k.wantRunning("after the last SIGCONT")
+			}
+		})
+	}
+}
+
+// A new thread begins with a SIGSTOP that the tracker swallows. A SIGCONT can take that away,
+// and the tracker then swallowed the next, which paused nothing.
+func TestAPauseIsNotTakenForTheStartOfAThread(t *testing.T) {
+	k := newTicker(t)
+	ct, err := StartWithTracking(k.cmd, time.Now().Add(time.Hour))
+	ptracetest.Check(t, err)
+	defer ct.Close() //nolint:errcheck // its error is not what this is about
+	k.wantRunning("at first")
+	ct.mu.Lock()
+	ct.pendingStop[ct.parentPID] = true
+	for tid := range ct.threads {
+		ct.pendingStop[tid] = true
+	}
+	ct.mu.Unlock()
+	k.signal(syscall.SIGSTOP)
+	k.wantPaused("after SIGSTOP", 50*time.Millisecond)
+	k.signal(syscall.SIGCONT)
+	k.wantRunning("after SIGCONT")
 }
