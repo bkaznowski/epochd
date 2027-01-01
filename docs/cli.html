@@ -37,6 +37,8 @@
 <pre><code class="sh">go install github.com/bkaznowski/epochd/cmd/epochd@latest</code></pre>
 <p>The downloads are signed from v0.30.2 on. To check that epochd’s release workflow made a file you downloaded, use <a href="https://cli.github.com">GitHub’s command line tool</a>:</p>
 <pre><code class="sh">gh attestation verify epochd_linux_amd64.tar.gz --repo bkaznowski/epochd</code></pre>
+<p>The container image is signed in releases after v0.30.4. Put the version you use in place of <code>vX.Y.Z</code>:</p>
+<pre><code class="sh">gh attestation verify oci://ghcr.io/bkaznowski/epochd-cli:vX.Y.Z --repo bkaznowski/epochd</code></pre>
 
 <h2 id="run">Run a command</h2>
 <p>No root and no cluster needed. Linux only.</p>
