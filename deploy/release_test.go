@@ -62,10 +62,19 @@ if [ "$1" = api ]; then
   exit
 fi
 if [ "$1 $2" = "release view" ]; then exit 1; fi # no page yet
+if [ "$1 $2" = "attestation verify" ]; then
+  echo "gh $*" >> "$LOG"
+  [[ -z "$UNSIGNED" || "$3" != *"$UNSIGNED"* ]]; exit
+fi
 echo "gh $*" >> "$LOG"
 `
 
 const fakeDocker = `#!/usr/bin/env bash
+case "$*" in
+  *"imagetools inspect --raw"*)
+    echo '{"manifests":[{"platform":{"architecture":"amd64"}},{"platform":{"architecture":"arm64"}}]}'; exit ;;
+  *"imagetools inspect --format"*) echo "sha256:abc"; exit ;;
+esac
 echo "docker $*" >> "$LOG"
 `
 
@@ -173,6 +182,85 @@ func TestOnlyTheNewestReleaseBecomesLatest(t *testing.T) {
 	}
 }
 
+// CI signs the agent and controller images, and people are told that they can verify them.
+func TestReleaseRefusesImagesThatAreNotSigned(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+	const step = "Images for the released commit must exist"
+	env := []string{"VERSION=v0.30.0", "GITHUB_SHA=1234", "RESUME="}
+
+	output, log, err := runReleaseStep(t, step, env...)
+	if err != nil || output != "commit=1234\n" {
+		t.Errorf("signed images: outputs %q, err %v", output, err)
+	}
+	for _, name := range []string{"agent", "controller"} {
+		want := "gh attestation verify oci://ghcr.io/owner/epochd-" + name + "@sha256:abc --repo owner/repo" +
+			" --signer-workflow owner/repo/.github/workflows/ci.yml --source-digest 1234\n"
+		if !strings.Contains(log, want) {
+			t.Errorf("the %s image was not verified as it should be:\n%swant:\n%s", name, log, want)
+		}
+		if output, _, err := runReleaseStep(t, step, append(env, "UNSIGNED=epochd-"+name)...); err == nil || output != "" {
+			t.Errorf("the step passed although the %s image is not signed (outputs %q)", name, output)
+		}
+	}
+}
+
+// The images are signed by the digest of the one just pushed, in the job that pushes it.
+func TestPublishedImagesAreSigned(t *testing.T) {
+	for _, tc := range []struct {
+		workflow, job string
+		images        map[string]string // and the steps that push each
+	}{
+		{"ci.yml", "publish-images", map[string]string{"agent": "agent agent-again", "controller": "controller controller-again"}},
+		{"release.yml", "release", map[string]string{"cli": "cli"}},
+	} {
+		b, err := os.ReadFile("../.github/workflows/" + tc.workflow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var workflow struct {
+			Jobs map[string]struct {
+				Permissions map[string]string
+				Steps       []struct {
+					ID, Uses string
+					With     map[string]any
+				}
+			}
+		}
+		if err := yaml.Unmarshal(b, &workflow); err != nil {
+			t.Fatal(err)
+		}
+		job := workflow.Jobs[tc.job]
+		for _, p := range []string{"id-token", "attestations"} {
+			if job.Permissions[p] != "write" {
+				t.Errorf("%s: job %s has no %s: write, which signing needs", tc.workflow, tc.job, p)
+			}
+		}
+		for image, pushes := range tc.images {
+			earlier := map[string]bool{}
+			signed := false
+			for _, step := range job.Steps {
+				earlier[step.ID] = true
+				name, _ := step.With["subject-name"].(string)
+				if !strings.HasPrefix(step.Uses, "actions/attest@") || !strings.HasSuffix(name, "/epochd-"+image) {
+					continue
+				}
+				signed = true
+				digest, _ := step.With["subject-digest"].(string)
+				for _, id := range strings.Fields(pushes) {
+					if !earlier[id] || !strings.Contains(digest, "steps."+id+".outputs.digest") {
+						t.Errorf("%s: the %s image is signed without the digest of step %q", tc.workflow, image, id)
+					}
+				}
+			}
+			if !signed {
+				t.Errorf("%s: the %s image is not signed", tc.workflow, image)
+			}
+		}
+	}
+}
+
 // People are told that they can verify the downloads, so each has to be signed, and before
 // anything is published: a release must not stop half-way because signing failed.
 func TestReleaseSignsWhatItPublishes(t *testing.T) {
@@ -202,7 +290,9 @@ func TestReleaseSignsWhatItPublishes(t *testing.T) {
 	for _, step := range job.Steps {
 		switch {
 		case strings.HasPrefix(step.Uses, "actions/attest@"):
-			signed, _ = step.With["subject-path"].(string)
+			if path, ok := step.With["subject-path"].(string); ok {
+				signed = path
+			}
 		case step.Name == "Publish tags and commit" && signed == "":
 			t.Error("the downloads are not signed before the tags are published")
 		case strings.Contains(step.Run, "gh release upload"):

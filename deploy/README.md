@@ -20,6 +20,18 @@ particular version, replace `latest/download` in the address with `download/vX.Y
 files here use `:latest`, which follows `main`; apply them directly only to run unreleased
 code.
 
+## Check where the files and images came from
+
+`install.yaml` is signed from v0.30.2 on, and the images in releases after v0.30.4. To check
+that epochd's own workflows made them, use [GitHub's command line tool](https://cli.github.com),
+with the version you install in place of `vX.Y.Z`:
+
+```bash
+gh attestation verify install.yaml --repo bkaznowski/epochd
+gh attestation verify oci://ghcr.io/bkaznowski/epochd-agent:vX.Y.Z --repo bkaznowski/epochd
+gh attestation verify oci://ghcr.io/bkaznowski/epochd-controller:vX.Y.Z --repo bkaznowski/epochd
+```
+
 ## Why there are two tokens
 
 | Secret key | Who presents it | Who requires it |

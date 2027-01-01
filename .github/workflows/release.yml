@@ -9,7 +9,7 @@ name: Release
 #
 #   epochd-agent:vX.Y.Z, epochd-controller:vX.Y.Z
 #                        a second name for the images CI built and tested from that
-#                        commit; nothing is rebuilt
+#                        commit; nothing is rebuilt. CI has signed them
 #
 #   install.yaml         attached to the vX.Y.Z release: that version's manifests with
 #                        the images pinned to it
@@ -19,7 +19,7 @@ name: Release
 #                        These and install.yaml are signed: GitHub keeps a record that
 #                        this workflow made them, which `gh attestation verify` checks
 #   epochd-cli:vX.Y.Z
-#                        an image of those same binaries; also :latest
+#                        an image of those same binaries; also :latest. Signed here
 #
 # Both tags and the follow-up commit are published in ONE atomic push, so a failure
 # leaves nothing half-released. The image tags and the GitHub release pages are added
@@ -148,6 +148,7 @@ jobs:
       - name: Images for the released commit must exist
         id: images
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           RESUME: ${{ steps.state.outputs.resume }}
         run: |
@@ -159,12 +160,16 @@ jobs:
           for name in agent controller; do
             manifest=$(docker buildx imagetools inspect --raw "ghcr.io/$OWNER/epochd-$name:$commit")
             # A new release must cover both architectures. An earlier release being
-            # finished may predate arm64 images.
+            # finished may predate arm64 images, and signed ones.
             if [ "$RESUME" != true ]; then
               for arch in amd64 arm64; do
                 jq -e --arg a "$arch" 'any(.manifests[]?; .platform.architecture == $a)' <<<"$manifest" >/dev/null || {
                   echo "::error::epochd-$name:$commit has no linux/$arch image"; exit 1; }
               done
+              digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "ghcr.io/$OWNER/epochd-$name:$commit")
+              gh attestation verify "oci://ghcr.io/$OWNER/epochd-$name@$digest" --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --source-digest "$commit" || {
+                echo "::error::CI has not signed epochd-$name:$commit. Run its job Publish images again."; exit 1; }
             fi
           done
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -348,13 +353,23 @@ jobs:
 
       # Safe to repeat. :latest is added with the release page's "latest" mark, below.
       - name: Publish the command line image
+        id: cli
         if: ${{ !inputs.dry_run }}
         env:
           OWNER: ${{ github.repository_owner }}
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 --push \
             --tag "ghcr.io/$OWNER/epochd-cli:$VERSION" \
+            --metadata-file "$RUNNER_TEMP/cli-image.json" \
             --file Dockerfile.cli "$RUNNER_TEMP/dist/image"
+          echo "digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/cli-image.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the command line image
+        if: ${{ !inputs.dry_run }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/epochd-cli
+          subject-digest: ${{ steps.cli.outputs.digest }}
 
       # Safe to repeat: a page that exists is left alone, and its files are replaced.
       # Only the root release may be "latest": the install instructions download

@@ -51,6 +51,7 @@ kubectl -n epochd create secret generic epochd-auth \
 kubectl -n epochd rollout status daemonset/epochd-agent
 kubectl -n epochd rollout status deployment/epochd-controller</code></pre>
 <p>To install a particular version, replace <code>latest/download</code> in the address with <code>download/vX.Y.Z</code>.</p>
+<p><code>install.yaml</code> and the images are signed. <a href="https://github.com/bkaznowski/epochd/blob/main/deploy/README.md#check-where-the-files-and-images-came-from">Check where they came from</a> before you install, if you want to be sure.</p>
 <p>Then point your tests at the controller. Inside the cluster it is <code>http://epochd-controller.epochd.svc</code>. From your machine:</p>
 <pre><code class="sh">kubectl -n epochd port-forward svc/epochd-controller 8080:80 &amp;
 export EPOCHD_URL=http://localhost:8080
