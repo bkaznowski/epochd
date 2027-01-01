@@ -3,6 +3,7 @@
 package faketime
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -11,11 +12,13 @@ import (
 	"time"
 )
 
+// EPOCHD_NO_CHILD_LISTS=1 runs every test as on a system without the lists. Nightly does so.
+func init() { testNoChildLists.Store(os.Getenv("EPOCHD_NO_CHILD_LISTS") == "1") }
+
 // Some kernels and sandboxes have no lists of child processes. Children were missed there
 // without a word, and stayed on the wrong time.
 func TestFollowsChildrenWithoutTheKernelsLists(t *testing.T) {
-	testNoChildLists.Store(true)
-	defer testNoChildLists.Store(false)
+	defer testNoChildLists.Store(testNoChildLists.Swap(true))
 	t.Run("tracker", TestTrackerFollowsChildrenForkedFromUnattachedThreads)
 	t.Run("children of children", TestSweepFindsTheChildrenOfAChildItFound)
 	t.Run("cleanup", TestNewTestSessionStopsChildrenItDoesNotTrack)
@@ -67,8 +70,7 @@ func TestChildrenAreTheSameWithoutTheKernelsLists(t *testing.T) {
 		eventually(t, "both children of sh", func() bool { return len(listedChildren(pid)) == 2 })
 	}
 
-	testNoChildLists.Store(true)
-	defer testNoChildLists.Store(false)
+	defer testNoChildLists.Store(testNoChildLists.Swap(true))
 	find := childLister()
 	for _, pid := range append(pids, syscall.Getpid()) {
 		want, got := listedChildren(pid), find(pid)
@@ -87,8 +89,7 @@ func TestChildrenAreTheSameWithoutTheKernelsLists(t *testing.T) {
 // 20 idle programs, and more the more processes the machine had.
 func TestTrackersShareTheirLookAtEveryProcess(t *testing.T) {
 	needTool(t, "sleep")
-	testNoChildLists.Store(true)
-	defer testNoChildLists.Store(false)
+	defer testNoChildLists.Store(testNoChildLists.Swap(true))
 	s := NewTestSession(t, in2030)
 	scans := func() int {
 		everyProcess.mu.Lock()
@@ -130,8 +131,7 @@ func TestAFreshLookIsNotAnOldOne(t *testing.T) {
 func BenchmarkFindChildren(b *testing.B) {
 	for name, without := range map[string]bool{"lists": false, "every process": true} {
 		b.Run(name, func(b *testing.B) {
-			testNoChildLists.Store(without)
-			defer testNoChildLists.Store(false)
+			defer testNoChildLists.Store(testNoChildLists.Swap(without))
 			for b.Loop() {
 				childrenOf(1)
 			}
