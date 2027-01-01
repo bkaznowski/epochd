@@ -4,6 +4,7 @@ package procmem
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -98,6 +99,24 @@ func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 	return true
 }
 
+// ContUnlessPaused resumes the tracee, which Seize must have attached to. If its process was
+// paused by then and still is, the tracee does not run: it makes its group stop anew, for
+// JobControl to see. If not, it makes one more stop, PTRACE_EVENT_STOP with SIGTRAP.
+//
+// The tracer cannot look whether the process is paused, as the stops in which it patches a
+// program hide that. But the kernel knows, and tells at the next stop.
+func (t *Tracer) ContUnlessPaused() error {
+	return t.do(func() error {
+		if e := unix.PtraceInterrupt(t.pid); e != nil {
+			return fmt.Errorf("procmem: PTRACE_INTERRUPT before PTRACE_CONT: %w", e)
+		}
+		if e := unix.PtraceCont(t.pid, 0); e != nil {
+			return fmt.Errorf("procmem: PTRACE_CONT: %w", e)
+		}
+		return nil
+	})
+}
+
 // inGroupStop tells the two stops for a signal such as SIGSTOP apart, for a thread that is
 // not PTRACE_SEIZEd: only the first has a signal to tell about.
 func inGroupStop(tid int) bool {
@@ -176,8 +195,7 @@ type threadRun struct {
 // its group stop, another that sleeps, or uses the CPU, shows that there is no pause. A
 // thread that was resumed too early stops again by itself, as the kernel remembers.
 //
-// This is for processes that have had a SIGCONT. In one that was paused when the Tracer
-// attached to it, the main thread runs although the others are paused.
+// This is for processes that have had a SIGCONT, as nothing else ends a pause.
 func (t *Tracer) endedPauses() (ended []int) {
 	p := &t.paused
 	if len(p.threads) == 0 {
