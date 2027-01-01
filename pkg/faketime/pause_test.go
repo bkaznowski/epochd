@@ -302,23 +302,27 @@ func TestAttachLeavesAPausedMainThreadPaused(t *testing.T) {
 
 // However close together SIGSTOP and SIGCONT come, the one sent last counts.
 func TestTheLastOfManyPausesCounts(t *testing.T) {
-	s := NewSession(time.Now().Add(time.Hour), WithTracking())
-	defer s.Close() //nolint:errcheck // its error is not what this is about
-	k := newTicker(t)
-	ptracetest.Check(t, s.Start(k.cmd))
-	k.wantRunning("at first")
-	pause := func() { time.Sleep(time.Duration(rand.Intn(400)) * time.Microsecond) }
-	for range 40 {
-		for range 1 + rand.Intn(12) {
-			k.signal(syscall.SIGSTOP)
-			pause()
-			k.signal(syscall.SIGCONT)
-			pause()
-		}
-		k.signal(syscall.SIGSTOP)
-		k.wantPaused("after the last SIGSTOP", 50*time.Millisecond)
-		k.signal(syscall.SIGCONT)
-		k.wantRunning("after the last SIGCONT")
+	for name, opt := range map[string]SessionOption{"every thread": WithTracking(), "main thread": WithMainThreadTracking()} {
+		t.Run(name, func(t *testing.T) {
+			s := NewSession(time.Now().Add(time.Hour), opt)
+			defer s.Close() //nolint:errcheck // its error is not what this is about
+			k := newTicker(t)
+			ptracetest.Check(t, s.Start(k.cmd))
+			k.wantRunning("at first")
+			pause := func() { time.Sleep(time.Duration(rand.Intn(400)) * time.Microsecond) }
+			for range 30 {
+				for range 1 + rand.Intn(12) {
+					k.signal(syscall.SIGSTOP)
+					pause()
+					k.signal(syscall.SIGCONT)
+					pause()
+				}
+				k.signal(syscall.SIGSTOP)
+				k.wantPaused("after the last SIGSTOP", 50*time.Millisecond)
+				k.signal(syscall.SIGCONT)
+				k.wantRunning("after the last SIGCONT")
+			}
+		})
 	}
 }
 

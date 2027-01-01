@@ -5,6 +5,7 @@ package procmem
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -86,12 +87,10 @@ func startIdleChild(t *testing.T) int {
 	return cmd.Process.Pid
 }
 
-// leaveStopped makes the Tracer take the main thread, which is stopped, for paused, in a
-// program that has had a SIGCONT before.
+// leaveStopped makes the Tracer take the main thread, which is stopped, for paused.
 func leaveStopped(tr *Tracer, pid int) {
 	tr.do(func() error { //nolint:errcheck // it returns none
 		tr.paused.threads = map[int]int{pid: pid}
-		tr.paused.resumedOnce = map[int]bool{pid: true}
 		return nil
 	})
 }
@@ -213,5 +212,149 @@ func TestIsBirthStop(t *testing.T) {
 			sig = int(ws.StopSignal())
 		}
 		tr.ContPID(tid, sig) //nolint:errcheck // it may have gone
+	}
+}
+
+// Of a program of which only the main thread is traced, another thread can take the SIGCONT,
+// and exit before the tracer looks. Nothing waits then, and no thread shows that it runs.
+func TestASIGCONTIsNoticedWhenItsThreadHasExited(t *testing.T) {
+	cc, err := exec.LookPath("gcc")
+	if err != nil {
+		t.Skip("gcc not available")
+	}
+	dir := t.TempDir()
+	src, bin := filepath.Join(dir, "a.c"), filepath.Join(dir, "a")
+	if err := os.WriteFile(src, []byte(`
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+static sigset_t set;
+static void *worker(void *arg) {
+	int sig;
+	puts("ready");
+	fflush(stdout);
+	sigwait(&set, &sig);
+	return arg;
+}
+int main(void) {
+	pthread_t t;
+	sigemptyset(&set);
+	sigaddset(&set, SIGCONT);
+	pthread_sigmask(SIG_BLOCK, &set, NULL);
+	pthread_create(&t, NULL, worker, NULL);
+	pthread_detach(t);
+	for (;;) pause();
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(cc, "-pthread", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	cmd := exec.Command(bin)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
+	if _, err := stdout.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	tr := seizeForTest(t, pid)
+	if err := tr.ReleaseThreads(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Cont(0); err != nil {
+		t.Fatal(err)
+	}
+	follow := func() {
+		if tid, ws, err := tr.WaitAnyNonBlocking(); err == nil && tid != 0 && !tr.JobControl(tid, ws) {
+			sig := int(ws.StopSignal())
+			if int(ws)>>16 != 0 {
+				sig = 0
+			}
+			tr.ContPID(tid, sig) //nolint:errcheck // the state shows whether it runs
+		}
+		tr.ContinuePaused()
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s (the main thread is in state %s)", what, threadState(t, pid, pid))
+			}
+		}
+	}
+	if err := unix.Kill(pid, unix.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	until("the program is not paused", func() bool { follow(); return tr.HasPaused() })
+	if err := unix.Kill(pid, unix.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	until("the thread did not exit", func() bool { return len(allThreads(t, pid)) == 1 })
+	until("the program is still held after SIGCONT", func() bool { follow(); return !tr.HasPaused() && threadState(t, pid, pid) == "S" })
+}
+
+// Attaching while the program is being paused, now and then a thread went on although the
+// others stayed paused. That it ran then ended the pause for all of them.
+func TestEveryThreadIsPausedAfterAttaching(t *testing.T) {
+	pid := startBusyChild(t)
+	tr := seizeForTest(t, pid)
+	if err := tr.Detach(); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 300 {
+		if err := unix.Kill(pid, unix.SIGSTOP); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Duration(round%20) * 10 * time.Microsecond)
+		if err := tr.Seize(pid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.KeepThreads(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.ContUnlessPaused(); err != nil {
+			t.Fatal(err)
+		}
+		held := func() (n int) {
+			tr.do(func() error { n = len(tr.paused.threads); return nil }) //nolint:errcheck // it returns none
+			return n
+		}
+		follow := func(what string, until func() bool) {
+			t.Helper()
+			for deadline := time.Now().Add(5 * time.Second); !until(); {
+				if time.Now().After(deadline) {
+					t.Fatalf("round %d: %s: %d of %d threads are held", round, what, held(), len(allThreads(t, pid)))
+				}
+				tid, ws, err := tr.WaitAnyNonBlocking()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tid == 0 {
+					time.Sleep(100 * time.Microsecond)
+				} else if !tr.JobControl(tid, ws) {
+					sig := int(ws.StopSignal())
+					if int(ws)>>16 != 0 {
+						sig = 0
+					}
+					tr.ContPID(tid, sig) //nolint:errcheck // it may have gone
+				}
+			}
+		}
+		follow("after SIGSTOP", func() bool { return held() == len(allThreads(t, pid)) })
+		if err := unix.Kill(pid, unix.SIGCONT); err != nil {
+			t.Fatal(err)
+		}
+		tr.ContinuePaused()
+		follow("after SIGCONT", func() bool { return held() == 0 })
+		if err := tr.DetachAll(allThreads(t, pid)); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
