@@ -304,9 +304,15 @@ undo the pause by resuming them. It leaves them stopped until the program is sen
 which it looks for every 20 ms: the kernel does not tell a tracer of it while every thread is
 stopped. `PTRACE_LISTEN` would, but does not work for a program that the tracer started.
 
-When both signals come close together, a stop can be reported after the `SIGCONT` that ended it.
-So epochd also looks at the other threads: a pause stops them all, and if one still runs or
-sleeps, the pause is over and the rest are resumed.
+When both signals come close together, they can be reported in the wrong order, as each thread
+reports its own: a stop after the `SIGCONT` that ended it, or a `SIGCONT` after the next
+`SIGSTOP`. So epochd does not go by the reports. It resumes the program if a `SIGCONT` still
+waits, as a later `SIGSTOP` would have taken it away. It also looks at the other threads: a
+pause stops them all, and if one still runs or sleeps, the pause is over.
+
+Each new thread begins with a `SIGSTOP` from the kernel, which epochd does not pass on. A
+`SIGCONT` takes that one away too, so the first `SIGSTOP` of a thread can be a real one. The
+kernel's own has no sender.
 
 A program can be paused already when epochd attaches to it. Its main thread runs the code that
 patches the program, and then has to be paused again. So epochd asks it to stop once more
