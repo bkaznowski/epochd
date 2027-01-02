@@ -62,7 +62,7 @@ type Tracer struct {
 	tgid    int
 	threads []int        // the other seized threads of tgid, when Seize stopped a whole group
 	held    []heldSignal // signals pulled off threads while we manipulated them; see RequeueSignals
-	deaths  []Death      // exits seen while we manipulated threads; see TakeDeaths
+	deaths  []Death      // exits seen while we manipulated threads; see Survived
 	paused  pauses       // see pause.go
 
 	// TrapWait bounds how long ContUntilTrap lets injected code run, StepWait a single
@@ -74,7 +74,7 @@ type Tracer struct {
 
 	// LeaveExit makes the Tracer leave the exit of its primary tracee for the process's
 	// parent to collect. When the tracee is a child of this program, collecting it here
-	// would take it from exec.Cmd.Wait. It is for a caller that does not use TakeDeaths.
+	// would take it from exec.Cmd.Wait. It is for a caller that does not use Survived.
 	// Set it before the first call.
 	LeaveExit bool
 }
@@ -786,7 +786,7 @@ func waitStopBounded(tid int, reap bool, d, grace time.Duration) (unix.WaitStatu
 }
 
 // waitDriven is waitStopBounded for a thread that the Tracer is driving. The kernel
-// reports an exit once, so one that is seen here is kept for TakeDeaths.
+// reports an exit once, so one that is seen here is kept for Survived.
 func (t *Tracer) waitDriven(tid int, d time.Duration) (unix.WaitStatus, error) {
 	reap := !t.LeaveExit || tid != t.pid
 	ws, err := waitStopBounded(tid, reap, d, t.InterruptGrace)
@@ -794,15 +794,6 @@ func (t *Tracer) waitDriven(tid int, d time.Duration) (unix.WaitStatus, error) {
 		t.deaths = append(t.deaths, Death{tid, ws})
 	}
 	return ws, err
-}
-
-// TakeDeaths returns the exits seen since the last call while ContUntilTrap or StepOutOf
-// drove a thread. No later wait reports them again, so a caller that follows the process
-// has to deal with them as if a wait of its own had returned them.
-func (t *Tracer) TakeDeaths() []Death {
-	var deaths []Death
-	t.run(func() { deaths, t.deaths = t.deaths, nil })
-	return deaths
 }
 
 // blockSignals keeps signals away from a stopped thread while the Tracer drives it, and

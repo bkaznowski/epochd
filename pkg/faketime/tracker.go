@@ -461,22 +461,16 @@ func (c *ChildTracker) drain() (found bool) {
 }
 
 func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
-	event := (int(ws) >> 16) & 0xFF
-	sig := ws.StopSignal()
-
-	// Everything new starts with a stop of its own: SIGSTOP, or PTRACE_EVENT_STOP if its
-	// parent was attached to rather than started. A signal can arrive before it. If the
-	// program is being paused at that moment, PTRACE_EVENT_STOP comes with that signal.
-	if ws.Stopped() && (sig == syscall.SIGSTOP || event == unix.PTRACE_EVENT_STOP) {
-		birth := event != 0 || c.tracer.IsBirthStop(tid)
-		if c.firstStop(tid, birth) && birth && (event == 0 || sig == syscall.SIGTRAP) {
-			c.tracer.ContPID(tid, 0) //nolint:errcheck
-			return
-		}
+	unborn := c.unborn(tid)
+	e := c.tracer.Interpret(tid, ws, unborn)
+	if unborn && (e.Birth || ws.Stopped() && ws.StopSignal() == syscall.SIGSTOP) {
+		c.firstStop(tid, e.Birth)
 	}
-	leave := c.tracer.JobControl(tid, ws)
 
-	if ws.Exited() || ws.Signaled() {
+	switch e.Kind {
+	case procmem.EventHold:
+		return
+	case procmem.EventExit:
 		c.mu.Lock()
 		if !c.strays[tid] {
 			delete(c.children, tid)
@@ -496,21 +490,9 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 		}
 		c.mu.Unlock()
 		return
-	}
-	if leave {
-		return
-	}
-
-	if sig != syscall.SIGTRAP || event == 0 {
-		c.tracer.ContPID(tid, int(sig)) //nolint:errcheck // a real signal: pass it on
-		return
-	}
-	switch event {
-	case unix.PTRACE_EVENT_FORK, unix.PTRACE_EVENT_VFORK, unix.PTRACE_EVENT_CLONE:
-		if msg, err := c.tracer.GetEventMsgPID(tid); err == nil {
-			c.announced(int(msg), tid) //nolint:gosec // a pid fits in int
-		}
-	case unix.PTRACE_EVENT_EXEC:
+	case procmem.EventStart:
+		c.announced(e.Child, tid)
+	case procmem.EventExec:
 		// Whichever thread called exec, the process is left with one, whose id is the pid.
 		c.mu.Lock()
 		for t, pid := range c.threads {
@@ -523,23 +505,34 @@ func (c *ChildTracker) handleEvent(tid int, ws unix.WaitStatus) {
 		c.handleExec(tid)
 		return
 	}
-	c.tracer.ContPID(tid, 0) //nolint:errcheck
+	c.tracer.ContPID(tid, e.Signal) //nolint:errcheck // it may have been killed
 }
 
-// firstStop reports whether a stop of tid is its first, and if tid has not been announced
+// unborn reports whether tid has not made the stop that it begins life with.
+func (c *ChildTracker) unborn(tid int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pendingStop[tid] || !c.knownLocked(tid)
+}
+
+// knownLocked reports whether tid is in the books as attached to.
+func (c *ChildTracker) knownLocked(tid int) bool {
+	_, thread := c.threads[tid]
+	return thread || (c.handleOfLocked(tid) != nil && !c.strays[tid])
+}
+
+// firstStop notes the first stop of tid, which is unborn, and if tid has not been announced
 // yet, enters it in the books. birth is false for one that it did not begin life with: that
 // one can still come.
-func (c *ChildTracker) firstStop(tid int, birth bool) bool {
+func (c *ChildTracker) firstStop(tid int, birth bool) {
 	c.mu.Lock()
-	pending := c.pendingStop[tid]
+	known := c.pendingStop[tid] || c.knownLocked(tid)
 	if birth {
 		delete(c.pendingStop, tid)
 	}
-	_, thread := c.threads[tid]
-	known := thread || (c.handleOfLocked(tid) != nil && !c.strays[tid])
 	c.mu.Unlock()
-	if pending || known {
-		return pending
+	if known {
+		return
 	}
 	c.add(tid, parentOf(tid))
 	c.mu.Lock()
@@ -548,7 +541,6 @@ func (c *ChildTracker) firstStop(tid int, birth bool) bool {
 		c.pendingStop[tid] = true
 	}
 	c.mu.Unlock()
-	return true
 }
 
 // announced deals with thread by having started tid, a thread or a process.
@@ -668,17 +660,15 @@ func (c *ChildTracker) handleExec(pid int) {
 		h.mu.Unlock()
 	}
 	if err != nil {
-		// A process that was killed meanwhile is not a failure. If its exit was reported
-		// to the injection, no wait of ours will see it.
-		deaths := c.tracer.TakeDeaths()
+		// A process that was killed meanwhile is not a failure.
+		deaths, alive := c.tracer.Survived(pid)
 		for _, d := range deaths {
 			c.handleEvent(d.PID, d.Status)
 		}
 		if len(deaths) > 0 {
 			return
 		}
-		// Were it alive it would still be stopped, and answer.
-		if _, gone := c.tracer.GetEventMsgPID(pid); gone == nil {
+		if alive {
 			h.mu.Lock()
 			h.rehookErr = err
 			h.mu.Unlock()

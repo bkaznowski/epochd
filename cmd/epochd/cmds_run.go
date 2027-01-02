@@ -505,6 +505,13 @@ func runWatchLoop(
 		tr.Close() // release the tracer's pinned goroutine and OS thread
 	}()
 
+	// exited forgets a thread that has ended, and reports whether it was the parent.
+	exited := func(tid int) bool {
+		delete(seen, tid)
+		delete(born, tid)
+		return tid == parentPID
+	}
+
 	// Rings when something has stopped. It is used only while a process is paused, as this
 	// loop cannot sleep in WaitAny then.
 	chld := make(chan os.Signal, 1)
@@ -532,44 +539,30 @@ func runWatchLoop(
 			continue
 		}
 
-		first := !seen[tid] && ws.Stopped() && ws.StopSignal() == syscall.SIGSTOP && tr.IsBirthStop(tid)
-		leave := !first && tr.JobControl(tid, ws)
-		if ws.Exited() || ws.Signaled() {
-			delete(seen, tid)
+		e := tr.Interpret(tid, ws, !seen[tid])
+		if e.Birth {
+			seen[tid] = true
 			delete(born, tid)
-			if tid == parentPID {
+		}
+		switch e.Kind {
+		case procmem.EventHold:
+			continue
+
+		case procmem.EventExit:
+			if exited(tid) {
 				return ws, true, nil
 			}
 			continue
-		}
-		if leave {
-			continue
-		}
 
-		event := 0
-		if ws.StopSignal() == syscall.SIGTRAP {
-			event = (int(ws) >> 16) & 0xFF
-		}
-		sig := 0
-		switch {
-		case first:
-			// Every new thread and process starts with this stop. It can be reported
-			// before the event of the thread that started it.
-			seen[tid] = true
-			delete(born, tid)
-
-		case event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK || event == unix.PTRACE_EVENT_CLONE:
-			if msg, err := tr.GetEventMsgPID(tid); err == nil {
-				child := int(msg) //nolint:gosec // a pid fits in int
-				if !seen[child] {
-					born[child] = true
-				}
-				if event != unix.PTRACE_EVENT_CLONE {
-					fmt.Fprintf(info, "epochd: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), child)
-				}
+		case procmem.EventStart:
+			if !seen[e.Child] {
+				born[e.Child] = true
+			}
+			if !e.Thread {
+				fmt.Fprintf(info, "epochd: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), e.Child)
 			}
 
-		case event == unix.PTRACE_EVENT_EXEC:
+		case procmem.EventExec:
 			// Whichever thread called exec, the process now has one, whose id is the
 			// pid. The id that thread had is gone without an exit being reported.
 			if former, err := tr.GetEventMsgPID(tid); err == nil && int(former) != tid { //nolint:gosec // a pid fits in int
@@ -577,15 +570,20 @@ func runWatchLoop(
 			}
 			seen[tid] = true
 			if err := reinject(tr, parentPID, tid, target, injectedAt, frozen); err != nil {
-				fmt.Fprintf(stderr, "epochd: exec re-inject pid %d: %v\n", tid, err)
+				deaths, alive := tr.Survived(tid)
+				for _, d := range deaths {
+					if exited(d.PID) {
+						return d.Status, true, nil
+					}
+				}
+				if alive {
+					fmt.Fprintf(stderr, "epochd: exec re-inject pid %d: %v\n", tid, err)
+				}
 			} else {
 				fmt.Fprintf(info, "epochd: exec: re-injected pid %d\n", tid)
 			}
-
-		case event == 0:
-			sig = int(ws.StopSignal()) // a real signal: pass it on
 		}
-		tr.ContPID(tid, sig) //nolint:errcheck // it may have been killed meanwhile
+		tr.ContPID(tid, e.Signal) //nolint:errcheck // it may have been killed meanwhile
 	}
 }
 

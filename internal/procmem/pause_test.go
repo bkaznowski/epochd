@@ -96,6 +96,13 @@ func leaveStopped(tr *Tracer, pid int) {
 	})
 }
 
+// goOn resumes tid after an event, unless its process is paused.
+func goOn(tr *Tracer, tid int, ws unix.WaitStatus) {
+	if e := tr.Interpret(tid, ws, false); e.Kind == EventResume {
+		tr.ContPID(tid, e.Signal) //nolint:errcheck // it may have gone
+	}
+}
+
 // Each thread reports its own stops, in no order: a SIGCONT can be reported after the SIGSTOP
 // that was sent later. A program that is paused was then resumed, for good.
 func TestALateSIGCONTDoesNotEndAPause(t *testing.T) {
@@ -117,12 +124,8 @@ func TestALateSIGCONTDoesNotEndAPause(t *testing.T) {
 	}
 	follow := func() {
 		tid, ws, err := tr.WaitAnyNonBlocking()
-		if err == nil && tid != 0 && !tr.JobControl(tid, ws) {
-			sig := ws.StopSignal()
-			if int(ws)>>16 != 0 {
-				sig = 0
-			}
-			tr.ContPID(tid, int(sig)) //nolint:errcheck // it may have gone
+		if err == nil && tid != 0 {
+			goOn(tr, tid, ws)
 		}
 		tr.ContinuePaused()
 	}
@@ -133,7 +136,7 @@ func TestALateSIGCONTDoesNotEndAPause(t *testing.T) {
 		follow()
 	}
 
-	tr.JobControl(pid, unix.WaitStatus(0x7f|int(unix.SIGCONT)<<8))
+	tr.Interpret(pid, unix.WaitStatus(0x7f|int(unix.SIGCONT)<<8), false)
 	for end := time.Now().Add(10 * PauseInterval); time.Now().Before(end); time.Sleep(time.Millisecond) {
 		follow()
 		if !paused() {
@@ -154,7 +157,7 @@ func TestALateSIGCONTDoesNotEndAPause(t *testing.T) {
 
 // A thread has one birth stop at most, and the program gets one SIGSTOP here. If it is paused
 // while a thread starts, that thread can make its group stop first.
-func TestIsBirthStop(t *testing.T) {
+func TestBirthStop(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperIdle$")
 	cmd.Env = append(os.Environ(), "EPOCHD_TRACER_HELPER=idle")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Ptrace: true}
@@ -189,7 +192,8 @@ func TestIsBirthStop(t *testing.T) {
 		}
 		sig := 0
 		if ws.StopSignal() == unix.SIGSTOP {
-			birth := tr.IsBirthStop(tid)
+			var birth bool
+			tr.do(func() error { birth = isBirthStop(tid); return nil }) //nolint:errcheck // it returns none
 			var groupStop bool
 			tr.do(func() error { groupStop = inGroupStop(tid); return nil }) //nolint:errcheck // it returns none
 			if birth && (born[tid] || groupStop) {
@@ -273,12 +277,8 @@ int main(void) {
 		t.Fatal(err)
 	}
 	follow := func() {
-		if tid, ws, err := tr.WaitAnyNonBlocking(); err == nil && tid != 0 && !tr.JobControl(tid, ws) {
-			sig := int(ws.StopSignal())
-			if int(ws)>>16 != 0 {
-				sig = 0
-			}
-			tr.ContPID(tid, sig) //nolint:errcheck // the state shows whether it runs
+		if tid, ws, err := tr.WaitAnyNonBlocking(); err == nil && tid != 0 {
+			goOn(tr, tid, ws)
 		}
 		tr.ContinuePaused()
 	}
@@ -339,12 +339,8 @@ func TestEveryThreadIsPausedAfterAttaching(t *testing.T) {
 				}
 				if tid == 0 {
 					time.Sleep(100 * time.Microsecond)
-				} else if !tr.JobControl(tid, ws) {
-					sig := int(ws.StopSignal())
-					if int(ws)>>16 != 0 {
-						sig = 0
-					}
-					tr.ContPID(tid, sig) //nolint:errcheck // it may have gone
+				} else {
+					goOn(tr, tid, ws)
 				}
 			}
 		}
@@ -413,12 +409,8 @@ func TestAPauseIsEndedOnce(t *testing.T) {
 		}
 		if tid == 0 {
 			time.Sleep(100 * time.Microsecond)
-		} else if !tr.JobControl(tid, ws) {
-			sig := int(ws.StopSignal())
-			if int(ws)>>16 != 0 {
-				sig = 0
-			}
-			tr.ContPID(tid, sig) //nolint:errcheck // it may have gone
+		} else {
+			goOn(tr, tid, ws)
 		}
 		held, _ := state()
 		return held == len(allThreads(t, pid))

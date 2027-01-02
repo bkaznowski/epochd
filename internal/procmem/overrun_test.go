@@ -111,8 +111,8 @@ func TestContUntilTrapReportsADeath(t *testing.T) {
 	if err == nil || errors.Is(err, errStopTimeout) {
 		t.Fatalf("ContUntilTrap = %v, want an error that says the process died", err)
 	}
-	deaths := tr.TakeDeaths()
-	if len(deaths) != 1 || deaths[0].PID != pid || !deaths[0].Status.Signaled() {
-		t.Errorf("TakeDeaths = %+v, want the death of %d", deaths, pid)
+	deaths, alive := tr.Survived(pid)
+	if len(deaths) != 1 || deaths[0].PID != pid || !deaths[0].Status.Signaled() || alive {
+		t.Errorf("Survived = %+v, %v, want the death of %d and false", deaths, alive, pid)
 	}
 }
