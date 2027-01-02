@@ -95,9 +95,9 @@ Generated files are committed, in the same pull request as their source.
 | What a user sees | the page in `docs/`, in the same pull request |
 
 The scripts need Docker, and `build.sh` builds for both architectures. If you cannot run one, say
-so. Tests fail if the C does not match its binaries, or `faketime_stub.go` does not match the API.
-**Nothing checks the protobuf code**, so take care to regenerate it. Never edit a checksum file by
-hand to make a test pass.
+so. Tests fail if the C does not match its binaries, the `.proto` file does not match its Go code,
+or `faketime_stub.go` does not match the API. Never edit a checksum file by hand to make a test
+pass.
 
 ## Traps
 
