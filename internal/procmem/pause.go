@@ -50,17 +50,8 @@ func isStopSignal(sig unix.Signal) bool {
 	return sig == unix.SIGSTOP || sig == unix.SIGTSTP || sig == unix.SIGTTIN || sig == unix.SIGTTOU
 }
 
-// JobControl looks at an event from WaitAny or WaitAnyNonBlocking for what pauses a process
-// or lets it go on. It returns true if the caller must not resume the thread. Call it for
-// every event, except for the stop that a new thread or process begins with.
-func (t *Tracer) JobControl(tid int, ws unix.WaitStatus) (leave bool) {
-	t.do(func() error { //nolint:errcheck // it returns none
-		leave = t.jobControlLocked(tid, ws)
-		return nil
-	})
-	return leave
-}
-
+// jobControlLocked looks at an event for what pauses a process or lets it go on. It returns
+// true if the thread must not be resumed. It is for every event, except for a birth stop.
 func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 	p := &t.paused
 	switch {
@@ -122,7 +113,7 @@ func (t *Tracer) jobControlLocked(tid int, ws unix.WaitStatus) (leave bool) {
 
 // ContUnlessPaused resumes the tracee, which Seize must have attached to. If its process was
 // paused by then and still is, the tracee does not run: it makes its group stop anew, for
-// JobControl to see. If not, it makes one more stop, PTRACE_EVENT_STOP with SIGTRAP.
+// Interpret to see. If not, it makes one more stop, PTRACE_EVENT_STOP with SIGTRAP.
 //
 // The tracer cannot look whether the process is paused, as the stops in which it patches a
 // program hide that. But the kernel knows, and tells at the next stop.
@@ -140,23 +131,16 @@ func contUnlessPaused(tid int) error {
 	return nil
 }
 
-// IsBirthStop reports whether tid, which has stopped with SIGSTOP, did so because it is new.
+// isBirthStop reports whether tid, which has stopped with SIGSTOP, did so because it is new.
 // The kernel gives each thread and process that it attaches the tracer to a SIGSTOP of its
 // own, which the tracer must not pass on. That one has no sender.
 //
 // It need not come: a SIGCONT takes it away like any other. The first SIGSTOP of a thread can
 // then be one that somebody sent to the program. Only if it was sent from outside the PID
 // namespace, by root, does it look the same.
-func (t *Tracer) IsBirthStop(tid int) (yes bool) {
-	t.do(func() error { //nolint:errcheck // it returns none
-		info := signalInfo(tid) // empty in a group stop
-		yes = info.signo == int32(unix.SIGSTOP) && info.code == 0 && info.pid == 0 && info.uid == 0
-		if yes {
-			delete(t.paused.old, tid) // JobControl is not called for it
-		}
-		return nil
-	})
-	return yes
+func isBirthStop(tid int) bool {
+	info := signalInfo(tid) // empty in a group stop
+	return info.signo == int32(unix.SIGSTOP) && info.code == 0 && info.pid == 0 && info.uid == 0
 }
 
 // inGroupStop tells the two stops for a signal such as SIGSTOP apart, for a thread that is

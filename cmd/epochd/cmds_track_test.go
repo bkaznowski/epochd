@@ -3,11 +3,15 @@
 package main
 
 import (
+	"bufio"
+	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -61,6 +65,22 @@ func main() {
 			panic(err)
 		}
 		time.Sleep(300 * time.Millisecond)
+	case "busy": // write from several threads, until it is killed
+		os.WriteFile(out+".pid", fmt.Appendf(nil, "%d", os.Getpid()), 0o600)
+		f, err := os.OpenFile(out, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			panic(err)
+		}
+		for range 6 {
+			go func() {
+				runtime.LockOSThread()
+				for {
+					f.Write([]byte("x"))
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+		time.Sleep(time.Hour)
 	case "tick":
 		for range 4 {
 			go func() {
@@ -327,6 +347,125 @@ func TestRunTrackLeavesAPausedProgramPaused(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Errorf("run: %v", err)
+	}
+}
+
+// When many signals come close together, some are reported late. The program must still end
+// up as the last one left it.
+func TestRunTrackPausesAfterManySignals(t *testing.T) {
+	program, out := buildThreadsProgram(t)
+	run := exec.Command(buildEpochd(t), "run", "--track", "--time=2030-06-01T00:00:00Z", "--", program, "busy", out)
+	if err := run.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		run.Process.Kill() //nolint:errcheck // it has ended already, unless the program did not start
+		run.Wait()         //nolint:errcheck
+	})
+	size := func() int64 {
+		info, err := os.Stat(out)
+		if err != nil {
+			return 0
+		}
+		return info.Size()
+	}
+	grows := func(when string) {
+		t.Helper()
+		from := size()
+		for deadline := time.Now().Add(20 * time.Second); size() == from; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the program does not run", when)
+			}
+		}
+	}
+	grows("at first")
+	b, err := os.ReadFile(out + ".pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(pid, syscall.SIGKILL) }) //nolint:errcheck
+	signal := func(sig syscall.Signal) {
+		t.Helper()
+		if err := syscall.Kill(pid, sig); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pause := func() { time.Sleep(time.Duration(rand.Intn(400)) * time.Microsecond) }
+	for round := range 40 {
+		for range 1 + rand.Intn(12) {
+			signal(syscall.SIGSTOP)
+			pause()
+			signal(syscall.SIGCONT)
+			pause()
+		}
+		signal(syscall.SIGSTOP)
+		for deadline := time.Now().Add(5 * time.Second); ; {
+			before := size()
+			time.Sleep(50 * time.Millisecond)
+			if size() == before {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d: the program does not stay paused", round)
+			}
+		}
+		signal(syscall.SIGCONT)
+		grows(fmt.Sprintf("round %d, after the last SIGCONT", round))
+	}
+}
+
+// A program that is killed while its clock is put back after exec has ended like any other.
+// run said that it had lost track of it, and ended with status 1.
+func TestRunTrackSeesAProgramKilledDuringExec(t *testing.T) {
+	bin := buildEpochd(t)
+	script := filepath.Join(t.TempDir(), "again.sh")
+	if err := os.WriteFile(script, []byte("echo $$\nexec sh \"$0\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 30 {
+		cmd := exec.Command(bin, "run", "--quiet", "--track", "--time=2030-06-01T00:00:00Z", "--", "sh", script)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // to kill epochd and the program at once
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		output, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		// The program goes on for ever, and so would this if it or epochd were stuck.
+		var late atomic.Bool
+		limit := time.AfterFunc(20*time.Second, func() {
+			late.Store(true)
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck
+		})
+		lines, pid := bufio.NewScanner(output), 0
+		for range 2 { // the second is from after an exec
+			if lines.Scan() {
+				pid, _ = strconv.Atoi(lines.Text())
+			}
+		}
+		if pid > 0 {
+			time.Sleep(time.Duration(rand.Intn(3000)) * time.Microsecond)
+			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // the status shows whether it worked
+		}
+		for lines.Scan() {
+		}
+		cmd.Wait() //nolint:errcheck // see below
+		limit.Stop()
+		said := stderr.String()
+		said = said[max(0, len(said)-2000):]
+		if late.Load() {
+			t.Fatalf("round %d: not over after 20 seconds (pid of the program: %d):\n%s", round, pid, said)
+		}
+		if code := cmd.ProcessState.ExitCode(); pid == 0 || code != 128+int(syscall.SIGKILL) || said != "" {
+			t.Fatalf("round %d: pid %d, status %d, want 137 and nothing said:\n%s", round, pid, code, said)
+		}
 	}
 }
 

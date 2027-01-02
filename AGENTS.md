@@ -34,8 +34,9 @@ The clock of a process is changed in one of two ways:
 
 A change to how the clock behaves usually has to be made in both. `pkg/faketime` and
 `epochd run --track` each have their own loop that follows processes, in
-`pkg/faketime/tracker.go` and `cmd/epochd/cmds_run.go`: a fix in one is often needed in the
-other.
+`pkg/faketime/tracker.go` and `cmd/epochd/cmds_run.go`. What a ptrace event means is decided for
+both by `Tracer.Interpret` in `internal/procmem/event.go`. A fix to the rest of one loop is often
+needed in the other.
 
 ## Commands
 
