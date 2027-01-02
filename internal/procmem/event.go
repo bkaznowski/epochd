@@ -24,8 +24,8 @@ type Event struct {
 
 	Signal int // what to resume the thread with
 
-	Child  int  // with EventStart
-	Thread bool // with EventStart: Child is a thread of the same process
+	Child int  // with EventStart
+	Clone bool // with EventStart: reported as a clone, which is a new thread, or rarely a process
 }
 
 // Interpret tells what an event from WaitAny or WaitAnyNonBlocking means, for a caller that
@@ -68,7 +68,7 @@ func (t *Tracer) interpretLocked(tid int, ws unix.WaitStatus, unborn bool) (e Ev
 		e.Kind = EventExec
 	case event == unix.PTRACE_EVENT_FORK || event == unix.PTRACE_EVENT_VFORK || event == unix.PTRACE_EVENT_CLONE:
 		if child, err := unix.PtraceGetEventMsg(tid); err == nil {
-			e.Kind, e.Child, e.Thread = EventStart, int(child), event == unix.PTRACE_EVENT_CLONE //nolint:gosec // a pid fits in int
+			e.Kind, e.Child, e.Clone = EventStart, int(child), event == unix.PTRACE_EVENT_CLONE //nolint:gosec // a pid fits in int
 		}
 	}
 	return e

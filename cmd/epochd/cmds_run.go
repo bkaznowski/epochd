@@ -558,7 +558,7 @@ func runWatchLoop(
 			if !seen[e.Child] {
 				born[e.Child] = true
 			}
-			if !e.Thread {
+			if !e.Clone {
 				fmt.Fprintf(info, "epochd: fork: pid %d -> child %d\n", procmem.ThreadGroup(tid), e.Child)
 			}
 

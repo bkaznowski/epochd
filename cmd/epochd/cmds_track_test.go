@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -422,39 +423,48 @@ func TestRunTrackPausesAfterManySignals(t *testing.T) {
 func TestRunTrackSeesAProgramKilledDuringExec(t *testing.T) {
 	bin := buildEpochd(t)
 	script := filepath.Join(t.TempDir(), "again.sh")
-	if err := os.WriteFile(script, []byte(`exec sh "$0"`), 0o600); err != nil {
+	if err := os.WriteFile(script, []byte("echo $$\nexec sh \"$0\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for range 30 {
-		cmd := exec.Command(bin, "run", "--track", "--time=2030-06-01T00:00:00Z", "--", "sh", script)
-		var rest strings.Builder
-		output, err := cmd.StderrPipe()
+	for round := range 30 {
+		cmd := exec.Command(bin, "run", "--quiet", "--track", "--time=2030-06-01T00:00:00Z", "--", "sh", script)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // to kill epochd and the program at once
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		output, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
+		// The program goes on for ever, and so would this if it or epochd were stuck.
+		var late atomic.Bool
+		limit := time.AfterFunc(20*time.Second, func() {
+			late.Store(true)
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck
+		})
 		lines, pid := bufio.NewScanner(output), 0
-		for pid == 0 && lines.Scan() {
-			fmt.Fprintln(&rest, lines.Text())
-			fmt.Sscanf(lines.Text(), "epochd: exec: re-injected pid %d", &pid) //nolint:errcheck // another line
-		}
-		if pid == 0 {
-			cmd.Wait() //nolint:errcheck
-			t.Fatalf("the program did not start\n%s", rest.String())
-		}
-		time.Sleep(time.Duration(rand.Intn(3000)) * time.Microsecond)
-		syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // the status shows whether it worked
-		rest.Reset()
-		for lines.Scan() {
-			if !strings.Contains(lines.Text(), "exec: re-injected") {
-				fmt.Fprintln(&rest, lines.Text())
+		for range 2 { // the second is from after an exec
+			if lines.Scan() {
+				pid, _ = strconv.Atoi(lines.Text())
 			}
 		}
+		if pid > 0 {
+			time.Sleep(time.Duration(rand.Intn(3000)) * time.Microsecond)
+			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // the status shows whether it worked
+		}
+		for lines.Scan() {
+		}
 		cmd.Wait() //nolint:errcheck // see below
-		if code := cmd.ProcessState.ExitCode(); code != 128+int(syscall.SIGKILL) || rest.Len() > 0 {
-			t.Fatalf("status %d, want 137 and nothing said:\n%s", code, rest.String())
+		limit.Stop()
+		said := stderr.String()
+		said = said[max(0, len(said)-2000):]
+		if late.Load() {
+			t.Fatalf("round %d: not over after 20 seconds (pid of the program: %d):\n%s", round, pid, said)
+		}
+		if code := cmd.ProcessState.ExitCode(); pid == 0 || code != 128+int(syscall.SIGKILL) || said != "" {
+			t.Fatalf("round %d: pid %d, status %d, want 137 and nothing said:\n%s", round, pid, code, said)
 		}
 	}
 }
