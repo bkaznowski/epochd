@@ -96,13 +96,13 @@ func testTrackerFollowsForks(t *testing.T, mainThreadOnly bool) {
 	cmd.Env = append(os.Environ(), forkerEnv+"=1")
 	cmd.Stdout = pw
 	killGroup(t, cmd)
-	ct, err := startTracked("StartWithTracking", cmd, clockAt(time.Now().Add(firstOffset), false), mainThreadOnly)
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(firstOffset), false), mainThreadOnly)
 	pw.Close()
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() {
-		for _, pid := range ct.PIDs() { // the parent and every child, strays included
+		for _, pid := range ct.trackedPIDs() { // the parent and every child, strays included
 			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
 		}
 		ct.Close() //nolint:errcheck
@@ -127,7 +127,7 @@ func testTrackerFollowsForks(t *testing.T, mainThreadOnly bool) {
 		t.Skip("every child happened to fork from an attached thread; nothing to exercise")
 	}
 
-	if err := ct.SetTime(time.Now().Add(secondOffset)); err != nil {
+	if _, err := ct.applyToTree(clockAt(time.Now().Add(secondOffset), false)); err != nil {
 		t.Fatalf("SetTime: %v", err)
 	}
 
@@ -234,13 +234,13 @@ func testSweepFreezes(t *testing.T, want int, cmd *exec.Cmd) {
 	second := time.Date(2031, 6, 1, 12, 0, 0, 0, time.UTC)
 	cmd.Stdout = pw
 	killGroup(t, cmd)
-	ct, err := startTracked("StartFrozenWithTracking", cmd, clockAt(first, true), true)
+	ct, err := startTracked(cmd, clockAt(first, true), true)
 	pw.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		for _, pid := range ct.PIDs() {
+		for _, pid := range ct.trackedPIDs() {
 			syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck
 		}
 		ct.Close() //nolint:errcheck
@@ -279,7 +279,7 @@ func testSweepFreezes(t *testing.T, want int, cmd *exec.Cmd) {
 		}
 	}
 	standStillAt(first) // as the sweep left them
-	if err := ct.Freeze(second); err != nil {
+	if _, err := ct.applyToTree(clockAt(second, true)); err != nil {
 		t.Fatalf("Freeze: %v", err)
 	}
 	standStillAt(second)

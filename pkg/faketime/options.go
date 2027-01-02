@@ -107,15 +107,6 @@ func WithMode(m Mode) SessionOption {
 //	})
 type ModeFilter func(path string) Mode
 
-// autoPolicy is how WithAutoMode and WithAutoModeLenient choose.
-type autoPolicy int
-
-const (
-	autoOff autoPolicy = iota
-	autoStrict
-	autoLenient
-)
-
 // WithAutoMode picks the mode per process by what the binary is: Session.Start
 // uses ModePreload for a binary that is positively a dynamically linked, non-Go
 // ELF file the loader will honour LD_PRELOAD for, and
@@ -133,47 +124,19 @@ const (
 // start it with Session.StartMode(cmd, ModeVDSO).
 //
 // This is the cautious policy: it never leaves a process on real time because
-// of a guess, and pays for that with ptrace on every script. If most of your
-// launchers are scripts that exec ordinary dynamic programs, see
-// WithAutoModeLenient.
+// of a guess, and pays for that with ptrace on every script. If you know that a script only
+// execs ordinary dynamic programs, start it with Session.StartMode(cmd, ModePreload), or
+// decide that with WithModeFilter.
 //
 // It replaces WithMode as the default. A WithModeFilter, if also given, decides
 // first, and an explicit Session.StartMode decides over both.
 func WithAutoMode() SessionOption {
-	return func(s *Session) { s.auto = autoStrict }
-}
-
-// WithAutoModeLenient is WithAutoMode with the opposite default for what it cannot
-// be sure of: it uses the preload library "unless it is known not to work", and
-// ptrace only where preload cannot work. For Session.Start, by what the binary is:
-//
-//	dynamic       ModePreload
-//	script        ModePreload     the interpreter and what the script execs load the library
-//	static        ModePreloadEnv  assumed to be a launcher that execs a dynamic program
-//	Go            ModeVDSO        the Go runtime reads the vDSO directly
-//	setuid        ModeVDSO        the loader ignores LD_PRELOAD
-//	unknown       ModeVDSO
-//
-// and Session.Attach is always ModeVDSO.
-//
-// The trade is explicit. A script that execs a Go or static binary, a static
-// program that never execs, and a dynamic program that execs a Go child all stay
-// on real time under this policy, silently; ptrace (with WithTracking) would
-// have caught the first and third. In exchange there is no ptrace, no
-// WaitPID-instead-of-cmd.Wait requirement and no tracer thread per process, which
-// is what matters for a large number of processes. Session.PreloadAttached tells
-// whether anything loaded the library, and is worth checking in a test's setup.
-// Use Session.StartMode(cmd, ModeVDSO) for a process known to need ptrace.
-//
-// Deprecated: use WithAutoMode, with Session.StartMode for the programs that need
-// another mode, or WithModeFilter. It will be removed before v1.0.0.
-func WithAutoModeLenient() SessionOption {
-	return func(s *Session) { s.auto = autoLenient }
+	return func(s *Session) { s.auto = true }
 }
 
 // pickMode applies the precedence between the ways a mode can be chosen:
 // an explicit StartMode, then the filter, then auto mode, then the default.
-func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) Mode {
+func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto bool) Mode {
 	m, _ := pickModeWhy(path, path, attach, explicit, def, filter, auto)
 	return m
 }
@@ -181,24 +144,18 @@ func pickMode(path string, attach bool, explicit *Mode, def Mode, filter ModeFil
 // pickModeWhy is pickMode that also says why, for the session's debug log: which rule
 // decided, and for auto mode what the binary was classified as. file is where the program
 // can be read, which path does not say when it is relative to the command's own directory.
-func pickModeWhy(path, file string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto autoPolicy) (Mode, string) {
+func pickModeWhy(path, file string, attach bool, explicit *Mode, def Mode, filter ModeFilter, auto bool) (Mode, string) {
 	switch {
 	case explicit != nil:
 		return *explicit, "StartMode"
 	case filter != nil:
 		return filter(path), "WithModeFilter"
-	case auto != autoOff:
+	case auto:
 		if attach {
 			return ModeVDSO, "auto: a running process can only be attached with vdso"
 		}
-		kind := preload.Classify(file)
-		switch {
-		case kind == preload.KindDynamic:
+		if preload.Classify(file) == preload.KindDynamic {
 			return ModePreload, "auto: dynamically linked binary"
-		case auto == autoLenient && kind == preload.KindScript:
-			return ModePreload, "auto (lenient): script, its interpreter is dynamic"
-		case auto == autoLenient && kind == preload.KindStatic:
-			return ModePreloadEnv, "auto (lenient): static binary, preload only reaches its dynamic descendants"
 		}
 		return ModeVDSO, "auto: not a dynamically linked binary (static, Go or unreadable)"
 	}
@@ -227,8 +184,7 @@ func WithPreloadDir(dir string) SessionOption {
 // WithModeFilter makes the mode a per-process decision: filter is consulted on
 // every call to Session.Start and Session.Attach, and its result decides how
 // that process is faked. It takes precedence over WithMode, and is itself
-// overridden by an explicit Session.StartMode. WithFakeTimeFilter still runs
-// first, so a process it excludes gets no fake time in either mode.
+// overridden by an explicit Session.StartMode.
 //
 // A session with both kinds of process behaves as one clock: SetTime, Freeze,
 // Advance, Reset, WaitPID, Prune and Close all work across the mix.
@@ -304,14 +260,11 @@ func WithTracking() SessionOption {
 
 // TrackingFilter decides, for a single process being added to a Session,
 // whether it should be started/attached with automatic child-process
-// tracking (fork/exec descendants auto-injected) or as a plain, untracked
-// handle. path is the resolved executable path — for Session.Start this is
+// tracking (fork/exec descendants auto-injected) or not. path is the resolved executable path — for Session.Start this is
 // cmd.Path; for Session.Attach it is read from /proc/<pid>/exe and may be
 // empty if it could not be read.
 //
-// Returning true makes the session call StartWithTracking/AttachWithTracking
-// for this process. Returning false makes it call the plain Start/Attach:
-// only this one process is faked, its forks and execs are not observed.
+// If it returns false, only this one process is faked: its forks and execs are not observed.
 type TrackingFilter func(path string) bool
 
 // WithMainThreadTracking is WithTracking, but follows only the main thread of each
@@ -341,38 +294,9 @@ func WithTrackingFilter(filter TrackingFilter) SessionOption {
 
 // readBinaryPath best-effort reads the resolved executable path of a running
 // process from /proc/<pid>/exe. Used by Session.Attach to feed a
-// TrackingFilter or FakeTimeFilter. Returns "" if it could not be read (e.g.
+// TrackingFilter or ModeFilter. Returns "" if it could not be read (e.g.
 // the process has already exited).
 func readBinaryPath(pid int) string {
 	path, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 	return path
-}
-
-// FakeTimeFilter decides, for a single process being added to a Session,
-// whether it should receive fake time at all. path is the resolved
-// executable path — for Session.Start this is cmd.Path; for Session.Attach it
-// is read from /proc/<pid>/exe and may be empty if it could not be read.
-//
-// Returning true injects fake time as usual (still subject to the session's
-// TrackingFilter/WithTracking for whether descendants get auto-tracked).
-// Returning false skips injection entirely: Session.Start just starts cmd
-// normally (no ptrace, real clock, no Handle added) and Session.Attach leaves
-// the already-running process untouched (no Handle added). Either way the
-// process is not under fake-time control and Session.SetTime/Freeze/Reset
-// never touch it.
-//
-// Deprecated: it is only for WithFakeTimeFilter. It will be removed before v1.0.0.
-type FakeTimeFilter func(path string) bool
-
-// WithFakeTimeFilter restricts which processes added to the session receive
-// fake time at all, on a per-process basis; see FakeTimeFilter's
-// documentation for exact semantics. Without this option, every process
-// added via Start/Attach gets fake time, matching prior behaviour. Checked
-// before TrackingFilter/WithTracking, which only matter for processes this
-// filter accepts.
-//
-// Deprecated: start the programs that should have the real time yourself, with
-// cmd.Start, instead of adding them to the session. It will be removed before v1.0.0.
-func WithFakeTimeFilter(filter FakeTimeFilter) SessionOption {
-	return func(s *Session) { s.fakeTimeFilter = filter }
 }

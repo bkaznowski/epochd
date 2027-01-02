@@ -275,7 +275,7 @@ func TestMainThreadTrackingFollowsExecFromAnotherThread(t *testing.T) {
 			}
 			var pid int
 			eventually(t, "the new program to be hooked", func() bool {
-				for _, p := range s.trackers[0].PIDs() {
+				for _, p := range s.trackers[0].trackedPIDs() {
 					if processName(p) == "sleep" && inYear(p, 2030) {
 						pid = p
 					}
@@ -425,16 +425,16 @@ func TestStartOfAProgramThatHasExited(t *testing.T) {
 			t.Cleanup(func() { s.Close() }) //nolint:errcheck
 			gen0 := s.gen
 			cmd := exec.Command("true")
-			var h *Handle
+			var h *handle
 			var err error
 			var apply func(clock) (bool, error)
 			if tracking {
-				var ct *ChildTracker
-				if ct, err = StartWithTracking(cmd, in2030); err == nil {
+				var ct *childTracker
+				if ct, err = startTracked(cmd, clockAt(in2030, false), false); err == nil {
 					defer ct.Close() //nolint:errcheck
-					h, apply = ct.Handle, ct.applyToTree
+					h, apply = ct.parent, ct.applyToTree
 				}
-			} else if h, err = Start(cmd, in2030); err == nil {
+			} else if h, err = startUntracked(cmd, clockAt(in2030, false)); err == nil {
 				defer cmd.Wait() //nolint:errcheck
 				apply = h.apply
 			}
@@ -461,9 +461,9 @@ func TestWaitPIDOfAReusedPID(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := cmd.Process.Pid
-	exited := func(status int) *ChildTracker {
-		ct := &ChildTracker{
-			Handle:       &Handle{h: &inject.Handle{PID: pid}},
+	exited := func(status int) *childTracker {
+		ct := &childTracker{
+			parent:       &handle{h: &inject.Handle{PID: pid}},
 			parentPID:    pid,
 			parentGone:   true,
 			parentExitWS: unix.WaitStatus(status << 8),
@@ -475,7 +475,7 @@ func TestWaitPIDOfAReusedPID(t *testing.T) {
 	}
 	old := exited(3)
 	s := NewSession(in2030)
-	s.trackers, s.handles = []*ChildTracker{old}, []*Handle{old.Handle}
+	s.trackers, s.handles = []*childTracker{old}, []*handle{old.parent}
 	s.addCmdLocked(cmd)
 	if len(s.handles) != 0 {
 		t.Error("the handle of the old program is still there")
@@ -500,15 +500,15 @@ func TestWaitPIDOfAReusedPID(t *testing.T) {
 // A child can be given the pid of the parent once that has exited. Its exit is not a second
 // exit of the parent, which used to panic with a lock held.
 func TestChildWithThePIDOfTheParent(t *testing.T) {
-	child := &Handle{h: &inject.Handle{PID: 4242}}
+	child := &handle{h: &inject.Handle{PID: 4242}}
 	tr := procmem.NewTracer()
 	defer tr.Close()
-	c := &ChildTracker{
-		Handle:       &Handle{h: &inject.Handle{PID: 4242}},
+	c := &childTracker{
+		parent:       &handle{h: &inject.Handle{PID: 4242}},
 		tracer:       tr,
 		parentPID:    4242,
 		parentExitCh: make(chan struct{}),
-		children:     map[int]*Handle{},
+		children:     map[int]*handle{},
 		done:         make(chan struct{}),
 	}
 	c.handleEvent(4242, unix.WaitStatus(3<<8))
@@ -653,7 +653,7 @@ func TestPruneKeepsTheChildrenOfAnExitedProgram(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.Prune()
-		if !slices.Equal(s.trackers, []*ChildTracker{ct}) {
+		if !slices.Equal(s.trackers, []*childTracker{ct}) {
 			t.Errorf("Prune left %d trackers, want only the one that still has a child", len(s.trackers))
 		}
 	})

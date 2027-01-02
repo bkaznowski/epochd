@@ -97,32 +97,6 @@ func TestPreloadEnvOnPlainStaticProgramIsVisibleAsUnattached(t *testing.T) {
 	}
 }
 
-// The lenient auto mode sends a static launcher to ModePreloadEnv by itself, and
-// the strict one sends it to ptrace.
-func TestAutoModeLenientRunsStaticLauncher(t *testing.T) {
-	prog, progArgs := epochPrinter(t)
-	launcher := elftest.Static(t, prog)
-	target := time.Now().Add(72 * time.Hour)
-
-	s := NewSession(target, WithAutoModeLenient())
-	t.Cleanup(func() { s.Close() }) //nolint:errcheck
-	cmd := exec.Command(launcher, progArgs...)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := s.Start(cmd); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if _, err := s.WaitPID(cmd.Process.Pid); err != nil {
-		t.Fatal(err)
-	}
-	if got := parseEpoch(t, out.String()); !near(got, target.Unix()) {
-		t.Errorf("saw %d, want ~%d", got, target.Unix())
-	}
-	if s.handles[0].pre == nil {
-		t.Error("the launcher was not started in a preload mode")
-	}
-}
-
 // Sixty processes must not make sixty directories and library copies.
 func TestSessionSharesOnePreloadDir(t *testing.T) {
 	needTool(t, "date")
@@ -145,14 +119,6 @@ func TestSessionSharesOnePreloadDir(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dirs[0], "libepochd_preload.so")); err != nil {
 		t.Errorf("library not in the configured directory: %v", err)
 	}
-	// Every handle shares the one clock, so closing one must not pull it from the others.
-	if err := s.handles[0].Close(); err != nil {
-		t.Errorf("Handle.Close on a session's handle: %v", err)
-	}
-	if _, err := os.Stat(dirs[0]); err != nil {
-		t.Errorf("closing one handle removed the shared directory: %v", err)
-	}
-
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -189,8 +155,8 @@ func TestPreloadDescendantFollowsSetTimeAfterLeaderPruned(t *testing.T) {
 	if n := s.Prune(); n != 1 {
 		t.Fatalf("Prune() = %d, want 1: the leader has exited", n)
 	}
-	if s.Len() != 0 {
-		t.Fatalf("Len = %d after pruning the only handle", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Fatalf("len(PIDs()) = %d after pruning the only handle", len(s.PIDs()))
 	}
 
 	target := time.Now().Add(5 * 24 * time.Hour)
@@ -240,8 +206,8 @@ func TestSetTimeSkipsProcessThatHasExited(t *testing.T) {
 	if err := s.SetTime(time.Now().Add(2 * time.Hour)); err != nil {
 		t.Fatalf("SetTime with an exited process in the session: %v", err)
 	}
-	if s.Len() != 0 {
-		t.Errorf("Len = %d, the exited process should have been dropped", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Errorf("len(PIDs()) = %d, the exited process should have been dropped", len(s.PIDs()))
 	}
 }
 
@@ -304,14 +270,14 @@ func TestStartKeepsChildWithPdeathsigAlive(t *testing.T) {
 
 	cmd := exec.Command("sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	h, err := Start(cmd, time.Now().Add(time.Hour))
-	if err != nil {
+	s := NewSession(time.Now().Add(time.Hour))
+	if err := s.Start(cmd); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
 
 	time.Sleep(700 * time.Millisecond)
-	if !h.IsAlive() {
+	if !processRunning(cmd.Process.Pid) {
 		t.Fatal("the child was killed by its death signal right after Start")
 	}
 }
@@ -384,7 +350,7 @@ func TestTrackedProcessExitingIsNotAnError(t *testing.T) {
 		t.Fatalf("WaitPID = %v, %v", ws, err)
 	}
 	for _, ct := range s.trackers {
-		if err := ct.Err(); err != nil {
+		if err := loopError(ct); err != nil {
 			t.Errorf("Err after a normal exit: %v", err)
 		}
 	}
@@ -463,7 +429,7 @@ func TestProcessStartedDuringSetTimeEndsUpOnTheSessionClock(t *testing.T) {
 			// would need output; the handle records what it was last told.)
 			want := s.EffectiveTime()
 			s.mu.Lock()
-			handles := append([]*Handle(nil), s.handles...)
+			handles := append([]*handle(nil), s.handles...)
 			s.mu.Unlock()
 			for i, h := range handles {
 				h.mu.Lock()
@@ -513,7 +479,7 @@ func TestPartialSetTimeFailureKeepsTheSessionConsistent(t *testing.T) {
 	}
 	// and what the session says is what a new process gets
 	s.mu.Lock()
-	var preH *Handle
+	var preH *handle
 	for _, h := range s.handles {
 		if h.pre != nil {
 			preH = h
@@ -555,15 +521,19 @@ func TestAttachRefusesAProcessThatHasThePreloadLibrary(t *testing.T) {
 	// the loader maps the library before main runs, but give exec a moment
 	waitFor(3*time.Second, func() bool { return checkNotPreloaded(cmd.Process.Pid) != nil })
 
-	for name, attach := range map[string]func() error{
-		"Attach":               func() error { _, err := Attach(cmd.Process.Pid, time.Now()); return err },
-		"AttachFrozen":         func() error { _, err := AttachFrozen(cmd.Process.Pid, time.Now()); return err },
-		"AttachWithTracking":   func() error { _, err := AttachWithTracking(cmd.Process.Pid, time.Now()); return err },
-		"Session.Attach":       func() error { return NewSession(time.Now()).Attach(cmd.Process.Pid) },
-		"AttachFrozenTracking": func() error { _, err := AttachFrozenWithTracking(cmd.Process.Pid, time.Now()); return err },
+	for name, s := range map[string]*Session{
+		"plain":    NewSession(time.Now()),
+		"tracking": NewSession(time.Now(), WithTracking()),
 	} {
-		if err := attach(); !errors.Is(err, ErrPreloadLoaded) {
-			t.Errorf("%s = %v, want ErrPreloadLoaded", name, err)
+		for _, frozen := range []bool{false, true} {
+			if frozen {
+				if err := s.Freeze(time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Attach(cmd.Process.Pid); !errors.Is(err, ErrPreloadLoaded) {
+				t.Errorf("%s, frozen=%t: Attach = %v, want ErrPreloadLoaded", name, frozen, err)
+			}
 		}
 	}
 

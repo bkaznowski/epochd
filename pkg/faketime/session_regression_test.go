@@ -3,12 +3,10 @@
 package faketime
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"os"
 	"os/exec"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -51,54 +49,6 @@ func TestWaitPIDReportsCopyError(t *testing.T) {
 	}
 }
 
-func TestTrackerConcurrentAdvances(t *testing.T) {
-	// A departed parent keeps the tree clock but needs no process writes.
-	c := &ChildTracker{Handle: &Handle{clock: clockAt(in2030, true)}, parentGone: true}
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			for range 1000 {
-				if err := c.Advance(time.Second); err != nil {
-					t.Error(err)
-					return
-				}
-			}
-		})
-	}
-	wg.Wait()
-	if got := c.Handle.EffectiveTime().Sub(in2030); got != 8000*time.Second {
-		t.Errorf("advanced %v, want 8000s", got)
-	}
-}
-
-func TestWithSessionSetupFailure(t *testing.T) {
-	needTool(t, "sleep")
-	if os.Getenv(helperEnv) != "setup-failure" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestWithSessionSetupFailure$", "-test.v")
-		cmd.Env = append(os.Environ(), helperEnv+"=setup-failure")
-		out, err := cmd.CombinedOutput()
-		if err == nil || !bytes.Contains(out, []byte("deliberate setup failure")) || !bytes.Contains(out, []byte("child reaped")) {
-			t.Fatalf("helper: %v\n%s", err, out)
-		}
-		return
-	}
-	cmd := exec.Command("sleep", "60")
-	t.Cleanup(func() {
-		if cmd.ProcessState != nil {
-			t.Log("child reaped")
-		} else if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
-	WithSession(t, in2030, func(s *Session) error {
-		if err := s.Start(cmd); err != nil {
-			return err
-		}
-		return errors.New("deliberate setup failure")
-	}, nil, WithMode(ModePreload))
-}
-
 // A shared clock failure belongs to the session, not to individual processes.
 func TestSharedClockFailureReportedOnce(t *testing.T) {
 	s := NewSession(in2030)
@@ -107,9 +57,7 @@ func TestSharedClockFailureReportedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 3 {
-		h := newPreloadHandle(pre, os.Getpid(), s.clock)
-		h.shared = true
-		s.handles = append(s.handles, h)
+		s.handles = append(s.handles, newPreloadHandle(pre, os.Getpid(), s.clock))
 	}
 	if err := pre.Close(); err != nil {
 		t.Fatal(err)

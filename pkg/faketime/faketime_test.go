@@ -44,6 +44,13 @@ func exitWithParent() {
 	}()
 }
 
+// loopError returns the first error that the tracker's own goroutine ran into, if any.
+func loopError(c *childTracker) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loopErr
+}
+
 // killGroup puts cmd, which is yet to be started, and everything that it goes on to start
 // in a process group of their own, and kills all of them when the test ends.
 func killGroup(t *testing.T, cmd *exec.Cmd) {
@@ -81,8 +88,8 @@ func TestStartSingleProcess(t *testing.T) {
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 	cmd.Stdout = pw
 
-	h, err := Start(cmd, target)
-	if err != nil {
+	s := NewSession(target)
+	if err := s.Start(cmd); err != nil {
 		pw.Close()
 		t.Fatalf("Start: %v", err)
 	}
@@ -117,7 +124,7 @@ func TestStartSingleProcess(t *testing.T) {
 
 	// Phase B: reset to real time.
 	t.Log("phase B: calling Reset and verifying real-time return")
-	if err := h.Reset(); err != nil {
+	if err := s.Reset(); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	phaseB := 0
@@ -198,8 +205,8 @@ func TestSessionTwoProcesses(t *testing.T) {
 		cmd2.Wait()
 	})
 
-	if s.Len() != 2 {
-		t.Fatalf("Len() = %d, want 2", s.Len())
+	if len(s.PIDs()) != 2 {
+		t.Fatalf("len(PIDs()) = %d, want 2", len(s.PIDs()))
 	}
 
 	const tolerance = 5 * time.Second
@@ -258,48 +265,6 @@ func TestSessionTwoProcesses(t *testing.T) {
 	readAfterUpdate(pr2, "proc2 after SetTime")
 }
 
-// TestWithSession verifies the WithSession helper starts the session, calls fn,
-// and cleans up without deadlocking.
-func TestWithSession(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-
-	target := time.Now().Add(24 * time.Hour)
-	called := false
-
-	WithSession(t, target,
-		func(s *Session) error {
-			pr, pw, err := os.Pipe()
-			if err != nil {
-				return err
-			}
-			cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-			cmd.Env = append(os.Environ(), helperEnv+"=1")
-			cmd.Stdout = pw
-			if err := s.Start(cmd); err != nil {
-				pw.Close()
-				pr.Close()
-				return err
-			}
-			pw.Close()
-			pr.Close() // we only need the process running; discard output
-			return nil
-		},
-		func(t *testing.T, s *Session) {
-			if s.Len() != 1 {
-				t.Fatalf("session Len() = %d, want 1", s.Len())
-			}
-			called = true
-		},
-	)
-
-	if !called {
-		t.Error("WithSession: fn was never called")
-	}
-}
-
 // TestSessionWithTracking verifies that a session created with WithTracking
 // tracks the child process and that Session.Close shuts down cleanly.
 func TestSessionWithTracking(t *testing.T) {
@@ -329,8 +294,8 @@ func TestSessionWithTracking(t *testing.T) {
 	}
 	pw.Close()
 
-	if s.Len() != 1 {
-		t.Errorf("Len() = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Errorf("len(PIDs()) = %d, want 1", len(s.PIDs()))
 	}
 
 	// Read a few timestamps to confirm the fake offset is active.
@@ -372,42 +337,6 @@ func TestSessionWithTracking(t *testing.T) {
 	cmd.Wait()         //nolint:errcheck
 }
 
-// TestWithSessionTracking verifies the WithSession helper with the WithTracking option.
-func TestWithSessionTracking(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-
-	target := time.Now().Add(24 * time.Hour)
-
-	WithSession(t, target,
-		func(s *Session) error {
-			pr, pw, err := os.Pipe()
-			if err != nil {
-				return err
-			}
-			cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-			cmd.Env = append(os.Environ(), helperEnv+"=1")
-			cmd.Stdout = pw
-			if err := s.Start(cmd); err != nil {
-				pw.Close()
-				pr.Close()
-				return err
-			}
-			pw.Close()
-			pr.Close()
-			return nil
-		},
-		func(t *testing.T, s *Session) {
-			if s.Len() != 1 {
-				t.Fatalf("Len() = %d, want 1", s.Len())
-			}
-		},
-		WithTracking(),
-	)
-}
-
 // TestSessionIsFrozen verifies Session.IsFrozen reflects Freeze/SetTime transitions.
 func TestSessionIsFrozen(t *testing.T) {
 	target := time.Now().Add(24 * time.Hour)
@@ -431,97 +360,8 @@ func TestSessionIsFrozen(t *testing.T) {
 	}
 }
 
-// TestChildTrackerIsFrozen verifies ChildTracker.IsFrozen delegates to the parent handle.
-func TestChildTrackerIsFrozen(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-	target := time.Now().Add(24 * time.Hour)
-
-	ct, err := StartWithTracking(cmd, target)
-	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
-	}
-	t.Cleanup(func() { ct.Close(); cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
-
-	if ct.IsFrozen() {
-		t.Error("IsFrozen() = true after StartWithTracking (advancing mode)")
-	}
-	if err := ct.Freeze(target); err != nil {
-		t.Fatalf("Freeze: %v", err)
-	}
-	if !ct.IsFrozen() {
-		t.Error("IsFrozen() = false after Freeze")
-	}
-}
-
-// TestHandleIsFrozen verifies IsFrozen reflects mode transitions.
-func TestHandleIsFrozen(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-
-	target := time.Now().Add(24 * time.Hour)
-	h, err := Start(cmd, target)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
-
-	if h.IsFrozen() {
-		t.Error("IsFrozen() = true after Start (advancing mode)")
-	}
-	if err := h.Freeze(target); err != nil {
-		t.Fatalf("Freeze: %v", err)
-	}
-	if !h.IsFrozen() {
-		t.Error("IsFrozen() = false after Freeze")
-	}
-	if err := h.SetTime(target); err != nil {
-		t.Fatalf("SetTime: %v", err)
-	}
-	if h.IsFrozen() {
-		t.Error("IsFrozen() = true after SetTime (advancing mode)")
-	}
-}
-
-// TestChildTrackerPIDs verifies PIDs returns the parent PID first and reflects
-// the current tracked set.
-func TestChildTrackerPIDs(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
-	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
-	}
-	t.Cleanup(func() {
-		ct.Close()         //nolint:errcheck
-		cmd.Process.Kill() //nolint:errcheck
-		cmd.Wait()         //nolint:errcheck
-	})
-
-	pids := ct.PIDs()
-	if len(pids) == 0 {
-		t.Fatal("PIDs() returned empty slice")
-	}
-	if pids[0] != cmd.Process.Pid {
-		t.Errorf("PIDs()[0] = %d, want parent PID %d", pids[0], cmd.Process.Pid)
-	}
-}
-
-// TestHandleMethods verifies PID, IsAlive, and EffectiveTime on a live handle.
-func TestHandleMethods(t *testing.T) {
+// TestSessionEffectiveTime verifies PIDs and EffectiveTime with a running program.
+func TestSessionEffectiveTime(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -533,52 +373,26 @@ func TestHandleMethods(t *testing.T) {
 	const fakeOffset = 24 * time.Hour
 	target := time.Now().Add(fakeOffset)
 
-	h, err := Start(cmd, target)
-	if err != nil {
+	s := NewSession(target)
+	if err := s.Start(cmd); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
 
-	t.Run("PID", func(t *testing.T) {
-		if got := h.PID(); got != cmd.Process.Pid {
-			t.Errorf("PID() = %d, want %d", got, cmd.Process.Pid)
-		}
-	})
-
-	t.Run("IsAlive_running", func(t *testing.T) {
-		if !h.IsAlive() {
-			t.Error("IsAlive() = false for a running process")
-		}
-	})
-
-	t.Run("EffectiveTime_advancing", func(t *testing.T) {
-		got := h.EffectiveTime()
-		diff := time.Until(got)
-		const tolerance = 5 * time.Second
-		if diff < fakeOffset-tolerance || diff > fakeOffset+tolerance {
-			t.Errorf("EffectiveTime() = %v (diff %v from now), want ~%v",
-				got, diff.Round(time.Millisecond), fakeOffset)
-		}
-	})
-
-	t.Run("EffectiveTime_frozen", func(t *testing.T) {
-		frozen := time.Now().Add(48 * time.Hour)
-		if err := h.Freeze(frozen); err != nil {
-			t.Fatalf("Freeze: %v", err)
-		}
-		got := h.EffectiveTime()
-		if !got.Equal(frozen) {
-			t.Errorf("EffectiveTime() after Freeze = %v, want %v", got, frozen)
-		}
-	})
-
-	t.Run("IsAlive_dead", func(t *testing.T) {
-		cmd.Process.Kill() //nolint:errcheck
-		cmd.Wait()         //nolint:errcheck
-		if h.IsAlive() {
-			t.Error("IsAlive() = true after process was killed")
-		}
-	})
+	if got := s.PIDs(); len(got) != 1 || got[0] != cmd.Process.Pid {
+		t.Errorf("PIDs() = %v, want %d", got, cmd.Process.Pid)
+	}
+	const tolerance = 5 * time.Second
+	if diff := time.Until(s.EffectiveTime()); diff < fakeOffset-tolerance || diff > fakeOffset+tolerance {
+		t.Errorf("EffectiveTime() is %v from now, want ~%v", diff.Round(time.Millisecond), fakeOffset)
+	}
+	frozen := time.Now().Add(48 * time.Hour)
+	if err := s.Freeze(frozen); err != nil {
+		t.Fatalf("Freeze: %v", err)
+	}
+	if got := s.EffectiveTime(); !got.Equal(frozen) {
+		t.Errorf("EffectiveTime() after Freeze = %v, want %v", got, frozen)
+	}
 }
 
 // ptraceScopeAllows returns true if PTRACE_ATTACH is permitted (ptrace_scope <= 1).
@@ -594,7 +408,7 @@ func ptraceScopeAllows(t *testing.T) bool {
 }
 
 // startHelper starts the clock-printing helper process without ptrace so that
-// Attach / AttachFrozen can PTRACE_ATTACH to it from the outside.
+// Session.Attach can PTRACE_ATTACH to it from the outside.
 func startHelper(t *testing.T) (*exec.Cmd, *os.File) {
 	t.Helper()
 	exe, err := os.Executable()
@@ -635,9 +449,9 @@ func discardPending(t *testing.T, pr *os.File) {
 	}
 }
 
-// TestAttach verifies Attach injects a fake time offset into a running process
+// TestAttachAndReset verifies that Session.Attach injects a fake time offset into a running process
 // and that Reset restores real time. Skipped when ptrace_scope > 1.
-func TestAttach(t *testing.T) {
+func TestAttachAndReset(t *testing.T) {
 	if !ptraceScopeAllows(t) {
 		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
 	}
@@ -648,8 +462,8 @@ func TestAttach(t *testing.T) {
 	const fakeOffset = 24 * time.Hour
 	target := time.Now().Add(fakeOffset)
 
-	h, err := Attach(cmd.Process.Pid, target)
-	if err != nil {
+	s := NewSession(target)
+	if err := s.Attach(cmd.Process.Pid); err != nil {
 		t.Fatalf("Attach: %v", err)
 	}
 
@@ -680,7 +494,7 @@ func TestAttach(t *testing.T) {
 	}
 
 	t.Log("phase B: calling Reset and verifying real-time return")
-	if err := h.Reset(); err != nil {
+	if err := s.Reset(); err != nil {
 		t.Fatalf("Reset: %v", err)
 	}
 	got = 0
@@ -706,94 +520,6 @@ func TestAttach(t *testing.T) {
 	}
 }
 
-// TestAttachFrozen verifies AttachFrozen pins the clock at a fixed instant and
-// that the clock stays frozen across multiple reads.
-func TestAttachFrozen(t *testing.T) {
-	if !ptraceScopeAllows(t) {
-		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
-	}
-
-	cmd, pr := startHelper(t)
-	defer pr.Close()
-
-	frozen := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-	h, err := AttachFrozen(cmd.Process.Pid, frozen)
-	if err != nil {
-		t.Fatalf("AttachFrozen: %v", err)
-	}
-
-	if got := h.EffectiveTime(); !got.Equal(frozen) {
-		t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
-	}
-
-	const wantEach = 3
-	discardPending(t, pr)
-	sc := bufio.NewScanner(pr)
-	got := 0
-	for sc.Scan() && got < wantEach {
-		ts, ok := parseFaketimeTimestamp(sc.Text())
-		if !ok {
-			continue
-		}
-		if !ts.Equal(frozen) {
-			t.Errorf("frozen timestamp %v != %v", ts, frozen)
-		}
-		t.Logf("frozen: %v", ts)
-		got++
-	}
-	if got < wantEach {
-		t.Fatalf("received only %d/%d frozen timestamps", got, wantEach)
-	}
-}
-
-// TestWithPID verifies the WithPID helper attaches, calls fn, and resets on cleanup.
-// Skipped when ptrace_scope > 1.
-func TestWithPID(t *testing.T) {
-	if !ptraceScopeAllows(t) {
-		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
-	}
-
-	cmd, pr := startHelper(t)
-	defer pr.Close()
-
-	const fakeOffset = 24 * time.Hour
-	target := time.Now().Add(fakeOffset)
-	called := false
-
-	WithPID(t, cmd.Process.Pid, target, func(t *testing.T, h *Handle) {
-		called = true
-		if h.PID() != cmd.Process.Pid {
-			t.Errorf("PID() = %d, want %d", h.PID(), cmd.Process.Pid)
-		}
-		const (
-			wantEach  = 2
-			tolerance = 5 * time.Second
-		)
-		discardPending(t, pr)
-		sc := bufio.NewScanner(pr)
-		got := 0
-		for sc.Scan() && got < wantEach {
-			ts, ok := parseFaketimeTimestamp(sc.Text())
-			if !ok {
-				continue
-			}
-			diff := time.Until(ts)
-			if diff < fakeOffset-tolerance || diff > fakeOffset+tolerance {
-				t.Errorf("timestamp %v is %v from now, want ~%v",
-					ts, diff.Round(time.Millisecond), fakeOffset)
-			}
-			got++
-		}
-		if got < wantEach {
-			t.Fatalf("received only %d/%d timestamps", got, wantEach)
-		}
-	})
-
-	if !called {
-		t.Error("WithPID: fn was never called")
-	}
-}
-
 // TestSessionAttach verifies that Session.Attach adds a running process to the
 // session and that SetTime propagates to it. Skipped when ptrace_scope > 1.
 func TestSessionAttach(t *testing.T) {
@@ -812,8 +538,8 @@ func TestSessionAttach(t *testing.T) {
 	if err := s.Attach(cmd.Process.Pid); err != nil {
 		t.Fatalf("Session.Attach: %v", err)
 	}
-	if s.Len() != 1 {
-		t.Fatalf("Len() = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Fatalf("len(PIDs()) = %d, want 1", len(s.PIDs()))
 	}
 
 	const (
@@ -869,103 +595,8 @@ func TestSessionAttach(t *testing.T) {
 	}
 }
 
-// TestAttachWithTracking verifies AttachWithTracking attaches to a running
-// process, injects fake time, and that Close shuts down cleanly.
-func TestAttachWithTracking(t *testing.T) {
-	if !ptraceScopeAllows(t) {
-		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
-	}
-
-	cmd, pr := startHelper(t)
-	defer pr.Close()
-
-	const fakeOffset = 24 * time.Hour
-	target := time.Now().Add(fakeOffset)
-
-	ct, err := AttachWithTracking(cmd.Process.Pid, target)
-	if err != nil {
-		t.Fatalf("AttachWithTracking: %v", err)
-	}
-
-	if ct.Handle.PID() != cmd.Process.Pid {
-		t.Errorf("Handle.PID() = %d, want %d", ct.Handle.PID(), cmd.Process.Pid)
-	}
-
-	const (
-		wantEach  = 2
-		tolerance = 5 * time.Second
-	)
-	discardPending(t, pr)
-	sc := bufio.NewScanner(pr)
-	got := 0
-	for sc.Scan() && got < wantEach {
-		ts, ok := parseFaketimeTimestamp(sc.Text())
-		if !ok {
-			continue
-		}
-		diff := time.Until(ts)
-		if diff < fakeOffset-tolerance || diff > fakeOffset+tolerance {
-			t.Errorf("timestamp %v is %v from now, want ~%v",
-				ts, diff.Round(time.Millisecond), fakeOffset)
-		}
-		t.Logf("tracked: %v  (offset %v)", ts, diff.Round(time.Millisecond))
-		got++
-	}
-	if got < wantEach {
-		t.Fatalf("received only %d/%d timestamps", got, wantEach)
-	}
-
-	if err := ct.Close(); err != nil {
-		t.Fatalf("ChildTracker.Close: %v", err)
-	}
-}
-
-// TestAttachFrozenWithTracking verifies AttachFrozenWithTracking pins the clock
-// and that Close detaches cleanly.
-func TestAttachFrozenWithTracking(t *testing.T) {
-	if !ptraceScopeAllows(t) {
-		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
-	}
-
-	cmd, pr := startHelper(t)
-	defer pr.Close()
-
-	frozen := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-	ct, err := AttachFrozenWithTracking(cmd.Process.Pid, frozen)
-	if err != nil {
-		t.Fatalf("AttachFrozenWithTracking: %v", err)
-	}
-
-	if got := ct.Handle.EffectiveTime(); !got.Equal(frozen) {
-		t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
-	}
-
-	const wantEach = 2
-	discardPending(t, pr)
-	sc := bufio.NewScanner(pr)
-	got := 0
-	for sc.Scan() && got < wantEach {
-		ts, ok := parseFaketimeTimestamp(sc.Text())
-		if !ok {
-			continue
-		}
-		if !ts.Equal(frozen) {
-			t.Errorf("frozen timestamp %v != %v", ts, frozen)
-		}
-		t.Logf("frozen: %v", ts)
-		got++
-	}
-	if got < wantEach {
-		t.Fatalf("received only %d/%d frozen timestamps", got, wantEach)
-	}
-
-	if err := ct.Close(); err != nil {
-		t.Fatalf("ChildTracker.Close: %v", err)
-	}
-}
-
 // TestSessionAttachWithTracking verifies that Session.Attach on a WithTracking
-// session uses AttachWithTracking (returns a ChildTracker), and that Close is
+// session follows the process (with a childTracker), and that Close is
 // called on cleanup.
 func TestSessionAttachWithTracking(t *testing.T) {
 	if !ptraceScopeAllows(t) {
@@ -986,8 +617,8 @@ func TestSessionAttachWithTracking(t *testing.T) {
 	if err := s.Attach(cmd.Process.Pid); err != nil {
 		t.Fatalf("Session.Attach (WithTracking): %v", err)
 	}
-	if s.Len() != 1 {
-		t.Fatalf("Len() = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Fatalf("len(PIDs()) = %d, want 1", len(s.PIDs()))
 	}
 
 	const (
@@ -1016,7 +647,7 @@ func TestSessionAttachWithTracking(t *testing.T) {
 }
 
 // TestSessionAttachFrozen verifies that Session.Attach correctly uses
-// AttachFrozen when the session is in frozen mode.
+// stops the clock when the session is in frozen mode.
 func TestSessionAttachFrozen(t *testing.T) {
 	if !ptraceScopeAllows(t) {
 		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
@@ -1084,8 +715,8 @@ func TestSessionPruneAndPIDs(t *testing.T) {
 	t.Cleanup(func() { cmd1.Process.Kill(); cmd1.Wait() }) //nolint:errcheck
 	t.Cleanup(func() { cmd2.Process.Kill(); cmd2.Wait() }) //nolint:errcheck
 
-	if s.Len() != 2 {
-		t.Fatalf("Len() = %d, want 2", s.Len())
+	if len(s.PIDs()) != 2 {
+		t.Fatalf("len(PIDs()) = %d, want 2", len(s.PIDs()))
 	}
 	pids := s.PIDs()
 	if len(pids) != 2 {
@@ -1108,8 +739,8 @@ func TestSessionPruneAndPIDs(t *testing.T) {
 	if n != 1 {
 		t.Errorf("Prune() = %d, want 1", n)
 	}
-	if s.Len() != 1 {
-		t.Errorf("Len() after Prune = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Errorf("len(PIDs()) after Prune = %d, want 1", len(s.PIDs()))
 	}
 	pids = s.PIDs()
 	if len(pids) != 1 || pids[0] != cmd2.Process.Pid {
@@ -1158,157 +789,21 @@ func TestSessionSetTimeAutoprune(t *testing.T) {
 	if err := s.SetTime(time.Now().Add(48 * time.Hour)); err != nil {
 		t.Fatalf("SetTime after one process died: %v", err)
 	}
-	if s.Len() != 1 {
-		t.Errorf("Len() after auto-prune = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Errorf("len(PIDs()) after auto-prune = %d, want 1", len(s.PIDs()))
 	}
 }
 
-// TestWithFrozenProcess verifies the WithFrozenProcess helper starts a frozen
-// process and calls fn.
-func TestWithFrozenProcess(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer pr.Close()
-
-	frozen := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-	cmd.Stdout = pw
-
-	called := false
-	WithFrozenProcess(t, cmd, frozen, func(t *testing.T, h *Handle) {
-		pw.Close()
-		called = true
-		if got := h.EffectiveTime(); !got.Equal(frozen) {
-			t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
-		}
-		const wantEach = 2
-		sc := bufio.NewScanner(pr)
-		got := 0
-		for sc.Scan() && got < wantEach {
-			ts, ok := parseFaketimeTimestamp(sc.Text())
-			if !ok {
-				continue
-			}
-			if !ts.Equal(frozen) {
-				t.Errorf("frozen timestamp %v != %v", ts, frozen)
-			}
-			got++
-		}
-		if got < wantEach {
-			t.Fatalf("received only %d/%d frozen timestamps", got, wantEach)
-		}
-	})
-	if !called {
-		t.Error("WithFrozenProcess: fn was never called")
-	}
-}
-
-// TestWithFrozenChildTracker verifies the WithFrozenChildTracker helper starts
-// a frozen tracked process and calls fn.
-func TestWithFrozenChildTracker(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer pr.Close()
-
-	frozen := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-	cmd.Stdout = pw
-
-	called := false
-	WithFrozenChildTracker(t, cmd, frozen, func(t *testing.T, ct *ChildTracker) {
-		pw.Close()
-		called = true
-		if got := ct.Handle.EffectiveTime(); !got.Equal(frozen) {
-			t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
-		}
-		const wantEach = 2
-		sc := bufio.NewScanner(pr)
-		got := 0
-		for sc.Scan() && got < wantEach {
-			ts, ok := parseFaketimeTimestamp(sc.Text())
-			if !ok {
-				continue
-			}
-			if !ts.Equal(frozen) {
-				t.Errorf("frozen timestamp %v != %v", ts, frozen)
-			}
-			got++
-		}
-		if got < wantEach {
-			t.Fatalf("received only %d/%d frozen timestamps", got, wantEach)
-		}
-	})
-	if !called {
-		t.Error("WithFrozenChildTracker: fn was never called")
-	}
-}
-
-// TestWithFrozenPID verifies the WithFrozenPID helper (requires ptrace_scope <= 1).
-func TestWithFrozenPID(t *testing.T) {
-	if !ptraceScopeAllows(t) {
-		t.Skip("ptrace_scope > 1: PTRACE_ATTACH not permitted")
-	}
-
-	cmd, pr := startHelper(t)
-	defer pr.Close()
-
-	frozen := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-	called := false
-
-	WithFrozenPID(t, cmd.Process.Pid, frozen, func(t *testing.T, h *Handle) {
-		called = true
-		if got := h.EffectiveTime(); !got.Equal(frozen) {
-			t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
-		}
-		const wantEach = 2
-		discardPending(t, pr)
-		sc := bufio.NewScanner(pr)
-		got := 0
-		for sc.Scan() && got < wantEach {
-			ts, ok := parseFaketimeTimestamp(sc.Text())
-			if !ok {
-				continue
-			}
-			if !ts.Equal(frozen) {
-				t.Errorf("frozen timestamp %v != %v", ts, frozen)
-			}
-			got++
-		}
-		if got < wantEach {
-			t.Fatalf("received only %d/%d frozen timestamps", got, wantEach)
-		}
-	})
-	if !called {
-		t.Error("WithFrozenPID: fn was never called")
-	}
-}
-
-// TestChildTrackerBulkMethods verifies SetTime, Freeze, Advance, and Reset on a
-// ChildTracker (parent process only — no forked children needed to exercise the
+// TestTrackedClockChanges verifies SetTime, Freeze, Advance, and Reset on a
+// tracked program (parent process only — no forked children needed to exercise the
 // bulk update path).
-func TestChildTrackerBulkMethods(t *testing.T) {
+func TestTrackedClockChanges(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
 
-	newTrackedHelper := func(t *testing.T) (*ChildTracker, *bufio.Scanner) {
+	newTrackedHelper := func(t *testing.T) (*Session, *bufio.Scanner) {
 		t.Helper()
 		pr, pw, err := os.Pipe()
 		if err != nil {
@@ -1317,20 +812,20 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 		cmd.Env = append(os.Environ(), helperEnv+"=1")
 		cmd.Stdout = pw
-		ct, err := StartWithTracking(cmd, time.Now()) // initial target overridden per sub-test
-		if err != nil {
+		s := NewSession(time.Now(), WithTracking()) // initial target overridden per sub-test
+		if err := s.Start(cmd); err != nil {
 			pw.Close()
 			pr.Close()
-			t.Fatalf("StartWithTracking: %v", err)
+			t.Fatalf("Start: %v", err)
 		}
 		pw.Close()
 		t.Cleanup(func() {
-			ct.Close()         //nolint:errcheck
+			s.Close()          //nolint:errcheck
 			cmd.Process.Kill() //nolint:errcheck
 			cmd.Wait()         //nolint:errcheck
 			pr.Close()
 		})
-		return ct, bufio.NewScanner(pr)
+		return s, bufio.NewScanner(pr)
 	}
 
 	// The program runs from the start, so it may have printed a few times before the test
@@ -1350,9 +845,9 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 	const tolerance = 5 * time.Second
 
 	t.Run("SetTime", func(t *testing.T) {
-		ct, sc := newTrackedHelper(t)
+		s, sc := newTrackedHelper(t)
 		target := time.Now().Add(24 * time.Hour)
-		if err := ct.SetTime(target); err != nil {
+		if err := s.SetTime(target); err != nil {
 			t.Fatalf("SetTime: %v", err)
 		}
 		got := readTimestamps(t, sc, 2, time.Now())
@@ -1368,13 +863,13 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 	})
 
 	t.Run("Freeze", func(t *testing.T) {
-		ct, sc := newTrackedHelper(t)
+		s, sc := newTrackedHelper(t)
 		frozen := time.Now().Add(48 * time.Hour).Truncate(time.Second)
-		if err := ct.Freeze(frozen); err != nil {
+		if err := s.Freeze(frozen); err != nil {
 			t.Fatalf("Freeze: %v", err)
 		}
 		// EffectiveTime must report the frozen instant.
-		if got := ct.Handle.EffectiveTime(); !got.Equal(frozen) {
+		if got := s.EffectiveTime(); !got.Equal(frozen) {
 			t.Errorf("EffectiveTime() = %v, want %v", got, frozen)
 		}
 		got := readTimestamps(t, sc, 2, time.Now())
@@ -1389,12 +884,12 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 	})
 
 	t.Run("Advance_advancing", func(t *testing.T) {
-		ct, sc := newTrackedHelper(t)
+		s, sc := newTrackedHelper(t)
 		base := time.Now().Add(24 * time.Hour)
-		if err := ct.SetTime(base); err != nil {
+		if err := s.SetTime(base); err != nil {
 			t.Fatalf("SetTime: %v", err)
 		}
-		if err := ct.Advance(24 * time.Hour); err != nil {
+		if err := s.Advance(24 * time.Hour); err != nil {
 			t.Fatalf("Advance: %v", err)
 		}
 		got := readTimestamps(t, sc, 2, time.Now().Add(24*time.Hour))
@@ -1410,16 +905,16 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 	})
 
 	t.Run("Advance_frozen", func(t *testing.T) {
-		ct, sc := newTrackedHelper(t)
+		s, sc := newTrackedHelper(t)
 		frozen := time.Now().Add(24 * time.Hour).Truncate(time.Second)
-		if err := ct.Freeze(frozen); err != nil {
+		if err := s.Freeze(frozen); err != nil {
 			t.Fatalf("Freeze: %v", err)
 		}
-		if err := ct.Advance(time.Hour); err != nil {
+		if err := s.Advance(time.Hour); err != nil {
 			t.Fatalf("Advance (frozen): %v", err)
 		}
 		want := frozen.Add(time.Hour)
-		if got := ct.Handle.EffectiveTime(); !got.Equal(want) {
+		if got := s.EffectiveTime(); !got.Equal(want) {
 			t.Errorf("EffectiveTime() after Advance = %v, want %v", got, want)
 		}
 		got := readTimestamps(t, sc, 2, want)
@@ -1434,11 +929,11 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 	})
 
 	t.Run("Reset", func(t *testing.T) {
-		ct, sc := newTrackedHelper(t)
-		if err := ct.SetTime(time.Now().Add(24 * time.Hour)); err != nil {
+		s, sc := newTrackedHelper(t)
+		if err := s.SetTime(time.Now().Add(24 * time.Hour)); err != nil {
 			t.Fatalf("SetTime: %v", err)
 		}
-		if err := ct.Reset(); err != nil {
+		if err := s.Reset(); err != nil {
 			t.Fatalf("Reset: %v", err)
 		}
 		got := readTimestamps(t, sc, 3, time.Time{})
@@ -1450,40 +945,6 @@ func TestChildTrackerBulkMethods(t *testing.T) {
 		}
 		t.Errorf("Reset: no real-time timestamp found in %v", got)
 	})
-}
-
-// TestWithChildTracker verifies the helper starts tracking, calls fn, and
-// cleans up without deadlocking.
-func TestWithChildTracker(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-
-	target := time.Now().Add(24 * time.Hour)
-	called := false
-
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-
-	WithChildTracker(t, cmd, target, func(t *testing.T, ct *ChildTracker) {
-		called = true
-		if ct.Handle.PID() != cmd.Process.Pid {
-			t.Errorf("PID() = %d, want %d", ct.Handle.PID(), cmd.Process.Pid)
-		}
-		if !ct.Handle.IsAlive() {
-			t.Error("IsAlive() = false immediately after start")
-		}
-		diff := time.Until(ct.Handle.EffectiveTime())
-		const tolerance = 5 * time.Second
-		if diff < 24*time.Hour-tolerance || diff > 24*time.Hour+tolerance {
-			t.Errorf("EffectiveTime() offset = %v, want ~24h", diff)
-		}
-	})
-
-	if !called {
-		t.Error("WithChildTracker: fn was never called")
-	}
 }
 
 // TestFaketimeForkHelper is a subprocess helper: when EPOCHD_FAKETIME_FORK_HELPER=1
@@ -1506,7 +967,7 @@ func TestFaketimeForkHelper(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "forkHelper: cmd.Start:", err)
 		return
 	}
-	// The child is ptrace-traced by the test's ChildTracker; cmd.Wait() would
+	// The child is ptrace-traced by the test's childTracker; cmd.Wait() would
 	// block forever because the tracer owns the child's exit events. Instead we
 	// print our own (fake-time) timestamps so the test has data to verify.
 	for {
@@ -1527,79 +988,6 @@ func TestFaketimeSelfExitHelper(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		fmt.Println(time.Now().Format(time.RFC3339Nano))
 		time.Sleep(50 * time.Millisecond)
-	}
-}
-
-// TestHandleAdvance verifies Handle.Advance in both advancing and frozen modes.
-func TestHandleAdvance(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer pr.Close()
-
-	const base = 24 * time.Hour
-	target := time.Now().Add(base)
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-	cmd.Stdout = pw
-
-	h, err := Start(cmd, target)
-	if err != nil {
-		pw.Close()
-		t.Fatalf("Start: %v", err)
-	}
-	pw.Close()
-	t.Cleanup(func() { h.Reset(); cmd.Process.Kill(); cmd.Wait() }) //nolint:errcheck
-
-	// Advancing mode: Advance shifts the offset forward.
-	if err := h.Advance(time.Hour); err != nil {
-		t.Fatalf("Advance (advancing): %v", err)
-	}
-	advanced := time.Now()
-	const (
-		wantAdv   = base + time.Hour
-		tolerance = 10 * time.Second
-	)
-	sc := bufio.NewScanner(pr)
-	advGot := 0
-	for sc.Scan() && advGot < 2 {
-		ts, ok := parseFaketimeTimestamp(sc.Text())
-		if !ok {
-			continue
-		}
-		if ts.Add(-base).Before(advanced) {
-			continue // the program printed this one before the call to Advance
-		}
-		diff := time.Until(ts)
-		if diff < wantAdv-tolerance || diff > wantAdv+tolerance {
-			t.Errorf("advancing Advance: timestamp %v offset %v, want ~%v",
-				ts, diff.Round(time.Second), wantAdv)
-		}
-		advGot++
-	}
-	if advGot < 2 {
-		t.Fatalf("got only %d/2 advancing timestamps", advGot)
-	}
-
-	// Frozen mode: Advance shifts the frozen instant without leaving frozen mode.
-	frozen := time.Now().Add(48 * time.Hour).Truncate(time.Second)
-	if err := h.Freeze(frozen); err != nil {
-		t.Fatalf("Freeze: %v", err)
-	}
-	if err := h.Advance(2 * time.Hour); err != nil {
-		t.Fatalf("Advance (frozen): %v", err)
-	}
-	if !h.IsFrozen() {
-		t.Error("IsFrozen() should still be true after Advance in frozen mode")
-	}
-	want2 := frozen.Add(2 * time.Hour)
-	if got := h.EffectiveTime(); !got.Equal(want2) {
-		t.Errorf("frozen Advance: EffectiveTime() = %v, want %v", got, want2)
 	}
 }
 
@@ -1672,57 +1060,8 @@ func TestSessionAdvance(t *testing.T) {
 	}
 }
 
-// TestWithProcess verifies the WithProcess helper starts a process with fake
-// time, calls fn, and registers cleanup via t.Cleanup.
-func TestWithProcess(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer pr.Close()
-
-	target := time.Now().Add(24 * time.Hour)
-	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
-	cmd.Env = append(os.Environ(), helperEnv+"=1")
-	cmd.Stdout = pw
-
-	called := false
-	WithProcess(t, cmd, target, func(t *testing.T, h *Handle) {
-		called = true
-		pw.Close()
-		const (
-			wantEach  = 2
-			tolerance = 5 * time.Second
-		)
-		sc := bufio.NewScanner(pr)
-		got := 0
-		for sc.Scan() && got < wantEach {
-			ts, ok := parseFaketimeTimestamp(sc.Text())
-			if !ok {
-				continue
-			}
-			diff := time.Until(ts)
-			if diff < 24*time.Hour-tolerance || diff > 24*time.Hour+tolerance {
-				t.Errorf("WithProcess: timestamp %v is %v from now, want ~24h",
-					ts, diff.Round(time.Second))
-			}
-			got++
-		}
-		if got < wantEach {
-			t.Fatalf("WithProcess: got %d timestamps, want %d", got, wantEach)
-		}
-	})
-	if !called {
-		t.Error("WithProcess: fn was never called")
-	}
-}
-
 // TestChildTrackerForkAndExec starts a process that forks+execs a child, verifying
-// that handleEvent (fork path), handleExec, and ChildTracker.Err are exercised.
+// that handleEvent (fork path), handleExec, and the tracker's own error are exercised.
 func TestChildTrackerForkAndExec(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -1740,15 +1079,14 @@ func TestChildTrackerForkAndExec(t *testing.T) {
 	cmd.Env = append(os.Environ(), forkHelperEnv+"=1")
 	cmd.Stdout = pw
 
-	ct, err := StartWithTracking(cmd, target)
+	ct, err := startTracked(cmd, clockAt(target, false), false)
 	if err != nil {
 		pw.Close()
 		pr.Close()
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	pw.Close()
 	t.Cleanup(func() {
-		ct.Reset()         //nolint:errcheck
 		ct.Close()         //nolint:errcheck
 		cmd.Process.Kill() //nolint:errcheck
 		cmd.Wait()         //nolint:errcheck
@@ -1767,7 +1105,7 @@ func TestChildTrackerForkAndExec(t *testing.T) {
 	if len(children) == 0 {
 		t.Skip("no forked children detected — fork helper may have exited before tracking")
 	}
-	t.Logf("tracked %d forked child(ren); PIDs=%v", len(children), ct.PIDs())
+	t.Logf("tracked %d forked child(ren); PIDs=%v", len(children), ct.trackedPIDs())
 
 	// Read timestamps from the pipe. The fork helper itself prints fake-time
 	// timestamps (it inherits the parent's injected clock). The exec'd child may
@@ -1798,12 +1136,12 @@ func TestChildTrackerForkAndExec(t *testing.T) {
 
 	// Log any tracker error (e.g. re-injection after exec failing); don't fail —
 	// that is a separate, env-specific bug unrelated to the fork-tracking paths.
-	if err := ct.Err(); err != nil {
+	if err := loopError(ct); err != nil {
 		t.Logf("tracker loopErr (re-injection may fail in some envs): %v", err)
 	}
 }
 
-// TestSessionStartFrozenNoTracking verifies that Session.Start uses StartFrozen
+// TestSessionStartFrozenNoTracking verifies that Session.Start starts cmd on a clock that stands still
 // when the session is in frozen mode (no tracking). Covers the frozen &&
 // !tracking branch in Session.Start.
 func TestSessionStartFrozenNoTracking(t *testing.T) {
@@ -1854,8 +1192,8 @@ func TestSessionStartFrozenNoTracking(t *testing.T) {
 	}
 }
 
-// TestSessionStartFrozenWithTracking verifies that Session.Start uses
-// StartFrozenWithTracking when the session is frozen and tracking. Covers
+// TestSessionStartFrozenWithTracking verifies that Session.Start starts cmd
+// on a clock that stands still when the session is frozen and tracking. Covers
 // the frozen && tracking branch in Session.Start.
 func TestSessionStartFrozenWithTracking(t *testing.T) {
 	exe, err := os.Executable()
@@ -1905,8 +1243,8 @@ func TestSessionStartFrozenWithTracking(t *testing.T) {
 	}
 }
 
-// TestSessionAttachFrozenWithTracking verifies that Session.Attach uses
-// AttachFrozenWithTracking when the session is frozen and tracking. Covers
+// TestSessionAttachFrozenWithTracking verifies that Session.Attach gives a
+// clock that stands still when the session is frozen and tracking. Covers
 // the frozen && tracking branch in Session.Attach. Skipped when
 // ptrace_scope > 1.
 func TestSessionAttachFrozenWithTracking(t *testing.T) {
@@ -1930,8 +1268,8 @@ func TestSessionAttachFrozenWithTracking(t *testing.T) {
 	if err := s.Attach(cmd.Process.Pid); err != nil {
 		t.Fatalf("Session.Attach (frozen+tracking): %v", err)
 	}
-	if s.Len() != 1 {
-		t.Fatalf("Len() = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Fatalf("len(PIDs()) = %d, want 1", len(s.PIDs()))
 	}
 
 	const wantEach = 2
@@ -1966,9 +1304,9 @@ func TestTrackerParentExit(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 
 	// Kill the parent immediately — the watchLoop should detect this exit.
@@ -1981,7 +1319,7 @@ func TestTrackerParentExit(t *testing.T) {
 	}
 
 	// The parent exit is recorded as a loopErr.
-	loopErr := ct.Err()
+	loopErr := loopError(ct)
 	t.Logf("loopErr after parent kill: %v", loopErr)
 	if loopErr == nil {
 		// Some kernels deliver SIGKILL synchronously before the next
@@ -2005,12 +1343,11 @@ func TestTrackerSignalForwarding(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() {
-		ct.Reset()         //nolint:errcheck
 		ct.Close()         //nolint:errcheck
 		cmd.Process.Kill() //nolint:errcheck
 		cmd.Wait()         //nolint:errcheck
@@ -2030,16 +1367,16 @@ func TestTrackerSignalForwarding(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// The process must still be alive — SIGWINCH was forwarded, not eaten.
-	if !ct.Handle.IsAlive() {
+	if !ct.parent.IsAlive() {
 		t.Error("process died after SIGWINCH — signal was not forwarded correctly")
 	}
-	if err := ct.Err(); err != nil {
+	if err := loopError(ct); err != nil {
 		t.Errorf("unexpected loopErr after SIGWINCH: %v", err)
 	}
 }
 
 // TestChildTrackerForkAndExecFrozen mirrors TestChildTrackerForkAndExec but
-// uses StartFrozenWithTracking so the exec'd child gets ReInjectFrozenAfterExec
+// starts on a frozen clock so the exec'd child gets ReInjectFrozenAfterExec
 // rather than ReInjectAtTimeAfterExec. Covers the frozen re-injection branch
 // in handleExec.
 func TestChildTrackerForkAndExecFrozen(t *testing.T) {
@@ -2058,15 +1395,14 @@ func TestChildTrackerForkAndExecFrozen(t *testing.T) {
 	cmd.Env = append(os.Environ(), forkHelperEnv+"=1")
 	cmd.Stdout = pw
 
-	ct, err := StartFrozenWithTracking(cmd, frozen)
+	ct, err := startTracked(cmd, clockAt(frozen, true), false)
 	if err != nil {
 		pw.Close()
 		pr.Close()
-		t.Fatalf("StartFrozenWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	pw.Close()
 	t.Cleanup(func() {
-		ct.Reset()         //nolint:errcheck
 		ct.Close()         //nolint:errcheck
 		cmd.Process.Kill() //nolint:errcheck
 		cmd.Wait()         //nolint:errcheck
@@ -2112,12 +1448,12 @@ func TestChildTrackerForkAndExecFrozen(t *testing.T) {
 		t.Fatalf("got only %d/%d frozen timestamps", got, wantFake)
 	}
 
-	if err := ct.Err(); err != nil {
+	if err := loopError(ct); err != nil {
 		t.Logf("tracker loopErr: %v", err)
 	}
 }
 
-// TestSessionPruneWithTracker verifies that Prune removes a ChildTracker
+// TestSessionPruneWithTracker verifies that Prune removes a childTracker
 // whose parent process has exited. Covers the deadTrackers path in Prune
 // (detecting dead tracker, building deadSet, closing stale trackers).
 func TestSessionPruneWithTracker(t *testing.T) {
@@ -2140,8 +1476,8 @@ func TestSessionPruneWithTracker(t *testing.T) {
 		cmd.Process.Kill() //nolint:errcheck
 	})
 
-	if s.Len() != 1 {
-		t.Fatalf("Len() = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Fatalf("len(PIDs()) = %d, want 1", len(s.PIDs()))
 	}
 
 	// Kill the parent so the tracker's handle becomes dead.
@@ -2155,7 +1491,7 @@ func TestSessionPruneWithTracker(t *testing.T) {
 	s.mu.Unlock()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !ct.Handle.IsAlive() {
+		if !ct.parent.IsAlive() {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -2167,8 +1503,8 @@ func TestSessionPruneWithTracker(t *testing.T) {
 		t.Errorf("Prune() = %d, want >= 1", n)
 	}
 	t.Logf("Prune removed %d handle(s)", n)
-	if s.Len() != 0 {
-		t.Errorf("Len() after Prune = %d, want 0", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Errorf("len(PIDs()) after Prune = %d, want 0", len(s.PIDs()))
 	}
 }
 
@@ -2184,9 +1520,9 @@ func TestTrackerParentExitNormally(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeSelfExitHelper", "-test.v")
 	cmd.Env = append(os.Environ(), selfExitEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() {
 		ct.Close() //nolint:errcheck
@@ -2196,13 +1532,13 @@ func TestTrackerParentExitNormally(t *testing.T) {
 	// Wait for the watchLoop to detect the parent's normal exit, which sets loopErr.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if ct.Err() != nil {
+		if loopError(ct) != nil {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if err := ct.Err(); err != nil {
+	if err := loopError(ct); err != nil {
 		t.Logf("loopErr after parent self-exit: %v", err)
 	} else {
 		// If the watchLoop exited via ECHILD before setting loopErr (e.g. the
@@ -2211,7 +1547,7 @@ func TestTrackerParentExitNormally(t *testing.T) {
 	}
 }
 
-// TestChildTrackerWaitNormalExit verifies that ChildTracker.Wait observes a
+// TestChildTrackerWaitNormalExit verifies that childTracker.Wait observes a
 // process exiting on its own and returns its wait status, without the
 // caller ever calling cmd.Wait() itself.
 func TestChildTrackerWaitNormalExit(t *testing.T) {
@@ -2223,9 +1559,9 @@ func TestChildTrackerWaitNormalExit(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeSelfExitHelper", "-test.v")
 	cmd.Env = append(os.Environ(), selfExitEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() { ct.Close() }) //nolint:errcheck
 
@@ -2239,7 +1575,7 @@ func TestChildTrackerWaitNormalExit(t *testing.T) {
 	t.Logf("Wait observed normal exit: %v", ws)
 }
 
-// TestChildTrackerWaitKilled verifies that ChildTracker.Wait observes a
+// TestChildTrackerWaitKilled verifies that childTracker.Wait observes a
 // process killed by a signal and reports it via Signaled()/Signal().
 func TestChildTrackerWaitKilled(t *testing.T) {
 	exe, err := os.Executable()
@@ -2250,9 +1586,9 @@ func TestChildTrackerWaitKilled(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() { ct.Close() }) //nolint:errcheck
 
@@ -2270,7 +1606,7 @@ func TestChildTrackerWaitKilled(t *testing.T) {
 	t.Logf("Wait observed kill: %v", ws)
 }
 
-// TestChildTrackerWaitClosedBeforeExit verifies that ChildTracker.Wait
+// TestChildTrackerWaitClosedBeforeExit verifies that childTracker.Wait
 // returns an error, rather than blocking forever, if the tracker is closed
 // before the tracked process's exit is observed.
 func TestChildTrackerWaitClosedBeforeExit(t *testing.T) {
@@ -2282,9 +1618,9 @@ func TestChildTrackerWaitClosedBeforeExit(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() {
 		cmd.Process.Kill() //nolint:errcheck
@@ -2317,7 +1653,7 @@ func TestChildTrackerWaitClosedBeforeExit(t *testing.T) {
 }
 
 // TestSessionWaitPID verifies Session.WaitPID delegates to the right
-// ChildTracker and reports a normal exit, and that it errors for a pid with
+// childTracker and reports a normal exit, and that it errors for a pid with
 // no active tracker in the session.
 func TestSessionWaitPID(t *testing.T) {
 	exe, err := os.Executable()
@@ -2389,9 +1725,9 @@ func TestSessionWaitPIDNoTracking(t *testing.T) {
 	}
 }
 
-// TestChildTrackerApplyAllParentESRCH verifies that ChildTracker.applyToTree
+// TestChildTrackerApplyAllParentESRCH verifies that childTracker.applyToTree
 // silently clears ESRCH when the tracked parent process has died. Covers the
-// errs[0]=nil path inside ChildTracker.applyToTree.
+// errs[0]=nil path inside childTracker.applyToTree.
 func TestChildTrackerApplyAllParentESRCH(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -2401,9 +1737,9 @@ func TestChildTrackerApplyAllParentESRCH(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 
-	ct, err := StartWithTracking(cmd, time.Now().Add(24*time.Hour))
+	ct, err := startTracked(cmd, clockAt(time.Now().Add(24*time.Hour), false), false)
 	if err != nil {
-		t.Fatalf("StartWithTracking: %v", err)
+		t.Fatalf("startTracked: %v", err)
 	}
 	t.Cleanup(func() { ct.Close(); cmd.Wait() }) //nolint:errcheck
 
@@ -2412,13 +1748,13 @@ func TestChildTrackerApplyAllParentESRCH(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// SetTime with a dead parent: inject writes ESRCH, applyToTree clears it.
-	if err := ct.SetTime(time.Now().Add(48 * time.Hour)); err != nil {
+	if _, err := ct.applyToTree(clockAt(time.Now().Add(48*time.Hour), false)); err != nil {
 		t.Errorf("SetTime with dead parent: %v", err)
 	}
 	t.Logf("SetTime succeeded — parent ESRCH was cleared in applyToTree")
 }
 
-// TestHandleFreezeDeadProcess verifies that Handle.Freeze returns an error when
+// TestHandleFreezeDeadProcess verifies that handle.set returns an error when
 // the underlying process has exited. Covers the early-return error path in Freeze.
 func TestHandleFreezeDeadProcess(t *testing.T) {
 	exe, err := os.Executable()
@@ -2429,7 +1765,7 @@ func TestHandleFreezeDeadProcess(t *testing.T) {
 	cmd := exec.Command(exe, "-test.run=TestFaketimeHelper", "-test.v")
 	cmd.Env = append(os.Environ(), helperEnv+"=1")
 
-	h, err := Start(cmd, time.Now().Add(24*time.Hour))
+	h, err := startUntracked(cmd, clockAt(time.Now().Add(24*time.Hour), false))
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -2439,7 +1775,7 @@ func TestHandleFreezeDeadProcess(t *testing.T) {
 	cmd.Wait()                        //nolint:errcheck
 	time.Sleep(20 * time.Millisecond) // ensure OS marks PID as gone
 
-	if err := h.Freeze(time.Now().Add(48 * time.Hour)); err == nil {
+	if err := h.set(clockAt(time.Now().Add(48*time.Hour), true)); err == nil {
 		t.Error("Freeze on dead process: expected error, got nil")
 	} else {
 		t.Logf("Freeze on dead process returned: %v", err)
@@ -2478,16 +1814,16 @@ func TestSessionPrunePartiallyDeadTrackers(t *testing.T) {
 		cmd2.Process.Kill() //nolint:errcheck
 	})
 
-	if s.Len() != 2 {
-		t.Fatalf("Len() = %d, want 2", s.Len())
+	if len(s.PIDs()) != 2 {
+		t.Fatalf("len(PIDs()) = %d, want 2", len(s.PIDs()))
 	}
 
 	// Kill cmd1's process. Find its tracker by PID.
 	cmd1.Process.Kill() //nolint:errcheck
 	s.mu.Lock()
-	var deadCT *ChildTracker
+	var deadCT *childTracker
 	for _, ct := range s.trackers {
-		if ct.Handle.PID() == cmd1.Process.Pid {
+		if ct.parent.PID() == cmd1.Process.Pid {
 			deadCT = ct
 			break
 		}
@@ -2500,12 +1836,12 @@ func TestSessionPrunePartiallyDeadTrackers(t *testing.T) {
 	// Wait for cmd1's handle to go dead (watchLoop reaps the exit event).
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !deadCT.Handle.IsAlive() {
+		if !deadCT.parent.IsAlive() {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if deadCT.Handle.IsAlive() {
+	if deadCT.parent.IsAlive() {
 		t.Fatal("cmd1 handle still alive after kill — cannot test Prune")
 	}
 
@@ -2516,8 +1852,8 @@ func TestSessionPrunePartiallyDeadTrackers(t *testing.T) {
 	if n != 1 {
 		t.Errorf("Prune() = %d, want 1", n)
 	}
-	if s.Len() != 1 {
-		t.Errorf("Len() after Prune = %d, want 1", s.Len())
+	if len(s.PIDs()) != 1 {
+		t.Errorf("len(PIDs()) after Prune = %d, want 1", len(s.PIDs()))
 	}
 	t.Logf("Prune removed %d dead tracker(s), kept 1 live tracker", n)
 }

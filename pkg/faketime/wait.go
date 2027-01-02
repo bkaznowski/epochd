@@ -34,11 +34,10 @@ var errNotInSession = errors.New("not found in this session")
 // WaitPID blocks until pid — the top-level pid from a previous call to
 // Start (not a forked descendant) — exits, and returns its final wait
 // status. Works the same way regardless of whether tracking is enabled for
-// pid, so callers do not need to know or care which applies: it delegates
-// to the ChildTracker's own Wait if pid is tracked (see ChildTracker.Wait
-// for why that matters — calling cmd.Wait() yourself instead races the
-// tracker's internal wait4-based bookkeeping for the same pid and can
-// misbehave); otherwise it safely wraps cmd.Wait() itself, caching the
+// pid, so callers do not need to know or care which applies. If pid is
+// tracked, the session waits for it as part of tracking, and calling
+// cmd.Wait() yourself before WaitPID has returned would compete with that
+// and can misbehave; otherwise it safely wraps cmd.Wait() itself, caching the
 // result behind a sync.Once so it's just as safe to call concurrently or
 // more than once for the same pid as the tracked path is.
 //
@@ -140,7 +139,7 @@ func (s *Session) waitPID(pid int, stopping bool) (unix.WaitStatus, error) {
 
 // trackerOfLocked returns the tracker of a process the session started or attached to, or
 // nil if it has none. The caller holds mu.
-func (s *Session) trackerOfLocked(pid int) *ChildTracker {
+func (s *Session) trackerOfLocked(pid int) *childTracker {
 	for _, ct := range slices.Backward(s.trackers) {
 		if ct.parentPID == pid && !ct.pidReused {
 			return ct
@@ -194,7 +193,7 @@ func (s *Session) addCmdLocked(cmd *exec.Cmd) {
 			ct.pidReused = true
 		}
 	}
-	s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return h.PID() == pid })
+	s.handles = slices.DeleteFunc(s.handles, func(h *handle) bool { return h.PID() == pid })
 }
 
 // forgetCmd stops the session holding cmd. The session keeps every command it starts
@@ -216,7 +215,7 @@ func (s *Session) forgetCmd(pid int, cmd *exec.Cmd) {
 // tracked process is answered by the tracker, not cmd. If the tracker is closed first the
 // process is still running, detached, and stays on the list so that it can still be
 // found and cleaned up.
-func (s *Session) forgetCmdWhenGone(ct *ChildTracker, pid int, cmd *exec.Cmd) {
+func (s *Session) forgetCmdWhenGone(ct *childTracker, pid int, cmd *exec.Cmd) {
 	if !ct.waitParent() {
 		return
 	}

@@ -87,7 +87,7 @@ func (s *Session) Stop(cmd *exec.Cmd, sig os.Signal) error {
 }
 
 // waitStopped waits for cmd to exit. ct is its tracker, if it has one.
-func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
+func (s *Session) waitStopped(cmd *exec.Cmd, ct *childTracker) error {
 	if ct == nil || !s.waitTracked(cmd, ct) {
 		// The session lets go of a tracked program some time after it has exited. Before
 		// that there is no child left to wait for, and after it the pid is unknown.
@@ -101,7 +101,7 @@ func (s *Session) waitStopped(cmd *exec.Cmd, ct *ChildTracker) error {
 }
 
 // waitTracked reports whether the tracker or a direct cmd.Wait collected the exit status.
-func (s *Session) waitTracked(cmd *exec.Cmd, ct *ChildTracker) bool {
+func (s *Session) waitTracked(cmd *exec.Cmd, ct *childTracker) bool {
 	if ct.waitParent() {
 		return true
 	}

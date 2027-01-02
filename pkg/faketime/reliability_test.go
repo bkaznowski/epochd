@@ -501,8 +501,8 @@ func TestReliabilityBadStarts(t *testing.T) {
 					cmd.Process.Kill() //nolint:errcheck
 					cmd.Wait()         //nolint:errcheck
 				}
-				if s.Len() != 0 && err != nil {
-					t.Errorf("a failed Start left %d handle(s) in the session", s.Len())
+				if len(s.PIDs()) != 0 && err != nil {
+					t.Errorf("a failed Start left %d handle(s) in the session", len(s.PIDs()))
 				}
 				s.Close() //nolint:errcheck
 				time.Sleep(200 * time.Millisecond)
@@ -947,7 +947,7 @@ func TestReliabilityAPIFuzz(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}) //nolint:errcheck
 	op("advance", func(i int) { s.Advance(time.Minute); time.Sleep(time.Millisecond) }) //nolint:errcheck
-	op("reads", func(i int) { s.Len(); s.PIDs(); s.IsFrozen(); s.EffectiveTime(); runtime.Gosched() })
+	op("reads", func(i int) { s.PIDs(); s.IsFrozen(); s.EffectiveTime(); runtime.Gosched() })
 	op("prune", func(i int) { s.Prune(); time.Sleep(5 * time.Millisecond) })
 	op("attach", func(i int) {
 		cmd := exec.Command("sleep", "0.2")
@@ -1199,7 +1199,7 @@ func TestReliabilitySetTimeAtScale(t *testing.T) {
 				t.Errorf("SetTime over %d processes took %v", n, took)
 			}
 			s.mu.Lock()
-			handles := append([]*Handle(nil), s.handles...)
+			handles := append([]*handle(nil), s.handles...)
 			s.mu.Unlock()
 			if len(handles) != n {
 				t.Fatalf("%d handles, want %d", len(handles), n)
@@ -1222,7 +1222,7 @@ func TestReliabilitySetTimeAtScale(t *testing.T) {
 
 // preloadClockIn reads the clock of a process in preload mode from the state that the
 // library in it has mapped.
-func preloadClockIn(h *Handle) (now time.Time, ok bool) {
+func preloadClockIn(h *handle) (now time.Time, ok bool) {
 	var file string
 	for _, kv := range h.pre.Env([]string{}) {
 		if v, found := strings.CutPrefix(kv, "EPOCHD_STATE_FILE="); found {
@@ -1325,7 +1325,7 @@ func TestReliabilitySessionLetsGoOfFinishedCommands(t *testing.T) {
 func TestSessionForgetsACommandWhoseTrackerIsClosed(t *testing.T) {
 	cmd := &exec.Cmd{Process: &os.Process{Pid: 4242}}
 	for i := 0; i < 100; i++ { // select picks at random
-		ct := &ChildTracker{parentExitCh: make(chan struct{}), done: make(chan struct{})}
+		ct := &childTracker{parentExitCh: make(chan struct{}), done: make(chan struct{})}
 		close(ct.parentExitCh)
 		close(ct.done)
 		s := &Session{cmds: map[int]*exec.Cmd{4242: cmd}}
@@ -1336,7 +1336,7 @@ func TestSessionForgetsACommandWhoseTrackerIsClosed(t *testing.T) {
 	}
 
 	// Closed while the process runs: it stays, so that it can still be stopped.
-	ct := &ChildTracker{parentExitCh: make(chan struct{}), done: make(chan struct{})}
+	ct := &childTracker{parentExitCh: make(chan struct{}), done: make(chan struct{})}
 	close(ct.done)
 	s := &Session{cmds: map[int]*exec.Cmd{4242: cmd}}
 	s.forgetCmdWhenGone(ct, 4242, cmd)

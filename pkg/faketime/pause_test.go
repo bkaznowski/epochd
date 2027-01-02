@@ -330,7 +330,7 @@ func TestTheLastOfManyPausesCounts(t *testing.T) {
 // and the tracker then swallowed the next, which paused nothing.
 func TestAPauseIsNotTakenForTheStartOfAThread(t *testing.T) {
 	k := newTicker(t)
-	ct, err := StartWithTracking(k.cmd, time.Now().Add(time.Hour))
+	ct, err := startTracked(k.cmd, clockAt(time.Now().Add(time.Hour), false), false)
 	ptracetest.Check(t, err)
 	defer ct.Close() //nolint:errcheck // its error is not what this is about
 	k.wantRunning("at first")
