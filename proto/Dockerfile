@@ -15,5 +15,12 @@ RUN printf 'version: v2\nmodules:\n  - path: .\n' > buf.yaml \
  && printf 'version: v2\nplugins:\n  - local: protoc-gen-go\n    out: /out\n    opt: [module=epochd]\n  - local: protoc-gen-go-grpc\n    out: /out\n    opt: [module=epochd]\n' > buf.gen.yaml \
  && buf generate
 
+# For the test that the committed files are current.
+COPY Dockerfile .
+RUN cp agent/v1/agent.proto Dockerfile /out/internal/agentpb/ \
+ && cd /out/internal/agentpb \
+ && sha256sum agent.proto Dockerfile agent.pb.go agent_grpc.pb.go > agent.sha256 \
+ && rm agent.proto Dockerfile
+
 FROM scratch AS artifact
 COPY --from=gen /out/ /
