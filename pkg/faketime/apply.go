@@ -20,7 +20,7 @@ import (
 // yet. To leave no gap, a change is recorded first and written second:
 //
 //   - A change records the new clock on the handles of the whole tree in one step, under
-//     ChildTracker.mu, and only then writes it to each process.
+//     childTracker.mu, and only then writes it to each process.
 //   - A child is entered in the books, with the clock its parent's handle has, under the
 //     same lock (see add). So either it is there for the change, or it gets the new clock.
 //     It is written to the child before the child runs.
@@ -35,14 +35,14 @@ import (
 // an exec that another thread calls. The write then goes through one of the other threads.
 
 // record notes the clock that h is to be put on; sync writes it.
-func (h *Handle) record(k clock) {
+func (h *handle) record(k clock) {
 	h.mu.Lock()
 	h.clock = k
 	h.mu.Unlock()
 }
 
 // sync writes the recorded clock to the process.
-func (h *Handle) sync() error {
+func (h *handle) sync() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.writeLocked(h.clock)
@@ -50,7 +50,7 @@ func (h *Handle) sync() error {
 
 // writeLocked writes k to the process. The caller holds h.mu. An error that wraps ESRCH
 // means that no thread of the process is left.
-func (h *Handle) writeLocked(k clock) error {
+func (h *handle) writeLocked(k clock) error {
 	if h.pre != nil {
 		if k.frozen {
 			return h.pre.Freeze(k.effectiveTime())
@@ -81,13 +81,9 @@ func writeTo(ih *inject.Handle, k clock) error {
 }
 
 // set puts one process on clock k. If that fails, the handle keeps the clock it had.
-func (h *Handle) set(k clock) error {
+func (h *handle) set(k clock) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.setLocked(k)
-}
-
-func (h *Handle) setLocked(k clock) error {
 	if err := h.writeLocked(k); err != nil {
 		return err
 	}
@@ -99,7 +95,7 @@ func (h *Handle) setLocked(k clock) error {
 // reported as gone, and not as an error. That is decided by looking at the process, not
 // only at the error, because what a write to a dead process reports depends on whether it
 // is a zombie waiting to be reaped, a recycled pid or already gone.
-func (h *Handle) apply(k clock) (gone bool, err error) {
+func (h *handle) apply(k clock) (gone bool, err error) {
 	switch err := h.set(k); {
 	case err == nil:
 		return false, nil
@@ -111,28 +107,19 @@ func (h *Handle) apply(k clock) (gone bool, err error) {
 }
 
 // blame adds the process to an error.
-func (h *Handle) blame(err error) error {
+func (h *handle) blame(err error) error {
 	return &processError{MissedProcess{h.PID(), h.program(), err}}
 }
 
 // applyToTree puts the parent and every child the tracker follows on clock k, all at once.
 // parentGone says that the parent has exited, which is not an error, nor is it for a child.
-func (c *ChildTracker) applyToTree(k clock) (parentGone bool, err error) {
-	return c.changeTree(func(clock) clock { return k })
-}
-
-// Compute and record a relative change in the same critical section. Otherwise
-// concurrent advances can both read the same starting time.
-func (c *ChildTracker) changeTree(next func(clock) clock) (parentGone bool, err error) {
+func (c *childTracker) applyToTree(k clock) (parentGone bool, err error) {
 	c.mu.Lock()
-	c.Handle.mu.Lock()
-	k := next(c.Handle.clock)
-	c.Handle.clock = k
-	c.Handle.mu.Unlock()
+	c.parent.record(k)
 	parentGone = c.parentGone
-	handles := make([]*Handle, 0, 1+len(c.children))
+	handles := make([]*handle, 0, 1+len(c.children))
 	if !parentGone { // its pid may be another process's by now
-		handles = append(handles, c.Handle)
+		handles = append(handles, c.parent)
 	}
 	for _, h := range c.children {
 		h.record(k)
@@ -159,7 +146,7 @@ func (c *ChildTracker) changeTree(next func(clock) clock) (parentGone bool, err 
 			case c.awaitsExit(h):
 				// The tracker will be told if it has gone. Should it be in the middle of an
 				// exec after all, it must stay in the books to be hooked again.
-			case h == c.Handle:
+			case h == c.parent:
 				parentGone = true
 			default:
 				c.forgetChild(h)
@@ -179,7 +166,7 @@ func (c *ChildTracker) changeTree(next func(clock) clock) (parentGone bool, err 
 
 // awaitsExit reports whether h's process still has its pid, and the tracker will get an
 // event when it exits: it is attached to all of its threads.
-func (c *ChildTracker) awaitsExit(h *Handle) bool {
+func (c *childTracker) awaitsExit(h *handle) bool {
 	select {
 	case <-c.done:
 		return false
@@ -193,7 +180,7 @@ func (c *ChildTracker) awaitsExit(h *Handle) bool {
 
 // rehooks reports whether the tracker hooks h's process again after an exec. It does not
 // once it is closed, or if it has tried and failed.
-func (c *ChildTracker) rehooks(h *Handle) bool {
+func (c *childTracker) rehooks(h *handle) bool {
 	select {
 	case <-c.done:
 		return false
@@ -227,9 +214,9 @@ func (s *Session) applyLocked(k clock) error {
 
 	handles = individualUpdates(handles, trackers, pre, k)
 	errs := make([]error, len(handles)+len(trackers)+1)
-	gone := make([]*Handle, len(errs)) // nil for one that is still there
+	gone := make([]*handle, len(errs)) // nil for one that is still there
 	var wg sync.WaitGroup
-	reach := func(i int, h *Handle, apply func(clock) (bool, error)) {
+	reach := func(i int, h *handle, apply func(clock) (bool, error)) {
 		wg.Go(func() {
 			dead, err := apply(k)
 			if dead {
@@ -242,7 +229,7 @@ func (s *Session) applyLocked(k clock) error {
 		reach(i, h, h.apply)
 	}
 	for i, ct := range trackers {
-		reach(len(handles)+i, ct.Handle, ct.applyToTree)
+		reach(len(handles)+i, ct.parent, ct.applyToTree)
 	}
 	// The preload clock belongs to the session, not to any one process: write it even when
 	// every process that used it has gone, since descendants of those processes still
@@ -262,16 +249,16 @@ func (s *Session) applyLocked(k clock) error {
 }
 
 // individualUpdates filters the snapshot to processes needing their own writes.
-func individualUpdates(handles []*Handle, trackers []*ChildTracker, pre *preload.Handle, k clock) []*Handle {
+func individualUpdates(handles []*handle, trackers []*childTracker, pre *preload.Handle, k clock) []*handle {
 	// Those of trackers are reached through the tracker, which may outlive its handle here.
-	tracked := make(map[*Handle]bool, len(trackers))
+	tracked := make(map[*handle]bool, len(trackers))
 	for _, ct := range trackers {
-		tracked[ct.Handle] = true
+		tracked[ct.parent] = true
 	}
-	return slices.DeleteFunc(handles, func(h *Handle) bool {
-		// The session writes the active shared clock once. Handles from a
-		// previous Close still need the usual dead-process check.
-		if h.shared && h.pre == pre {
+	return slices.DeleteFunc(handles, func(h *handle) bool {
+		// The session writes its preload clock once. Handles from a previous Close
+		// still need the usual dead-process check.
+		if h.pre != nil && h.pre == pre {
 			h.record(k)
 			return true
 		}
@@ -279,8 +266,8 @@ func individualUpdates(handles []*Handle, trackers []*ChildTracker, pre *preload
 	})
 }
 
-func (s *Session) dropGone(gone []*Handle) {
-	dropped := make(map[*Handle]bool)
+func (s *Session) dropGone(gone []*handle) {
+	dropped := make(map[*handle]bool)
 	for _, h := range gone {
 		if h != nil {
 			dropped[h] = true
@@ -288,7 +275,7 @@ func (s *Session) dropGone(gone []*Handle) {
 	}
 	if len(dropped) > 0 {
 		s.mu.Lock()
-		s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool { return dropped[h] })
+		s.handles = slices.DeleteFunc(s.handles, func(h *handle) bool { return dropped[h] })
 		s.mu.Unlock()
 	}
 }

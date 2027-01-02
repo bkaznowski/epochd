@@ -93,7 +93,7 @@ func (h *chldHub) dispatch(sig chan os.Signal) {
 
 // idle sleeps until there is likely something to do: a doorbell, the stray sweep
 // being due, shutdown, or (without doorbells) the poll interval.
-func (c *ChildTracker) idle(wake <-chan struct{}, reliable bool, next time.Time) {
+func (c *childTracker) idle(wake <-chan struct{}, reliable bool, next time.Time) {
 	d := pollInterval
 	if reliable {
 		d = time.Until(next)

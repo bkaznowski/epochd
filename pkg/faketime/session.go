@@ -12,23 +12,22 @@ import (
 )
 
 // Session manages fake time for a group of processes that share the same
-// target clock. Processes are added via Start or Attach; all handles are
+// target clock. Processes are added via Start or Attach; all of them are
 // updated concurrently on SetTime to minimise the inter-process race window.
 type Session struct {
 	mu             sync.Mutex
-	handles        []*Handle
+	handles        []*handle
 	cmds           map[int]*exec.Cmd // commands added via Start, by pid, until they are waited for; see forgetCmd
 	clock                            // what new processes are put on
 	tracking       bool
 	mainThreadOnly bool
 	trackingFilter TrackingFilter
-	fakeTimeFilter FakeTimeFilter
 	mode           Mode
 	modeFilter     ModeFilter
-	auto           autoPolicy
+	auto           bool            // WithAutoMode
 	preloadDir     string          // WithPreloadDir
 	pre            *preload.Handle // the one preload clock all of the session's preload processes share
-	trackers       []*ChildTracker
+	trackers       []*childTracker
 	cmdWaiters     map[int]*cmdWaiter // keyed by pid, allocated on cancellation setup or first wait
 	log            *slog.Logger       // WithLogger; nil means silent, use logger()
 	childWarnings  bool
@@ -99,9 +98,9 @@ func (s *Session) Freeze(target time.Time) error {
 func (s *Session) logClockChange(op string, err error) error {
 	l, target := s.logger(), s.EffectiveTime()
 	if err != nil {
-		l.Warn(op+" did not reach every process", "target", target, "processes", s.Len(), "err", err)
+		l.Warn(op+" did not reach every process", "target", target, "processes", len(s.PIDs()), "err", err)
 	} else {
-		l.Debug(op, "target", target, "processes", s.Len())
+		l.Debug(op, "target", target, "processes", len(s.PIDs()))
 	}
 	if s.childWarnings {
 		s.warnAboutChildren()
@@ -153,15 +152,6 @@ func (s *Session) EffectiveTime() time.Time {
 	return s.effectiveTime()
 }
 
-// Len returns the number of handles currently in the session.
-//
-// Deprecated: use len(s.PIDs()). It will be removed before v1.0.0.
-func (s *Session) Len() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.handles)
-}
-
 // PreloadAttached reports how many processes have loaded the preload library since the
 // session started its first program in a preload mode, including child processes and ones
 // that have exited. ok is false if there is no such program, or after Close.
@@ -179,8 +169,8 @@ func (s *Session) PreloadAttached() (n int, ok bool) {
 	return s.pre.Attached(), true
 }
 
-// PIDs returns the process IDs of all handles currently in the session,
-// including tracker parent processes. The order is unspecified.
+// PIDs returns the process IDs of the programs in the session: those added with Start or
+// Attach, and not the child processes of theirs that it follows. The order is unspecified.
 func (s *Session) PIDs() []int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

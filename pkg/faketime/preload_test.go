@@ -79,21 +79,20 @@ func (p *loopProc) epoch(t *testing.T) int64 {
 	return parseEpoch(t, line)
 }
 
-func TestStartPreload(t *testing.T) {
+func TestSessionPreloadOfAShortProgram(t *testing.T) {
 	needTool(t, "date")
 	target := time.Now().Add(48 * time.Hour)
 
 	cmd := exec.Command("date", "-u", "+%s")
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	h, err := StartPreload(cmd, target)
-	if err != nil {
-		t.Fatalf("StartPreload: %v", err)
+	s := NewSession(target, WithMode(ModePreload))
+	t.Cleanup(func() { s.Close() }) //nolint:errcheck
+	if err := s.Start(cmd); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
-	defer h.Close()
-
-	if h.PID() != cmd.Process.Pid {
-		t.Errorf("PID() = %d, want %d", h.PID(), cmd.Process.Pid)
+	if got := s.PIDs(); len(got) != 1 || got[0] != cmd.Process.Pid {
+		t.Errorf("PIDs() = %v, want %d", got, cmd.Process.Pid)
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
@@ -101,31 +100,28 @@ func TestStartPreload(t *testing.T) {
 	if got := parseEpoch(t, out.String()); !near(got, target.Unix()) {
 		t.Errorf("process saw %d, want ~%d", got, target.Unix())
 	}
-	if h.IsAlive() {
-		t.Error("IsAlive() should be false after the process exited")
-	}
-	if d := h.EffectiveTime().Sub(target); d < 0 || d > 5*time.Second {
+	if d := s.EffectiveTime().Sub(target); d < 0 || d > 5*time.Second {
 		t.Errorf("EffectiveTime() is %v off the target, want a small positive drift", d)
 	}
 }
 
-func TestStartFrozenPreloadHoldsAcrossChildren(t *testing.T) {
+func TestSessionPreloadFrozenHoldsAcrossChildren(t *testing.T) {
 	needTool(t, "sh", "date", "sleep")
 	target := time.Date(2034, 6, 7, 8, 9, 10, 0, time.UTC)
 
 	cmd := exec.Command("sh", "-c", "date -u +%s; sleep 1.2; date -u +%s")
 	var out bytes.Buffer
 	cmd.Stdout = &out
-	h, err := StartFrozenPreload(cmd, target)
-	if err != nil {
-		t.Fatalf("StartFrozenPreload: %v", err)
+	s := NewSession(target, WithMode(ModePreload))
+	t.Cleanup(func() { s.Close() }) //nolint:errcheck
+	if err := s.Freeze(target); err != nil {
+		t.Fatal(err)
 	}
-	defer h.Close()
+	if err := s.Start(cmd); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("Wait: %v", err)
-	}
-	if !h.IsFrozen() {
-		t.Error("IsFrozen() = false, want true")
 	}
 	lines := strings.Fields(out.String())
 	if len(lines) != 2 {
@@ -139,18 +135,18 @@ func TestStartFrozenPreloadHoldsAcrossChildren(t *testing.T) {
 }
 
 // SetTime, Freeze, Advance and Reset all take effect on a process that is
-// already running, through the same Handle methods the vDSO backend has.
-func TestPreloadHandleLiveUpdates(t *testing.T) {
+// already running, as in ModeVDSO.
+func TestSessionPreloadLiveUpdates(t *testing.T) {
 	needTool(t, "sh", "date")
 	p := newLoopProc(t)
-	h, err := StartPreload(p.cmd, time.Now().Add(24*time.Hour))
-	if err != nil {
-		t.Fatalf("StartPreload: %v", err)
+	s := NewSession(time.Now().Add(24*time.Hour), WithMode(ModePreload))
+	if err := s.Start(p.cmd); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 	defer func() {
 		p.in.Close()
 		p.cmd.Wait() //nolint:errcheck
-		h.Close()
+		s.Close()    //nolint:errcheck
 	}()
 
 	if got, want := p.epoch(t), time.Now().Add(24*time.Hour).Unix(); !near(got, want) {
@@ -158,14 +154,14 @@ func TestPreloadHandleLiveUpdates(t *testing.T) {
 	}
 
 	later := time.Now().Add(10 * 24 * time.Hour)
-	if err := h.SetTime(later); err != nil {
+	if err := s.SetTime(later); err != nil {
 		t.Fatal(err)
 	}
 	if got := p.epoch(t); !near(got, later.Unix()) {
 		t.Errorf("after SetTime: %d, want ~%d", got, later.Unix())
 	}
 
-	if err := h.Advance(time.Hour); err != nil {
+	if err := s.Advance(time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := p.epoch(t), later.Add(time.Hour).Unix(); !near(got, want) {
@@ -173,17 +169,17 @@ func TestPreloadHandleLiveUpdates(t *testing.T) {
 	}
 
 	pinned := time.Date(2041, 2, 3, 4, 5, 6, 0, time.UTC)
-	if err := h.Freeze(pinned); err != nil {
+	if err := s.Freeze(pinned); err != nil {
 		t.Fatal(err)
 	}
 	if got := p.epoch(t); got != pinned.Unix() {
 		t.Errorf("after Freeze: %d, want exactly %d", got, pinned.Unix())
 	}
-	if !h.IsFrozen() {
+	if !s.IsFrozen() {
 		t.Error("IsFrozen() = false after Freeze")
 	}
 
-	if err := h.Reset(); err != nil {
+	if err := s.Reset(); err != nil {
 		t.Fatal(err)
 	}
 	if got := p.epoch(t); !near(got, time.Now().Unix()) {
@@ -202,8 +198,8 @@ func TestSessionPreloadSharesOneClock(t *testing.T) {
 			t.Fatalf("Start: %v", err)
 		}
 	}
-	if s.Len() != 2 || len(s.PIDs()) != 2 {
-		t.Fatalf("Len=%d PIDs=%v, want 2 processes", s.Len(), s.PIDs())
+	if len(s.PIDs()) != 2 {
+		t.Fatalf("PIDs=%v, want 2 processes", s.PIDs())
 	}
 
 	check := func(label string, want func() int64, exact bool) {
@@ -262,7 +258,7 @@ func TestSessionPreloadIgnoresTracking(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	if len(s.trackers) != 0 {
-		t.Errorf("preload sessions should not create ChildTrackers, got %d", len(s.trackers))
+		t.Errorf("preload sessions should not create trackers, got %d", len(s.trackers))
 	}
 	if _, err := s.WaitPID(cmd.Process.Pid); err != nil {
 		t.Errorf("WaitPID: %v", err)
@@ -279,8 +275,8 @@ func TestSessionPreloadRefusesGoBinary(t *testing.T) {
 	if !errors.Is(err, ErrNotInterposable) {
 		t.Errorf("Start = %v, want an error wrapping ErrNotInterposable", err)
 	}
-	if s.Len() != 0 {
-		t.Errorf("Len = %d, a refused process must not be added", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Errorf("len(PIDs()) = %d, a refused process must not be added", len(s.PIDs()))
 	}
 }
 
@@ -290,30 +286,8 @@ func TestSessionPreloadRejectsAttach(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ModePreload") {
 		t.Errorf("Attach = %v, want an error explaining ModePreload cannot attach", err)
 	}
-	if s.Len() != 0 {
-		t.Errorf("Len = %d, want 0", s.Len())
-	}
-}
-
-func TestSessionPreloadHonoursFakeTimeFilter(t *testing.T) {
-	needTool(t, "date")
-	s := NewSession(time.Now().Add(100*24*time.Hour), WithMode(ModePreload),
-		WithFakeTimeFilter(func(string) bool { return false }))
-
-	cmd := exec.Command("date", "-u", "+%s")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	if err := s.Start(cmd); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if _, err := s.WaitPID(cmd.Process.Pid); err != nil {
-		t.Fatalf("WaitPID: %v", err)
-	}
-	if got := parseEpoch(t, out.String()); !near(got, time.Now().Unix()) {
-		t.Errorf("filtered-out process saw %d, want real time ~%d", got, time.Now().Unix())
-	}
-	if s.Len() != 0 {
-		t.Errorf("Len = %d, a filtered-out process must not get a handle", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Errorf("len(PIDs()) = %d, want 0", len(s.PIDs()))
 	}
 }
 
@@ -330,8 +304,8 @@ func TestSessionPreloadPruneReleasesDeadHandles(t *testing.T) {
 	if n := s.Prune(); n != 1 {
 		t.Errorf("Prune() = %d, want 1", n)
 	}
-	if s.Len() != 0 {
-		t.Errorf("Len = %d after Prune, want 0", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Errorf("len(PIDs()) = %d after Prune, want 0", len(s.PIDs()))
 	}
 	// Close must still succeed: the pruned handle was already released.
 	if err := s.Close(); err != nil {
@@ -345,23 +319,6 @@ func TestDefaultModeIsVDSO(t *testing.T) {
 	}
 	if ModeVDSO != 0 {
 		t.Error("ModeVDSO must be the zero value")
-	}
-}
-
-func TestPreloadAttachedExposedOnHandles(t *testing.T) {
-	needTool(t, "date")
-	cmd := exec.Command("date")
-	h, err := StartPreload(cmd, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-	cmd.Wait() //nolint:errcheck
-	if n, ok := h.PreloadAttached(); !ok || n != 1 {
-		t.Errorf("PreloadAttached() = (%d, %v), want (1, true)", n, ok)
-	}
-	if _, ok := (&Handle{}).PreloadAttached(); ok {
-		t.Error("a handle with no preload backend must report ok=false")
 	}
 }
 
@@ -386,31 +343,24 @@ func TestPickModePrecedence(t *testing.T) {
 		explicit *Mode
 		def      Mode
 		filter   ModeFilter
-		auto     autoPolicy
+		auto     bool
 		want     Mode
 	}{
-		{"default", "date", false, nil, ModeVDSO, nil, autoOff, ModeVDSO},
-		{"WithMode default", "date", false, nil, ModePreload, nil, autoOff, ModePreload},
+		{"default", "date", false, nil, ModeVDSO, nil, false, ModeVDSO},
+		{"WithMode default", "date", false, nil, ModePreload, nil, false, ModePreload},
 
-		{"strict: dynamic C binary gets preload", "date", false, nil, ModeVDSO, nil, autoStrict, ModePreload},
-		{"strict: Go binary gets vdso", self, false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
-		{"strict: script gets vdso", script(t), false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
-		{"strict: static binary gets vdso", static, false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
-		{"strict: unreadable path gets vdso", "/nonexistent/x", false, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
-		{"strict overrides WithMode(preload) for a Go binary", self, false, nil, ModePreload, nil, autoStrict, ModeVDSO},
-		{"strict: attach is always vdso", "date", true, nil, ModeVDSO, nil, autoStrict, ModeVDSO},
+		{"auto: dynamic C binary gets preload", "date", false, nil, ModeVDSO, nil, true, ModePreload},
+		{"auto: Go binary gets vdso", self, false, nil, ModeVDSO, nil, true, ModeVDSO},
+		{"auto: script gets vdso", script(t), false, nil, ModeVDSO, nil, true, ModeVDSO},
+		{"auto: static binary gets vdso", static, false, nil, ModeVDSO, nil, true, ModeVDSO},
+		{"auto: unreadable path gets vdso", "/nonexistent/x", false, nil, ModeVDSO, nil, true, ModeVDSO},
+		{"auto overrides WithMode(preload) for a Go binary", self, false, nil, ModePreload, nil, true, ModeVDSO},
+		{"auto: attach is always vdso", "date", true, nil, ModeVDSO, nil, true, ModeVDSO},
 
-		{"lenient: dynamic C binary gets preload", "date", false, nil, ModeVDSO, nil, autoLenient, ModePreload},
-		{"lenient: script gets preload", script(t), false, nil, ModeVDSO, nil, autoLenient, ModePreload},
-		{"lenient: static binary gets preload-env", static, false, nil, ModeVDSO, nil, autoLenient, ModePreloadEnv},
-		{"lenient: Go binary still gets vdso", self, false, nil, ModeVDSO, nil, autoLenient, ModeVDSO},
-		{"lenient: unreadable path gets vdso", "/nonexistent/x", false, nil, ModeVDSO, nil, autoLenient, ModeVDSO},
-		{"lenient: attach is always vdso", "date", true, nil, ModeVDSO, nil, autoLenient, ModeVDSO},
-
-		{"filter beats auto", self, false, nil, ModeVDSO, always(pre), autoStrict, ModePreload},
-		{"explicit beats filter", "date", false, &vdso, ModeVDSO, always(pre), autoStrict, ModeVDSO},
-		{"explicit beats auto", "date", false, &vdso, ModeVDSO, nil, autoLenient, ModeVDSO},
-		{"explicit preload beats auto", self, false, &pre, ModeVDSO, nil, autoStrict, ModePreload},
+		{"filter beats auto", self, false, nil, ModeVDSO, always(pre), true, ModePreload},
+		{"explicit beats filter", "date", false, &vdso, ModeVDSO, always(pre), true, ModeVDSO},
+		{"explicit beats auto", "date", false, &vdso, ModeVDSO, nil, true, ModeVDSO},
+		{"explicit preload beats auto", self, false, &pre, ModeVDSO, nil, true, ModePreload},
 	}
 	for _, c := range cases {
 		if got := pickMode(c.path, c.attach, c.explicit, c.def, c.filter, c.auto); got != c.want {

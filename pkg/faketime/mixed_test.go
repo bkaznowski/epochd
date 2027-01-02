@@ -105,8 +105,8 @@ func TestSessionMixedModes(t *testing.T) {
 	if p, v := handleKinds(s); p != 1 || v != 1 {
 		t.Fatalf("handle backends: %d preload, %d vdso; want 1 and 1", p, v)
 	}
-	if s.Len() != 2 || len(s.PIDs()) != 2 {
-		t.Fatalf("Len=%d PIDs=%v, want 2 processes", s.Len(), s.PIDs())
+	if len(s.PIDs()) != 2 {
+		t.Fatalf("PIDs=%v, want 2 processes", s.PIDs())
 	}
 
 	const tol = 5 * time.Second
@@ -213,7 +213,7 @@ func TestSessionRejectsUnknownMode(t *testing.T) {
 	if err := bad.Attach(os.Getpid()); err == nil {
 		t.Error("a filter returning an undefined Mode should fail Attach")
 	}
-	if s.Len() != 0 || bad.Len() != 0 {
+	if len(s.PIDs()) != 0 || len(bad.PIDs()) != 0 {
 		t.Error("nothing should have been added to either session")
 	}
 }
@@ -275,7 +275,7 @@ func TestSessionMixedCloseReleasesBoth(t *testing.T) {
 	if len(s.trackers) != 1 {
 		t.Fatalf("trackers = %d, want exactly 1: only the vDSO process is tracked", len(s.trackers))
 	}
-	var preHandle *Handle
+	var preHandle *handle
 	for _, h := range s.handles {
 		if h.pre != nil {
 			preHandle = h
@@ -288,7 +288,7 @@ func TestSessionMixedCloseReleasesBoth(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if err := preHandle.SetTime(time.Now()); err == nil {
+	if err := preHandle.set(clockAt(time.Now(), false)); err == nil {
 		t.Error("the preload handle should be released by Close, but SetTime still worked")
 	}
 }

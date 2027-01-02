@@ -289,8 +289,8 @@ func TestExploreNoPtrace(t *testing.T) {
 		}
 		cmd.Wait() //nolint:errcheck
 	}
-	if s.Len() != 0 {
-		t.Errorf("a failed Start left %d handle(s)", s.Len())
+	if len(s.PIDs()) != 0 {
+		t.Errorf("a failed Start left %d handle(s)", len(s.PIDs()))
 	}
 	t.Logf("error text: %q", err)
 	if !strings.Contains(err.Error(), "ptrace") && !strings.Contains(err.Error(), "permitted") && !strings.Contains(err.Error(), "permission") {

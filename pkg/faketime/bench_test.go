@@ -57,7 +57,7 @@ func measureClockInChild(b *testing.B, withFakeTime bool) int64 {
 
 	if withFakeTime {
 		target := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
-		if _, err := Start(cmd, target); err != nil {
+		if _, err := startUntracked(cmd, clockAt(target, false)); err != nil {
 			b.Fatal(err)
 		}
 	} else {
@@ -117,7 +117,7 @@ func BenchmarkDropWhatHasExited(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			all := make([]*Handle, processes)
+			all := make([]*handle, processes)
 			for i := range all {
 				all[i] = newPreloadHandle(pre, os.Getpid(), s.clock)
 				if i < exited {
@@ -149,9 +149,7 @@ func BenchmarkSharedPreloadAdvance(b *testing.B) {
 				b.Fatal(err)
 			}
 			for range n {
-				h := newPreloadHandle(pre, os.Getpid(), s.clock)
-				h.shared = true
-				s.handles = append(s.handles, h)
+				s.handles = append(s.handles, newPreloadHandle(pre, os.Getpid(), s.clock))
 			}
 			b.ReportAllocs()
 			for b.Loop() {

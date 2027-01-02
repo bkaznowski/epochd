@@ -10,23 +10,6 @@ import (
 	"testing"
 )
 
-func TestWithSessionStopsBeforeSetupCleanup(t *testing.T) {
-	needTool(t, "sleep")
-	cmd := exec.Command("sleep", "60")
-	WithSession(t, in2030, func(s *Session) error {
-		if err := s.Start(cmd); err != nil {
-			return err
-		}
-		// A directory created by setup must outlive the program using it.
-		t.Cleanup(func() {
-			if cmd.ProcessState == nil {
-				t.Error("setup cleanup ran before the program was reaped")
-			}
-		})
-		return nil
-	}, func(*testing.T, *Session) {}, WithMode(ModePreload))
-}
-
 func TestStopAfterContextCancellation(t *testing.T) {
 	needTool(t, "sh")
 	ctx, cancel := context.WithCancel(t.Context())

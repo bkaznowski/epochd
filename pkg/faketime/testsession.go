@@ -68,7 +68,7 @@ func (s *Session) cleanUpTest(tb testing.TB) {
 	for _, cmd := range s.cmds {
 		cmds = append(cmds, cmd)
 	}
-	var started []*ChildTracker
+	var started []*childTracker
 	tracked := map[int]bool{}
 	for _, ct := range s.trackers {
 		if !ct.pidReused {
@@ -140,7 +140,7 @@ func openDescendants(pid int, childrenOf func(int) []int, fds []int) []int {
 // stopLeftovers stops the child processes that these trackers still follow, and those that
 // the pidfds are for. A process stays on its tracker's list until the tracker has seen it
 // exit, so none of the pids can have been given to another process.
-func stopLeftovers(trackers []*ChildTracker, pidfds []int) {
+func stopLeftovers(trackers []*childTracker, pidfds []int) {
 	signal := func(sig syscall.Signal) (n int) {
 		for _, ct := range trackers {
 			for _, h := range ct.Children() {

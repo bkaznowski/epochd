@@ -7,27 +7,16 @@ import (
 	"fmt"
 	"os/exec"
 	"syscall"
-	"time"
 
 	"github.com/bkaznowski/epochd/internal/inject"
 	"github.com/bkaznowski/epochd/internal/preload"
 )
 
-// Start starts cmd with fake time injected from the moment the process begins.
-// It sets cmd.SysProcAttr to enable ptrace, then uses the FollowChild path to
-// start cmd and inject before the process executes any user code.
-// No elevated permissions required. The caller must not call cmd.Start() before
-// calling Start: Start calls it, on the same OS thread that drives the ptrace
-// requests injection needs — required for correctness, since PTRACE_TRACEME
-// ties the tracee's tracer to the exact thread that performed the fork.
-//
-// Deprecated: use a Session, and Session.Start. It will be removed before v1.0.0.
-func Start(cmd *exec.Cmd, target time.Time) (*Handle, error) {
-	return startUntracked(cmd, clockAt(target, false))
-}
-
-// startUntracked is Start and StartFrozen.
-func startUntracked(cmd *exec.Cmd, k clock) (*Handle, error) {
+// startUntracked starts cmd on clock k. It asks for ptrace in cmd.SysProcAttr, so that the
+// program is hooked before it runs any code of its own. That needs no extra rights. cmd must
+// not be started yet: the kernel lets only the thread that started a program trace it in
+// this way, so inject starts it on the thread that makes the ptrace calls.
+func startUntracked(cmd *exec.Cmd, k clock) (*handle, error) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
@@ -48,27 +37,8 @@ func startUntracked(cmd *exec.Cmd, k clock) (*Handle, error) {
 	return newHandle(h, k), nil
 }
 
-// StartFrozen starts cmd with the clock frozen at target. Unlike Start, the
-// process sees the same timestamp on every call to clock_gettime until
-// SetTime or Freeze is called. The caller must not call cmd.Start() before
-// calling StartFrozen; see Start's doc comment for why.
-//
-// Deprecated: use a Session, and call Session.Freeze before Session.Start. It will be removed before v1.0.0.
-func StartFrozen(cmd *exec.Cmd, target time.Time) (*Handle, error) {
-	return startUntracked(cmd, clockAt(target, true))
-}
-
-// Attach injects fake time into an already-running process.
-// Requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
-// kernel.yama.ptrace_scope of 0 (or no Yama).
-//
-// Deprecated: use a Session, and Session.Attach. It will be removed before v1.0.0.
-func Attach(pid int, target time.Time) (*Handle, error) {
-	return attachUntracked("Attach", pid, clockAt(target, false))
-}
-
-// attachUntracked is Attach and AttachFrozen; name is the one to blame in errors.
-func attachUntracked(name string, pid int, k clock) (*Handle, error) {
+// attachUntracked puts a running process on clock k.
+func attachUntracked(pid int, k clock) (*handle, error) {
 	if err := checkNotPreloaded(pid); err != nil {
 		return nil, err
 	}
@@ -78,25 +48,17 @@ func attachUntracked(name string, pid int, k clock) (*Handle, error) {
 	}
 	h, err := attach(pid, k.effectiveTime())
 	if err != nil {
-		return nil, fmt.Errorf("faketime: %s pid %d: %w", name, pid, explainPtrace(err))
+		return nil, fmt.Errorf("faketime: Session.Attach pid %d: %w", pid, explainPtrace(err))
 	}
 	return newHandle(h, k), nil
 }
 
-// AttachFrozen injects a frozen clock into an already-running process.
-// Requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
-// kernel.yama.ptrace_scope of 0 (or no Yama).
-//
-// Deprecated: use a Session, and call Session.Freeze before Session.Attach. It will be removed before v1.0.0.
-func AttachFrozen(pid int, target time.Time) (*Handle, error) {
-	return attachUntracked("AttachFrozen", pid, clockAt(target, true))
-}
-
-// Start starts cmd and adds the resulting handle to the session. Whether cmd
-// gets fake time at all is decided by the session's FakeTimeFilter if one was
-// given via WithFakeTimeFilter; when it does, whether it also gets automatic
-// fork/exec tracking is decided by TrackingFilter if given via
+// Start starts cmd and adds it to the session. Do not call cmd.Start yourself. Whether the
+// child processes of cmd are followed is decided by TrackingFilter if given via
 // WithTrackingFilter, otherwise by the session-wide WithTracking on/off switch.
+// A program that should have the real time does not belong in the session: start that one
+// with cmd.Start.
+//
 // Use Session.WaitPID(cmd.Process.Pid), not cmd.Wait(), to learn when cmd
 // exits — it works the same way whether or not cmd ends up tracked, so
 // callers don't need to know or care which applies; see WaitPID's doc
@@ -130,8 +92,7 @@ func (s *Session) Start(cmd *exec.Cmd) error {
 // WithModeFilter and the session default for this one process. This is how a
 // caller who knows better than any filter picks a mode per process, for
 // example ModePreload for a Postgres server and ModeVDSO for a Go service in the
-// same session. WithFakeTimeFilter still applies first: a process it excludes
-// is started on real time whatever mode is requested.
+// same session.
 func (s *Session) StartMode(cmd *exec.Cmd, mode Mode) error {
 	return s.start(cmd, &mode)
 }
@@ -173,18 +134,6 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 	k, gen0 := s.clock, s.gen
 	s.mu.Unlock()
 
-	if s.fakeTimeFilter != nil && !s.fakeTimeFilter(cmd.Path) {
-		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "path", cmd.Path)
-		cw := observeCancel(cmd)
-		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("faketime: Session.Start: %w", err)
-		}
-		s.mu.Lock()
-		s.recordStartLocked(cmd, cw)
-		s.mu.Unlock()
-		return nil
-	}
-
 	mode, why := pickModeWhy(cmd.Path, preload.CommandPath(cmd), false, explicit, s.mode, s.modeFilter, s.auto)
 	if err := checkMode(mode); err != nil {
 		return fmt.Errorf("faketime: Session.Start: %w", err)
@@ -214,15 +163,15 @@ func (s *Session) startProcess(cmd *exec.Cmd, explicit *Mode) error {
 	// A tracked command can outlive Close and then be waited on by Stop.
 	cw := observeCancel(cmd)
 	if tracking {
-		ct, err := startTracked("Session.Start", cmd, k, s.mainThreadOnly)
+		ct, err := startTracked(cmd, k, s.mainThreadOnly)
 		if err != nil {
 			return err
 		}
-		ct.Handle.path = cmd.Path
+		ct.parent.path = cmd.Path
 		ct.started = true
 		return s.publish(gen0, cmd.Process.Pid, func() {
 			s.recordStartLocked(cmd, cw)
-			s.handles = append(s.handles, ct.Handle)
+			s.handles = append(s.handles, ct.parent)
 			s.trackers = append(s.trackers, ct)
 			ct.log.Store(s.log)
 			// The tracker reaps this process, so nothing will ever call cmd.Wait on it:
@@ -276,12 +225,9 @@ func (s *Session) publish(gen0 uint64, pid int, add func(), apply func(clock) (g
 }
 
 // Attach attaches to an already-running process and adds it to the session.
-// Whether pid gets fake time at all is decided by the session's
-// FakeTimeFilter if one was given via WithFakeTimeFilter; when it does,
-// whether it also gets automatic fork/exec tracking is decided by
-// TrackingFilter if given via WithTrackingFilter, otherwise by the
-// session-wide WithTracking on/off switch. Both filters read pid's path from
-// /proc/<pid>/exe.
+// Whether its child processes are followed is decided by TrackingFilter if
+// given via WithTrackingFilter, otherwise by the session-wide WithTracking
+// on/off switch. The filter gets pid's path from /proc/<pid>/exe.
 //
 // It requires CAP_SYS_PTRACE (or root), or, for a process of the same user, a
 // kernel.yama.ptrace_scope of 0 (or no Yama). With a scope of 1, a process that this
@@ -315,13 +261,8 @@ func (s *Session) attachProcess(pid int) error {
 	s.mu.Unlock()
 
 	var path string
-	if s.trackingFilter != nil || s.fakeTimeFilter != nil || s.modeFilter != nil {
+	if s.trackingFilter != nil || s.modeFilter != nil {
 		path = readBinaryPath(pid)
-	}
-
-	if s.fakeTimeFilter != nil && !s.fakeTimeFilter(path) {
-		s.logger().Debug("not faked: WithFakeTimeFilter excluded it", "pid", pid, "path", path)
-		return nil
 	}
 
 	mode, why := pickModeWhy(path, path, true, nil, s.mode, s.modeFilter, s.auto)
@@ -343,19 +284,19 @@ func (s *Session) attachProcess(pid int) error {
 	}
 
 	if tracking {
-		ct, err := attachTracked("Session.Attach", pid, k, s.mainThreadOnly)
+		ct, err := attachTracked(pid, k, s.mainThreadOnly)
 		if err != nil {
 			return err
 		}
-		ct.Handle.path = readBinaryPath(pid)
+		ct.parent.path = readBinaryPath(pid)
 		return s.publish(gen0, pid, func() {
-			s.handles = append(s.handles, ct.Handle)
+			s.handles = append(s.handles, ct.parent)
 			s.trackers = append(s.trackers, ct)
 			ct.log.Store(s.log)
 		}, ct.applyToTree)
 	}
 
-	h, err := attachUntracked("Session.Attach", pid, k)
+	h, err := attachUntracked(pid, k)
 	if err != nil {
 		return err
 	}

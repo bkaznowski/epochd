@@ -100,7 +100,7 @@ func TestClockChangeWithoutAMainThread(t *testing.T) {
 				}
 				return inYear(pid, 2040)
 			})
-			if err := s.trackers[0].Err(); err != nil {
+			if err := loopError(s.trackers[0]); err != nil {
 				t.Error(err)
 			}
 		})

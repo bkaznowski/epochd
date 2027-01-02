@@ -31,7 +31,7 @@ func (s *Session) Close() error {
 	s.openMu.Lock()
 	defer s.openMu.Unlock()
 	s.mu.Lock()
-	trackers := make([]*ChildTracker, len(s.trackers))
+	trackers := make([]*childTracker, len(s.trackers))
 	copy(trackers, s.trackers)
 	pre := s.pre
 	s.pre = nil
@@ -48,7 +48,7 @@ func (s *Session) Close() error {
 	var wg sync.WaitGroup
 	for i, ct := range trackers {
 		wg.Add(1)
-		go func(i int, ct *ChildTracker) {
+		go func(i int, ct *childTracker) {
 			defer wg.Done()
 			errs[i] = ct.Close()
 		}(i, ct)
@@ -87,12 +87,12 @@ func (s *Session) forgetWaitedLocked(pid int, cmd *exec.Cmd) bool {
 // Prune also releases commands waited for directly with cmd.Wait.
 func (s *Session) Prune() int {
 	s.mu.Lock()
-	var kept, done []*ChildTracker
-	parentGone := make(map[*Handle]bool, len(s.trackers))
+	var kept, done []*childTracker
+	parentGone := make(map[*handle]bool, len(s.trackers))
 	n := 0
 	for _, ct := range s.trackers {
 		gone := ct.parentDead()
-		parentGone[ct.Handle] = gone
+		parentGone[ct.parent] = gone
 		if gone && !ct.pruned {
 			ct.pruned = true
 			n++
@@ -107,7 +107,7 @@ func (s *Session) Prune() int {
 	for pid, cmd := range s.cmds {
 		s.forgetWaitedLocked(pid, cmd)
 	}
-	s.handles = slices.DeleteFunc(s.handles, func(h *Handle) bool {
+	s.handles = slices.DeleteFunc(s.handles, func(h *handle) bool {
 		if gone, tracked := parentGone[h]; tracked {
 			return gone // counted above
 		}

@@ -151,7 +151,6 @@ only the failures. What each line tells you:
 | Message | Meaning |
 |---|---|
 | `starting` / `attaching` | the session is about to fake a process. `mode` is the mode it got and `why` is the rule that chose it: `StartMode`, `WithModeFilter`, `session default`, or `auto: ...` with what the binary was classified as. This is the line that answers "why was it preload?". |
-| `not faked: WithFakeTimeFilter excluded it` | your filter said no, so the process runs on the real clock. |
 | `started` / `attached` | it worked, with the pid. |
 | `start failed` / `attach failed` | at warn, with the error. |
 | `SetTime` / `Freeze` | a clock change reached `processes` processes. At warn, `... did not reach every process` carries the per-process errors. |

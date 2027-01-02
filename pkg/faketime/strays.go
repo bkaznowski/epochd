@@ -50,7 +50,7 @@ const strayScanInterval = 100 * time.Millisecond
 //
 // After an attach, the first sweep must see every child there is. Others may share what
 // another tracker saw a moment ago.
-func (c *ChildTracker) sweepStrays(all bool) {
+func (c *childTracker) sweepStrays(all bool) {
 	if c.mainThreadOnly {
 		c.findUntraced()
 	}
@@ -65,7 +65,7 @@ func (c *ChildTracker) sweepStrays(all bool) {
 	for pid := range c.pendingStop {
 		known[pid] = true
 	}
-	strays := make([]*Handle, 0, len(c.strays))
+	strays := make([]*handle, 0, len(c.strays))
 	for pid := range c.strays {
 		strays = append(strays, c.children[pid])
 	}
@@ -108,7 +108,7 @@ func (c *ChildTracker) sweepStrays(all bool) {
 // than the main one has called exec. That thread takes over the pid, and as it was never
 // attached to, no event says so. A child is a stray from here on. The parent is hooked
 // again here.
-func (c *ChildTracker) findUntraced() {
+func (c *childTracker) findUntraced() {
 	c.mu.Lock()
 	pids := make([]int, 0, 1+len(c.children))
 	if !c.parentGone {
@@ -126,7 +126,7 @@ func (c *ChildTracker) findUntraced() {
 			continue
 		}
 		h := c.handleOf(pid)
-		if h != c.Handle {
+		if h != c.parent {
 			c.mu.Lock()
 			if c.children[pid] != nil { // a clock change may have found that it has gone
 				c.strays[pid] = true
@@ -152,7 +152,7 @@ func (c *ChildTracker) findUntraced() {
 
 // hookStray hooks pid, or finds the hooks it has, and puts it on the clock that from has,
 // which it returns.
-func hookStray(pid int, from *Handle) (*inject.Handle, clock, error) {
+func hookStray(pid int, from *handle) (*inject.Handle, clock, error) {
 	from.mu.Lock()
 	k := from.clock
 	from.mu.Unlock()
@@ -173,7 +173,7 @@ func hookStray(pid int, from *Handle) (*inject.Handle, clock, error) {
 
 // adoptStray hooks child, which parent forked without a ptrace event to say so,
 // and gives it parent's clock as it stands now. It reports whether that worked.
-func (c *ChildTracker) adoptStray(child, parent int) bool {
+func (c *childTracker) adoptStray(child, parent int) bool {
 	parentH := c.handleOf(parent)
 	if parentH == nil {
 		return false
@@ -207,7 +207,7 @@ func (c *ChildTracker) adoptStray(child, parent int) bool {
 
 // strayFailed logs, once, that child stays on the wrong time. The first failure can be one
 // that passes, such as a child in the middle of an exec, so it takes a second one.
-func (c *ChildTracker) strayFailed(child int, err error) {
+func (c *childTracker) strayFailed(child int, err error) {
 	if !processRunning(child) {
 		delete(c.strayFails, child)
 		return
@@ -226,7 +226,7 @@ func (c *ChildTracker) strayFailed(child int, err error) {
 var testBeforeStrayKnown atomic.Pointer[func(pid int)]
 
 // forgetStray removes a stray from the tracker's books. It reports whether h was one.
-func (c *ChildTracker) forgetStray(h *Handle) bool {
+func (c *childTracker) forgetStray(h *handle) bool {
 	pid := h.PID()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -239,7 +239,7 @@ func (c *ChildTracker) forgetStray(h *Handle) bool {
 }
 
 // forgetChild removes a child that has gone.
-func (c *ChildTracker) forgetChild(h *Handle) {
+func (c *childTracker) forgetChild(h *handle) {
 	pid := h.PID()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -509,7 +509,7 @@ func (s *Session) warnAboutChildren() {
 			known[ct.parentPID] = true
 		}
 	}
-	var untracked []*Handle
+	var untracked []*handle
 	for _, h := range s.handles {
 		// In preload mode, children inherit the library and with it the session's clock.
 		if h.pre == nil && !known[h.PID()] {
